@@ -26,15 +26,19 @@ import html
 import importlib.util
 import io
 import json
+import math
 import os
+import re
 import secrets
 import shlex
 import shutil
 import string
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ENV_PATH = os.environ.get("VPS_AUTOSCRIPT_TELEGRAM_ENV",
@@ -74,6 +78,7 @@ COMMANDS = [
     ("expired", "Expired and expiring accounts"),
     ("ports", "Port table"),
     ("system", "System information"),
+    ("speedtest", "Ookla Speedtest"),
     ("backup", "Dated backup on the server"),
     ("banner", "SSH banner message"),
     ("help", "Typed commands"),
@@ -84,7 +89,7 @@ The buttons do all of this — these are the fallback.
 
 /menu — the panel
 /status · /online [kind] · /list · /expired
-/ports · /system · /backup
+/ports · /system · /speedtest · /backup
 /addssh &lt;name&gt; &lt;days&gt; [sessions] [quota GB]
 /addxray &lt;vmess|vless|trojan|shadowsocks&gt; &lt;name&gt; &lt;days&gt; [quota GB] [IP limit]
 /addhysteria &lt;name&gt; &lt;days&gt; [quota GB] [devices]
@@ -126,6 +131,87 @@ def fit(lines, limit=MESSAGE_LIMIT):
         out.append(line)
         size += len(line) + 1
     return "\n".join(out)
+
+
+SPEEDTEST_TERMS = ("Ookla Speedtest® CLI — personal, non-commercial "
+                   "use only under Ookla's terms. A test uses real "
+                   "bandwidth and sends the result to Ookla.")
+
+
+def _st_number(value):
+    """A finite float from manage.py's dict, or None. Ookla strings are
+    escaped at render; numbers are never trusted to be numbers."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _st_mbps(value):
+    number = _st_number(value)
+    if number is None:
+        return "—"
+    if abs(number) >= 10000:
+        return f"{number:,.0f}"
+    if abs(number) >= 1000:
+        return f"{number:,.1f}"
+    return f"{number:,.2f}"
+
+
+def _st_ms(value):
+    number = _st_number(value)
+    return "—" if number is None else f"{number:.2f}"
+
+
+def _st_time(value):
+    """ISO string (Ookla's own, usually ...Z) or epoch, readably; any
+    other string is shown as it came, escaped by the caller."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            moment = datetime.datetime.fromtimestamp(
+                value, datetime.timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return str(value)
+        return moment.strftime("%d %b %Y · %H:%M UTC")
+    text = str(value or "").strip()
+    if not text:
+        return "—"
+    try:
+        moment = datetime.datetime.fromisoformat(
+            text[:-1] + "+00:00" if text.endswith("Z") else text)
+    except ValueError:
+        return text
+    if moment.tzinfo is not None:
+        moment = moment.astimezone(datetime.timezone.utc)
+        return moment.strftime("%d %b %Y · %H:%M UTC")
+    return moment.strftime("%d %b %Y · %H:%M")
+
+
+def _st_url(value):
+    """The result link, only if it really is https on speedtest.net.
+    It arrives from a network tool's JSON, so it is not linked blind."""
+    text = str(value or "").strip()
+    try:
+        parts = urllib.parse.urlsplit(text)
+        port = parts.port
+    except ValueError:
+        return None
+    host = (parts.hostname or "").lower()
+    if (parts.scheme != "https" or parts.username or parts.password
+            or port not in (None, 443)
+            or not (host == "speedtest.net"
+                    or host.endswith(".speedtest.net"))):
+        return None
+    return text
+
+
+def _st_concurrent(message):
+    return bool(re.search(r"already|in progress|another speedtest|"
+                          r"concurrent|is running", str(message),
+                          re.IGNORECASE))
 
 
 # --------------------------------------------------------------------------
@@ -241,6 +327,11 @@ class Panel:
     def __init__(self, mg=None):
         self.mg = mg if mg is not None else load_manage()
         self.toast = None
+        # One Speedtest thread per bot. manage.py holds the real
+        # cross-process lock (terminal / web / here); this only stops
+        # a double tap spawning a second thread to be refused.
+        self._speedtest_guard = threading.Lock()
+        self._speedtest_running = False
 
     def state(self):
         return self.mg.load_state()
@@ -332,15 +423,22 @@ class Panel:
             f" · Hysteria2 {counts['hysteria']}",
             "<i>DNSTT and OpenVPN share the SSH accounts.</i>",
         ]
+        last, _error = self._speedtest_last()
+        if last:
+            lines += ["", f"🚀 Speedtest ↓ <b>"
+                      f"{_st_mbps(last.get('download_mbps'))}</b> · ↑ <b>"
+                      f"{_st_mbps(last.get('upload_mbps'))}</b> Mbps"
+                      f" · ping {_st_ms(last.get('ping_ms'))} ms"]
         keys = list(PROTOCOLS)
         rows = [[btn(PROTOCOLS[k][0], f"p|{k}") for k in keys[i:i + 2]]
                 for i in range(0, len(keys), 2)]
         rows += [
             [btn("📈 Status", "status"), btn("👥 Online", "online")],
             [btn("🗂 All Accounts", "all|0"), btn("⏰ Expired", "expired")],
-            [btn("🛠 System", "system"), btn("💾 Backup", "backup")],
-            [btn("📜 Banner Message", "banner"),
-             btn("🔄 Refresh", "menu")],
+            [btn("🛠 System", "system"), btn("🚀 Speedtest", "speedtest")],
+            [btn("💾 Backup", "backup"),
+             btn("📜 Banner Message", "banner")],
+            [btn("🔄 Refresh", "menu")],
         ]
         return fit(lines), kb(*rows)
 
@@ -416,7 +514,15 @@ class Panel:
                          f" · ↑ {esc(mg.format_bytes(traffic[1]))}")
             lines.append(f"📅 Month ↓ {esc(mg.format_bytes(traffic[2]))}"
                          f" · ↑ {esc(mg.format_bytes(traffic[3]))}")
-        return fit(lines), kb([btn("🔌 Ports", "ports"),
+        last, _error = self._speedtest_last()
+        if last:
+            lines += ["", f"🚀 Speedtest ↓ <b>"
+                      f"{_st_mbps(last.get('download_mbps'))}</b> · ↑ <b>"
+                      f"{_st_mbps(last.get('upload_mbps'))}</b> Mbps"
+                      f" · ping {_st_ms(last.get('ping_ms'))} ms",
+                      f"<i>{esc(_st_time(last.get('timestamp')))}</i>"]
+        return fit(lines), kb([btn("🚀 Speedtest", "speedtest")],
+                              [btn("🔌 Ports", "ports"),
                                btn("📈 Status", "status")],
                               [btn("⬅️ Main menu", "menu")])
 
@@ -438,6 +544,153 @@ class Panel:
             else:
                 lines.append(f"{icon} {esc(body)}")
         return fit(lines), kb([btn("⬅️ Main menu", "menu")])
+
+    # -- Ookla Speedtest ---------------------------------------------------
+    # manage.run_speedtest() -> dict (ManageError on concurrent run,
+    # timeout or CLI failure); manage.last_speedtest() -> dict | None.
+    # The run itself is started by the Telegram layer below, in a
+    # thread, because only it knows which message to edit afterwards.
+
+    def _speedtest_last(self):
+        """(result-or-None, error-or-None). A missing API or an unreadable
+        cache must never take the dashboard down with it."""
+        fn = getattr(self.mg, "last_speedtest", None)
+        if fn is None:
+            return None, None
+        try:
+            result = fn()
+        except Exception as exc:
+            return None, str(exc) or exc.__class__.__name__
+        return (result if isinstance(result, dict) and result else None), None
+
+    def claim_speedtest(self):
+        with self._speedtest_guard:
+            if self._speedtest_running:
+                return False
+            self._speedtest_running = True
+            return True
+
+    def release_speedtest(self):
+        with self._speedtest_guard:
+            self._speedtest_running = False
+
+    def do_speedtest(self):
+        """The blocking run, for the worker thread only. Called direct,
+        never through _quiet(): redirect_stdout is process-wide, so
+        capturing a 30-second run would swallow the whole bot's output
+        and race every other handler."""
+        fn = getattr(self.mg, "run_speedtest", None)
+        if fn is None:
+            raise RuntimeError("manage.py on this server has no Ookla "
+                               "Speedtest yet — update the script first")
+        result = fn()
+        if not isinstance(result, dict) or not result:
+            raise RuntimeError("Speedtest finished but returned no result")
+        return result
+
+    def _speedtest_lines(self, result):
+        down = _st_number(result.get("download_mbps"))
+        up = _st_number(result.get("upload_mbps"))
+        loss = _st_number(result.get("packet_loss"))
+        lines = [
+            f"⬇️ <b>{_st_mbps(down)}</b> Mbps  download",
+            f"<code>{bar((down or 0) / 1000, 16)}</code>",
+            f"⬆️ <b>{_st_mbps(up)}</b> Mbps  upload",
+            f"<code>{bar((up or 0) / 1000, 16)}</code>",
+            "<i>bars to 1 Gbps</i>",
+            "",
+            f"🏓 Ping <b>{_st_ms(result.get('ping_ms'))} ms</b>"
+            f" · jitter {_st_ms(result.get('jitter_ms'))} ms",
+            "📉 Packet loss " + ("— <i>not reported</i>" if loss is None
+                                 else f"<b>{loss:.2f}%</b>"),
+            "",
+        ]
+        server = str(result.get("server_name") or "").strip()
+        place = ", ".join(str(result.get(k) or "").strip()
+                          for k in ("server_location", "server_country")
+                          if str(result.get(k) or "").strip())
+        if server or place:
+            lines.append("🖥 <b>" + esc(server or "Speedtest server")
+                         + "</b>" + (f" · {esc(place)}" if place else ""))
+        if result.get("server_id") is not None:
+            lines.append(f"    <i>server {esc(result['server_id'])}</i>")
+        if str(result.get("isp") or "").strip():
+            lines.append(f"🌐 ISP {esc(str(result['isp']).strip())}")
+        used = []
+        for label, key in (("↓", "download_bytes"), ("↑", "upload_bytes")):
+            size = _st_number(result.get(key))
+            if size is not None:
+                used.append(f"{label} {esc(self.mg.format_bytes(size))}")
+        if used:
+            lines.append("📦 Data used " + " · ".join(used))
+        lines.append(f"🕐 {esc(_st_time(result.get('timestamp')))}")
+        url = _st_url(result.get("result_url"))
+        if url:
+            lines += ["", f'🔗 <a href="{html.escape(url, quote=True)}">'
+                      f"{esc(url)}</a>"]
+        return lines
+
+    def speedtest_screen(self, result=None, fresh=False):
+        """Last result plus a Run button, or the fresh card. Tapping
+        Speedtest never burns bandwidth by itself."""
+        error = None
+        if result is None and not fresh:
+            result, error = self._speedtest_last()
+        available = getattr(self.mg, "run_speedtest", None) is not None
+        lines = ["🚀 <b>Ookla Speedtest</b>"]
+        if fresh and result:
+            lines.append("<i>just measured</i>")
+        elif result:
+            lines.append("<i>last result</i>")
+        lines.append("")
+        if error:
+            lines += [f"🟡 The cached result could not be read: "
+                      f"{esc(error)}", ""]
+        if result:
+            lines += self._speedtest_lines(result)
+        elif not error:
+            lines.append("<i>No test yet on this server.</i>")
+        if not available:
+            lines += ["", "🟡 manage.py on this server has no Ookla "
+                          "Speedtest yet — update the script first."]
+        lines += ["", f"<i>{esc(SPEEDTEST_TERMS)}</i>"]
+        rows = []
+        url = _st_url((result or {}).get("result_url"))
+        if url:
+            rows.append([{"text": "🔗 Ookla result", "url": url}])
+        if available:
+            rows.append([btn("🔄 Run again" if result else "▶️ Run Speedtest",
+                             "speedtest|run")])
+        rows.append([btn("⬅️ System", "system"),
+                     btn("⚡ Main menu", "menu")])
+        return fit(lines), kb(*rows)
+
+    def speedtest_running_screen(self):
+        # No buttons on purpose: this message is edited into the result,
+        # so navigating it away would have the result overwrite a menu.
+        # The bot itself stays responsive — the run is in a thread.
+        return ("🚀 <b>Running Ookla Speedtest…</b>\n\n"
+                "⏳ About 30 seconds — ping, download, then upload "
+                "(the first run also installs the CLI).\n"
+                "<i>This message becomes the result. The bot stays "
+                "responsive meanwhile; /menu opens a fresh panel.</i>",
+                kb())
+
+    def speedtest_error_screen(self, message):
+        if _st_concurrent(message):
+            body = ("⏳ <b>A Speedtest is already running</b>\n\n"
+                    "One at a time — terminal, web panel and here share "
+                    "the same lock. Give it about 30 seconds, then look "
+                    "again: the result is cached.")
+        else:
+            body = ("🟡 <b>Speedtest did not finish</b>\n\n"
+                    + esc(message)
+                    + "\n\n<i>No result was cached from this attempt; "
+                      "the previous one, if any, is untouched.</i>")
+        return (body, kb([btn("🚀 Speedtest", "speedtest")],
+                         [btn("⬅️ System", "system"),
+                          btn("⚡ Main menu", "menu")]))
+
 
     # -- online / expired --------------------------------------------------
 
@@ -1197,6 +1450,8 @@ class Panel:
             return self.ports_screen()
         if command == "system":
             return self.system_screen()
+        if command == "speedtest":
+            return self.speedtest_screen()
         if command == "backup":
             return self.backup_screen()
         if command == "dnstt":
@@ -1266,6 +1521,11 @@ class Panel:
             return self.system_screen(), None, False
         if action == "ports":
             return self.ports_screen(), None, False
+        if action == "speedtest":
+            # "speedtest|run" never lands here from Telegram: the
+            # transport intercepts it, because running needs a thread
+            # and a message to edit. Anything else shows the screen.
+            return self.speedtest_screen(), None, False
         if action == "dnstt":
             sub = parts[1] if len(parts) > 1 else None
             if sub == "setup":
@@ -1411,6 +1671,54 @@ class Telegram:
         return (f"🟡 <b>That did not work</b>\n\n{esc(self._scrub(exc))}",
                 kb([btn("⚡ Main menu", "menu")]))
 
+    def _show(self, chat_id, message_id, screen):
+        if message_id:
+            return self.edit(chat_id, message_id, screen)
+        return self.send(chat_id, screen)
+
+    def _start_speedtest(self, chat_id, message_id):
+        """Running screen first, then the test in a daemon thread.
+
+        Polling is single-threaded, so a synchronous 30-second run would
+        freeze every button and delay the callback answer past what
+        Telegram likes. The thread touches no flows and no toast —
+        only the panel's Speedtest guard and one edit at the end."""
+        if not self.panel.claim_speedtest():
+            self._show(chat_id, message_id, self.panel.speedtest_error_screen(
+                "a speedtest is already running"))
+            return None
+        try:
+            sent = self._show(chat_id, message_id,
+                              self.panel.speedtest_running_screen())
+        except Exception:
+            self.panel.release_speedtest()   # never wedge the guard
+            raise
+        if not message_id and isinstance(sent, dict):
+            message_id = sent.get("message_id")
+        thread = threading.Thread(
+            target=self._speedtest_worker, args=(chat_id, message_id),
+            name="ookla-speedtest", daemon=True)
+        thread.start()
+        return thread
+
+    def _speedtest_worker(self, chat_id, message_id):
+        try:
+            screen = self.panel.speedtest_screen(self.panel.do_speedtest(),
+                                                 fresh=True)
+        except Exception as exc:
+            # ManageError (concurrent / timeout / CLI) and anything else
+            # alike: the operator gets the real sentence, token scrubbed.
+            screen = self.panel.speedtest_error_screen(
+                self._scrub(str(exc) or exc.__class__.__name__))
+        finally:
+            self.panel.release_speedtest()
+        try:
+            self._show(chat_id, message_id, screen)
+        except Exception as exc:
+            print(f"speedtest reply failed: {self._scrub(exc)}",
+                  file=sys.stderr, flush=True)
+
+
     def handle_update(self, update, admins):
         callback = update.get("callback_query")
         if callback:
@@ -1424,6 +1732,14 @@ class Telegram:
                           {"callback_query_id": callback.get("id")})
                 return
             self.panel.toast = None
+            if callback.get("data") == "speedtest|run":
+                with contextlib.suppress(Exception):
+                    self.call("answerCallbackQuery",
+                              {"callback_query_id": callback.get("id"),
+                               "text": "Running Ookla Speedtest…"})
+                self.flows.pop((chat_id, sender), None)
+                self._start_speedtest(chat_id, message.get("message_id"))
+                return
             try:
                 screen, flow, clear = self.panel.handle_callback(
                     callback.get("data"))

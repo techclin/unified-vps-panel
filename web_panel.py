@@ -493,6 +493,201 @@ def number(form, name, label, integer=True, low=0, high=None, default=None):
     return value
 
 
+# --------------------------------------------------------------------------
+# Ookla Speedtest. manage.run_speedtest() -> dict, raising ManageError on
+# a concurrent run, a timeout or a CLI failure; manage.last_speedtest()
+# -> the cached dict or None. The run takes ~30s, so a POST only starts
+# a thread and the page polls /speedtest/status: ThreadingHTTPServer
+# would survive a synchronous run, but the browser (and any proxy in
+# front of it) would sit on a dead request with no way to say "still
+# going", and a reload would lose the result.
+# --------------------------------------------------------------------------
+
+SPEEDTEST_TERMS = ("Ookla Speedtest® CLI — personal, non-commercial "
+                   "use only under Ookla's terms. A test uses real "
+                   "bandwidth and sends the result to Ookla.")
+_SPEEDTEST_LOCK = threading.Lock()
+_SPEEDTEST = {"running": False, "started": None, "error": None,
+              "result": None}
+_SPEEDTEST_KEYS = ("timestamp", "server_name", "server_location",
+                   "server_country", "server_id", "isp", "ping_ms",
+                   "jitter_ms", "download_mbps", "upload_mbps",
+                   "packet_loss", "result_url", "download_bytes",
+                   "upload_bytes")
+
+
+def _st_number(value):
+    """A finite float from manage.py's dict, or None. Ookla strings are
+    escaped at render; numbers are never trusted to be numbers."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _st_mbps(value):
+    number = _st_number(value)
+    if number is None:
+        return "—"
+    if abs(number) >= 10000:
+        return f"{number:,.0f}"
+    if abs(number) >= 1000:
+        return f"{number:,.1f}"
+    return f"{number:,.2f}"
+
+
+def _st_ms(value):
+    number = _st_number(value)
+    return "—" if number is None else f"{number:.2f}"
+
+
+def _st_time(value):
+    """ISO string (Ookla's own, usually ...Z) or epoch, readably; any
+    other string is shown as it came, escaped by the caller."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            moment = datetime.datetime.fromtimestamp(
+                value, datetime.timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return str(value)
+        return moment.strftime("%d %b %Y · %H:%M UTC")
+    text = str(value or "").strip()
+    if not text:
+        return "—"
+    try:
+        moment = datetime.datetime.fromisoformat(
+            text[:-1] + "+00:00" if text.endswith("Z") else text)
+    except ValueError:
+        return text
+    if moment.tzinfo is not None:
+        moment = moment.astimezone(datetime.timezone.utc)
+        return moment.strftime("%d %b %Y · %H:%M UTC")
+    return moment.strftime("%d %b %Y · %H:%M")
+
+
+def _st_url(value):
+    """The result link, only if it really is https on speedtest.net.
+    It arrives from a network tool's JSON, so it is not linked blind:
+    no other scheme or host, no credentials, no odd port."""
+    text = str(value or "").strip()
+    try:
+        parts = urllib.parse.urlsplit(text)
+        port = parts.port
+    except ValueError:
+        return None
+    host = (parts.hostname or "").lower()
+    if (parts.scheme != "https" or parts.username or parts.password
+            or port not in (None, 443)
+            or not (host == "speedtest.net"
+                    or host.endswith(".speedtest.net"))):
+        return None
+    return text
+
+
+def _st_error_text(message):
+    if re.search(r"already|in progress|another speedtest|concurrent|"
+                 r"is running", str(message), re.IGNORECASE):
+        return ("A Speedtest is already running — terminal, Telegram "
+                "and this panel share the same lock. Give it about 30 "
+                "seconds; the result is cached.")
+    return str(message)
+
+
+def _speedtest_last():
+    """(result-or-None, error-or-None). A missing API or an unreadable
+    cache must never take the dashboard down with it."""
+    fn = getattr(manage, "last_speedtest", None)
+    if fn is None:
+        return None, None
+    try:
+        result = fn()
+    except Exception as exc:
+        return None, str(exc) or exc.__class__.__name__
+    return (result if isinstance(result, dict) and result else None), None
+
+
+def _speedtest_public(result):
+    """Known keys only, JSON-safe, result_url already validated."""
+    if not isinstance(result, dict) or not result:
+        return None
+    out = {}
+    for key in _SPEEDTEST_KEYS:
+        value = result.get(key)
+        if key == "result_url":
+            out[key] = _st_url(value)
+        elif value is None or isinstance(value, (str, int, float)) \
+                and not isinstance(value, bool):
+            out[key] = value if not isinstance(value, float) \
+                or math.isfinite(value) else None
+        else:
+            out[key] = str(value)
+    return out
+
+
+def speedtest_status():
+    with _SPEEDTEST_LOCK:
+        running = _SPEEDTEST["running"]
+        started = _SPEEDTEST["started"]
+        error = _SPEEDTEST["error"]
+        local = _SPEEDTEST["result"]
+    cached, cache_error = _speedtest_last()
+    return {"running": running,
+            "elapsed_seconds": (round(time.time() - started, 1)
+                                if running and started else None),
+            "error": error, "cache_error": cache_error,
+            # The cache is the truth — a terminal or Telegram run
+            # since this panel's own must win. Local only fills in if
+            # manage.py cached nothing.
+            "result": _speedtest_public(cached or local),
+            "available": getattr(manage, "run_speedtest", None) is not None}
+
+
+def _speedtest_worker():
+    try:
+        # Direct, never capture()/quiet(): redirect_stdout is
+        # process-wide and _CAPTURE_LOCK would stall every other panel
+        # action for the whole 30-second run.
+        result = manage.run_speedtest()
+        if not isinstance(result, dict) or not result:
+            raise RuntimeError("Speedtest finished but returned no result")
+        error = None
+    except Exception as exc:
+        # ManageError (concurrent / timeout / CLI) and anything else
+        # alike: kept as a sentence for the page, never a traceback.
+        if not isinstance(exc, manage.ManageError):
+            traceback.print_exc()
+        result, error = None, _st_error_text(
+            str(exc) or exc.__class__.__name__)
+    with _SPEEDTEST_LOCK:
+        _SPEEDTEST.update(running=False, started=None, error=error)
+        if result:
+            _SPEEDTEST["result"] = result
+
+
+def start_speedtest():
+    """True if a thread was started, False if this panel already has one
+    going. A run started in the terminal or Telegram is refused by
+    manage.py's own lock, inside the thread, and lands as the error."""
+    if getattr(manage, "run_speedtest", None) is None:
+        raise ValueError("manage.py on this server has no Ookla "
+                         "Speedtest yet — update the script first")
+    with _SPEEDTEST_LOCK:
+        if _SPEEDTEST["running"]:
+            return False
+        _SPEEDTEST.update(running=True, started=time.time(), error=None)
+    try:
+        threading.Thread(target=_speedtest_worker, name="ookla-speedtest",
+                         daemon=True).start()
+    except Exception:
+        with _SPEEDTEST_LOCK:
+            _SPEEDTEST.update(running=False, started=None)
+        raise
+    return True
+
+
 CSS = """
 *{box-sizing:border-box}html{color-scheme:dark}
 body{margin:0;font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:#070a12;color:#e8ecf6}
@@ -558,6 +753,24 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#070b14;border:1px so
 .once{border-color:rgba(255,214,0,.42);background:linear-gradient(180deg,rgba(54,43,8,.72),rgba(20,18,10,.9))}
 .section{margin-top:16px}.split{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(300px,.75fr);gap:16px;align-items:start}
 .foot{color:#5f6c88;font-size:12px;margin-top:28px}
+.gauges{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;justify-items:center;padding:8px 0 2px}
+.gauge-wrap{text-align:center}.gauge-wrap .label{margin:13px 0 0}
+.gauge{--p:0;position:relative;width:198px;height:198px;border-radius:50%;display:grid;place-items:center;background:conic-gradient(from -90deg,var(--c1) 0,var(--c2) calc(var(--p)*1%),#1a243c calc(var(--p)*1%));box-shadow:0 14px 38px rgba(0,0,0,.35),inset 0 0 0 1px rgba(148,170,220,.14)}
+.gauge:before{content:"";position:absolute;inset:14px;border-radius:50%;background:linear-gradient(180deg,#0d1426,#080c16);border:1px solid rgba(148,170,220,.12)}
+.gauge.down{--c1:#00c9a7;--c2:#00e5ff}.gauge.up{--c1:#7047e8;--c2:#c084fc}
+.gauge-inner{position:relative;text-align:center;padding:0 12px}
+.gauge-inner b{display:block;font-size:37px;font-weight:880;letter-spacing:-.045em;line-height:1.05}
+.gauge-inner span{color:#8d99b5;font-size:12px;font-weight:800;letter-spacing:.12em;text-transform:uppercase}
+.speedrun{display:flex;gap:14px;align-items:center}
+.spinner{width:20px;height:20px;flex:none;border-radius:50%;border:3px solid rgba(84,227,255,.2);border-top-color:#54e3ff;animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){.spinner{animation:none}}
+.speedstrip{display:flex;flex-wrap:wrap;gap:14px;align-items:center;justify-content:space-between}
+.speednums{display:flex;flex-wrap:wrap;gap:8px 26px;align-items:baseline}
+.speednums b{font-size:22px;letter-spacing:-.03em}.speednums span{color:#8d99b5;font-size:12.5px}
+button.btn:disabled{opacity:.55;cursor:not-allowed}
+.terms{color:#5f6c88;font-size:12px;margin-top:14px}
+@media(max-width:640px){.gauges{grid-template-columns:1fr}}
 @media(max-width:1050px){.cols4{grid-template-columns:repeat(2,1fr)}.cols3{grid-template-columns:repeat(2,1fr)}.split{grid-template-columns:1fr}}
 @media(max-width:780px){.shell{display:block}.side{position:relative;height:auto;padding:14px}.side .brand{padding-bottom:10px}.navlabel{display:none}.nav{display:flex;overflow:auto;padding-bottom:5px}.nav a{white-space:nowrap}.nav em{display:none}.main{padding-top:20px}.cols2,.cols3,.cols4,.formgrid{grid-template-columns:1fr}.top{display:block}.userbox{margin-top:14px}.search{min-width:0}}
 """
@@ -580,6 +793,21 @@ var s=document.querySelector('[data-live-search]');
 if(s){s.addEventListener('input',function(){var q=s.value.toLowerCase();
  document.querySelectorAll('[data-search]').forEach(function(r){
   r.style.display=r.getAttribute('data-search').toLowerCase().includes(q)?'':'none'})})}
+var sp=document.querySelector('[data-speedtest-running]');
+if(sp){var misses=0;
+ function pollSpeedtest(){
+  fetch('/speedtest/status',{headers:{'Accept':'application/json'},credentials:'same-origin'})
+  .then(function(r){if(!r.ok||(r.headers.get('content-type')||'').indexOf('application/json')<0)throw new Error('status');return r.json()})
+  .then(function(d){misses=0;
+   if(!d.running){window.location.replace('/speedtest');return}
+   var el=document.getElementById('speedtest-elapsed');
+   if(el&&d.elapsed_seconds!=null)el.textContent=Math.round(d.elapsed_seconds)+'s';
+   setTimeout(pollSpeedtest,1500)})
+  .catch(function(){misses++;
+   var n=document.getElementById('speedtest-note');
+   if(n&&misses>=3)n.textContent='Lost contact with the panel — the test may still be running on the server. Retrying…';
+   setTimeout(pollSpeedtest,3000)})}
+ setTimeout(pollSpeedtest,1200)}
 """
 
 
@@ -607,6 +835,7 @@ def page(session, title, body, active="", state=None, eyebrow="VPS Autoscript",
     tools = [nav_link("/dnstt", "≋", "DNSTT setup", "dnstt-setup"),
              nav_link("/banner", "▤", "Banner", "banner"),
              nav_link("/system", "⚙", "System", "system"),
+             nav_link("/speedtest", "⚡", "Speedtest", "speedtest"),
              nav_link("/backup", "▣", "Backup", "backup"),
              nav_link("/settings", "⚿", "Settings", "settings")]
     user = session.get("username") if session else ""
@@ -802,6 +1031,7 @@ def dashboard_page(session, state):
   <p class="muted">{'TLS certificate expiry could not be read.' if cert is None else 'left on the TLS certificate this panel and the tunnels share.'}</p>
   <a class="btn" href="/system">System status</a></div>
 </div>
+{_speedtest_strip()}
 <div class="card section"><div class="cardhead"><div><h2>Services</h2>
 <div class="muted">Green means running and its key ports listening — not
 just a systemd word.</div></div><span class="pill {'good' if green == len(states) else 'dim'}">
@@ -1236,6 +1466,130 @@ def system_page(session, state):
     return page(session, "System", body, "system", state)
 
 
+def _gauge_html(kind, label, value):
+    number = _st_number(value)
+    percent = max(0.0, min(100.0, (number or 0) / 10))  # rings to 1 Gbps
+    if number and percent < 1.5:
+        percent = 1.5          # a real result is never drawn as nothing
+    return (f'<div class="gauge-wrap"><div class="gauge {e(kind)}" '
+            f'style="--p:{percent:.2f}" role="img" '
+            f'aria-label="{e(label)} {e(_st_mbps(number))} Mbps">'
+            f'<div class="gauge-inner"><b>{e(_st_mbps(number))}</b>'
+            f'<span>Mbps</span></div></div>'
+            f'<div class="label">{e(label)}</div></div>')
+
+
+def _speedtest_strip():
+    """Dashboard mini card: cached numbers, a spinner while this panel's
+    own test runs, or an honest invitation. Never starts anything."""
+    status = speedtest_status()
+    result = status["result"]
+    if status["running"]:
+        inner = ('<div class="speedrun"><div class="spinner"></div>'
+                 '<div><b>Speedtest running…</b>'
+                 '<div class="sub">Ookla, about 30 seconds</div></div></div>')
+    elif result:
+        inner = f"""<div class="speednums">
+ <div><div class="label">Speedtest · download</div>
+ <b>↓ {e(_st_mbps(result.get('download_mbps')))}</b> <span>Mbps</span></div>
+ <div><div class="label">Upload</div>
+ <b>↑ {e(_st_mbps(result.get('upload_mbps')))}</b> <span>Mbps</span></div>
+ <div><div class="label">Ping</div>
+ <b>{e(_st_ms(result.get('ping_ms')))}</b> <span>ms</span></div>
+ <span>{e(_st_time(result.get('timestamp')))}</span></div>"""
+    else:
+        inner = ('<div><div class="label">Speedtest</div>'
+                 '<span class="muted">No Ookla test yet on this '
+                 'server.</span></div>')
+    return (f'<div class="card section speedstrip">{inner}'
+            f'<a class="btn" href="/speedtest">Speedtest</a></div>')
+
+
+def speedtest_page(session, state):
+    status = speedtest_status()
+    result, running = status["result"], status["running"]
+    available = status["available"]
+    run = f"""<form method="post" action="/speedtest/run">{csrf_field(session)}
+<button class="btn primary"{' disabled' if running or not available else ''}>
+{'Running…' if running else 'Run again' if result else '▶ Run Speedtest'}
+</button></form>"""
+    parts = []
+    if running:
+        elapsed = status["elapsed_seconds"]
+        parts.append(f"""<div class="card speedrun" data-speedtest-running="1">
+<div class="spinner" aria-hidden="true"></div>
+<div><h2>Running Ookla Speedtest…</h2>
+<div class="muted" id="speedtest-note">Ping, download, then upload — about
+30 seconds, longer on the first run while the CLI installs · <span id="speedtest-elapsed">{e(f"{elapsed:.0f}s" if elapsed is not None else "")}</span>
+<br>This page updates itself; leaving it does not stop the test.</div></div>
+<a class="btn" href="/speedtest" style="margin-left:auto">Refresh</a></div>""")
+    if status["error"] and not running:
+        parts.append(f'<div class="flash error" style="margin-top:16px">'
+                     f'Last attempt: {e(status["error"])}</div>')
+    if status["cache_error"]:
+        parts.append(f'<div class="flash warn" style="margin-top:16px">'
+                     f'The cached result could not be read: '
+                     f'{e(status["cache_error"])}</div>')
+    if not available:
+        parts.append('<div class="flash warn" style="margin-top:16px">'
+                     'manage.py on this server has no Ookla Speedtest yet '
+                     '— update the script first.</div>')
+    if result:
+        loss = _st_number(result.get("packet_loss"))
+        when = ("previous result" if running else "last result")
+        parts.append(f"""<div class="card section"><div class="cardhead">
+<div><h2>Download &amp; upload</h2>
+<div class="muted">{e(when)} · {e(_st_time(result.get('timestamp')))}
+· rings to 1 Gbps</div></div>{run}</div>
+<div class="gauges">{_gauge_html('down', '↓ Download', result.get('download_mbps'))}
+{_gauge_html('up', '↑ Upload', result.get('upload_mbps'))}</div></div>
+<div class="grid cols3 section">
+ <div class="card"><div class="label">Ping</div>
+  <div class="stat">{e(_st_ms(result.get('ping_ms')))}<small> ms</small></div></div>
+ <div class="card"><div class="label">Jitter</div>
+  <div class="stat">{e(_st_ms(result.get('jitter_ms')))}<small> ms</small></div></div>
+ <div class="card"><div class="label">Packet loss</div>
+  <div class="stat">{'—' if loss is None else f'{loss:.2f}<small>%</small>'}</div>
+  {'<div class="muted">not reported by this test</div>' if loss is None else ''}</div>
+</div>""")
+        place = ", ".join(str(result.get(k) or "").strip()
+                          for k in ("server_location", "server_country")
+                          if str(result.get(k) or "").strip())
+        used = []
+        for label, key in (("Data downloaded", "download_bytes"),
+                           ("Data uploaded", "upload_bytes")):
+            size = _st_number(result.get(key))
+            if size is not None:
+                used.append((label, manage.format_bytes(size)))
+        url = _st_url(result.get("result_url"))
+        link = (f'<p class="muted">The shareable Ookla page for this '
+                f'exact test.</p><div class="actions">'
+                f'<a class="btn" href="{e(url)}" target="_blank" '
+                f'rel="noopener noreferrer">Ookla result ↗</a></div>'
+                f'<p class="sub" style="overflow-wrap:anywhere;'
+                f'margin-top:10px">{e(url)}</p>' if url else
+                '<p class="muted">No valid speedtest.net result link '
+                'came back with this test.</p>')
+        parts.append(f"""<div class="grid cols2 section">
+<div class="card"><h2>Server</h2>{kv_rows([
+    ('Server', str(result.get('server_name') or '').strip() or None),
+    ('Location', place or None),
+    ('Server ID', result.get('server_id')),
+    ('ISP', str(result.get('isp') or '').strip() or None),
+    ('Measured', _st_time(result.get('timestamp')))] + used)}</div>
+<div class="card"><h2>Result</h2>{link}</div></div>""")
+    else:
+        parts.append(f"""<div class="card section"><div class="cardhead">
+<div><h2>No test yet</h2><div class="muted">The official Ookla CLI, run on
+this server against the server it picks — about 30 seconds, real
+bandwidth, and the result is cached for the terminal and Telegram too.</div>
+</div>{run}</div></div>""")
+    parts.append(f'<p class="terms">{e(SPEEDTEST_TERMS)}</p>')
+    return page(session, "Speedtest", "".join(parts), "speedtest", state,
+                lede="Official Ookla Speedtest, measured on this server.")
+
+
+
 def backup_page(session, state):
     directory = manage.backup_dir()
     try:
@@ -1359,6 +1713,7 @@ class PanelHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy",
                          "default-src 'none'; style-src 'unsafe-inline'; "
                          "script-src 'unsafe-inline'; img-src data:; "
+                         "connect-src 'self'; "
                          "base-uri 'none'; form-action 'self'; "
                          "frame-ancestors 'none'")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -1378,6 +1733,11 @@ class PanelHandler(BaseHTTPRequestHandler):
     def send_html(self, text, status=200, extra=()):
         body = text.encode("utf-8")
         self._headers(status, length=len(body), extra=extra)
+        self.wfile.write(body)
+
+    def send_json(self, data, status=200):
+        body = json.dumps(data).encode("utf-8")
+        self._headers(status, "application/json", len(body))
         self.wfile.write(body)
 
     def redirect(self, location, extra=()):
@@ -1463,6 +1823,10 @@ class PanelHandler(BaseHTTPRequestHandler):
                 return self.send_html(login_page(session), extra=extra)
             if not session or not session.get("username"):
                 return self.redirect("/login")
+            if path == "/speedtest/status":
+                # Auth above, and no load_state(): this is polled every
+                # 1.5s during a run and needs nothing from state.
+                return self.send_json(speedtest_status())
             state = manage.load_state()          # fresh, every request
             parts = [urllib.parse.unquote(p) for p in path.split("/") if p]
             if path == "/":
@@ -1478,6 +1842,8 @@ class PanelHandler(BaseHTTPRequestHandler):
                 return self.send_html(dnstt_page(session, state))
             if path == "/system":
                 return self.send_html(system_page(session, state))
+            if path == "/speedtest":
+                return self.send_html(speedtest_page(session, state))
             if path == "/backup":
                 return self.send_html(backup_page(session, state))
             if path == "/settings":
@@ -1757,6 +2123,13 @@ class PanelHandler(BaseHTTPRequestHandler):
                            "this panel included — give it a few seconds, "
                            "then log in again.")
             return self.redirect("/system")
+        if path == "/speedtest/run":
+            # CSRF and auth were checked in do_POST. This only starts
+            # the thread; the page it redirects to polls the status.
+            if not start_speedtest():
+                self.flash(session, "warn", "A Speedtest is already "
+                           "running in this panel — one at a time.")
+            return self.redirect("/speedtest")
         if path == "/backup/create":
             saved = quiet(manage.auto_backup, manage.load_state())
             self.flash(session, "ok", f"Backup done: {saved}")

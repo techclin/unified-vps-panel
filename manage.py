@@ -55,6 +55,7 @@ import getpass
 import grp
 import hashlib
 import html
+import io
 import ipaddress
 import json
 import os
@@ -66,6 +67,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import textwrap
 import threading
@@ -137,6 +139,20 @@ BANNER_PLAIN_PATH = os.environ.get(
     "VPS_AUTOSCRIPT_BANNER_PLAIN", f"{ETC_DIR}/banner.plain.txt")
 SSH_ACCOUNTING_PATH = os.environ.get(
     "VPS_AUTOSCRIPT_SSH_ACCOUNTING", f"{ETC_DIR}/ssh-accounting.json")
+# Official Ookla Speedtest CLI 1.2.0, x86_64 static build. Proprietary,
+# under Ookla's own terms (not GPL, never bundled in this repo): the
+# installer downloads it from Ookla, and a first test retries the same
+# download if that one failed. Both hashes are pinned -- the tarball as
+# downloaded, and the binary inside it -- and install.sh carries the
+# same two, so update all of them together.
+SPEEDTEST_BIN = os.environ.get("VPS_AUTOSCRIPT_SPEEDTEST_BIN",
+                               f"{LIB_DIR}/speedtest")
+SPEEDTEST_CACHE = os.environ.get("VPS_AUTOSCRIPT_SPEEDTEST_CACHE",
+                                 f"{ETC_DIR}/speedtest-last.json")
+SPEEDTEST_URL = ("https://install.speedtest.net/app/cli/"
+                 "ookla-speedtest-1.2.0-linux-x86_64.tgz")
+SPEEDTEST_SHA256 = "5690596c54ff9bed63fa3732f818a05dbc2db19ad36ed68f21ca5f64d5cfeeb7"
+SPEEDTEST_BIN_SHA256 = "31f1124c5ab8acdae6b9fe1741e704df420f9f2e7d429679fabe62075453c051"
 # Web panel (web_panel.py). The environment names are web_panel.py's own
 # contract, mirrored here so the menu can report and control the panel
 # without importing it: web_panel.py imports this file, so an import
@@ -4329,39 +4345,296 @@ def kick(state, kind="all", name=None):
               "(there is no per-user kick in the Xray API)")
 
 
-def speedtest(megabytes=25):
-    """One-connection download and upload against Cloudflare's speed
-    endpoints. Honest about what it is: a single TCP stream to one anycast
-    edge, so it understates a fast link and is not comparable with a
-    multi-stream speed test."""
-    size = max(1, int(megabytes)) * 1000 * 1000
-    print(f"single connection, {megabytes} MB each way, "
-          f"speed.cloudflare.com")
-    start = time.monotonic()
-    got = 0
+# --- Speedtest (official Ookla CLI) -----------------------------------------
+# The real Speedtest.net CLI from Ookla, not a home-grown single-stream
+# test and not the unofficial sivel script: the same multi-stream test,
+# server choice and result URL as speedtest.net. It is proprietary
+# software under Ookla's own terms, not GPL and not part of this repo;
+# install.sh downloads it from Ookla pinned by sha256, and
+# ensure_speedtest_bin below retries that same pinned download on first
+# use if the install-time one failed. Running it passes
+# --accept-license --accept-gdpr, so running a test accepts Ookla's
+# licence and GDPR terms -- every surface that offers the button says so.
+
+def ensure_speedtest_bin():
+    """The Ookla binary, downloading it pinned if it is missing.
+
+    Only when SPEEDTEST_BIN is missing or not executable: a present,
+    executable binary is used as found (install.sh is what keeps the
+    installed one on the pinned hash). The tarball hash is checked
+    before anything is unpacked, exactly one named member is read out
+    of it in memory -- nothing is extracted to a path the archive
+    chooses, so there is no traversal to guard -- and the binary's own
+    hash is checked again before it is moved into place.
+    """
+    if os.path.isfile(SPEEDTEST_BIN) and os.access(SPEEDTEST_BIN, os.X_OK):
+        return SPEEDTEST_BIN
     request = urllib.request.Request(
-        f"https://speed.cloudflare.com/__down?bytes={size}",
-        headers={"User-Agent": "vps-autoscript-speedtest"})
-    with urllib.request.urlopen(request, timeout=120) as response:
-        while True:
-            chunk = response.read(256 * 1024)
-            if not chunk:
-                break
-            got += len(chunk)
-    elapsed = max(time.monotonic() - start, 0.001)
-    print(f"download: {format_bytes(got)} in {elapsed:.2f}s = "
-          f"{got * 8 / elapsed / 1e6:.1f} Mbit/s")
-    payload = os.urandom(min(size, 10 * 1000 * 1000))
-    start = time.monotonic()
-    request = urllib.request.Request(
-        "https://speed.cloudflare.com/__up", data=payload, method="POST",
-        headers={"User-Agent": "vps-autoscript-speedtest",
-                 "Content-Type": "application/octet-stream"})
-    with urllib.request.urlopen(request, timeout=120) as response:
-        response.read()
-    elapsed = max(time.monotonic() - start, 0.001)
-    print(f"upload:   {format_bytes(len(payload))} in {elapsed:.2f}s = "
-          f"{len(payload) * 8 / elapsed / 1e6:.1f} Mbit/s")
+        SPEEDTEST_URL, headers={"User-Agent": "vps-autoscript"})
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            # The pinned tarball is about 1.1 MB; refuse a runaway body
+            # rather than reading whatever answers into memory.
+            blob = response.read(32 * 1024 * 1024 + 1)
+    except (urllib.error.URLError, OSError) as exc:
+        die(f"the Ookla Speedtest CLI is not installed and downloading it "
+            f"from {SPEEDTEST_URL} failed ({exc}); check the server's "
+            f"network and try again")
+    if hashlib.sha256(blob).hexdigest() != SPEEDTEST_SHA256:
+        die(f"the Ookla Speedtest download from {SPEEDTEST_URL} does not "
+            f"match the pinned sha256; refusing it, nothing was installed")
+    try:
+        with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as archive:
+            member = archive.getmember("speedtest")
+            if not member.isfile():
+                die("the Ookla Speedtest tarball's 'speedtest' member is "
+                    "not a regular file; refusing it")
+            binary = archive.extractfile(member).read()
+    except (tarfile.TarError, KeyError, OSError, AttributeError) as exc:
+        die(f"the verified Ookla Speedtest tarball could not be unpacked "
+            f"({exc}); nothing was installed")
+    if hashlib.sha256(binary).hexdigest() != SPEEDTEST_BIN_SHA256:
+        die("the speedtest binary inside the Ookla tarball does not match "
+            "its pinned sha256; refusing it, nothing was installed")
+    directory = os.path.dirname(SPEEDTEST_BIN) or "."
+    try:
+        os.makedirs(directory, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=directory, prefix=".speedtest-")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(binary)
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, SPEEDTEST_BIN)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
+    except OSError as exc:
+        die(f"the Ookla Speedtest CLI downloaded and verified, but could "
+            f"not be installed at {SPEEDTEST_BIN} ({exc})")
+    return SPEEDTEST_BIN
+
+
+def last_speedtest():
+    """The cached result of the last successful test, or None."""
+    try:
+        with open(SPEEDTEST_CACHE, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and data else None
+
+
+def _speedtest_number(value):
+    return (float(value) if isinstance(value, (int, float))
+            and not isinstance(value, bool) else None)
+
+
+def _parse_speedtest_output(text):
+    """Ookla --format=json output -> the normalised result dict.
+
+    Usually one JSON object, but the CLI may print JSON lines (a log or
+    error line beside the result), so every line is tried and the object
+    that is the result is the one used. Ookla's bandwidth is bytes per
+    second, so Mbps is bandwidth * 8 / 1e6. Anything that is not a
+    complete result is a ManageError carrying Ookla's own message when
+    it gave one, never a half-invented result.
+    """
+    objects = []
+    try:
+        whole = json.loads(text or "")
+        if isinstance(whole, dict):
+            objects.append(whole)
+    except ValueError:
+        pass
+    if not objects:
+        for line in (text or "").splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                objects.append(obj)
+    result = next((o for o in objects if o.get("type") == "result"), None)
+    if result is None:
+        result = next((o for o in objects
+                       if isinstance(o.get("download"), dict)
+                       and isinstance(o.get("upload"), dict)), None)
+    if result is None:
+        message = next((str(o["message"]) for o in objects
+                        if o.get("message")), "")
+        die("the Ookla Speedtest CLI returned no result"
+            + (f": {message[:300]}" if message
+               else f" (output: {(text or '').strip()[:300] or 'empty'})"))
+    ping = result.get("ping") if isinstance(result.get("ping"), dict) else {}
+    server = (result.get("server")
+              if isinstance(result.get("server"), dict) else {})
+    outcome = (result.get("result")
+               if isinstance(result.get("result"), dict) else {})
+    ways = {}
+    for way in ("download", "upload"):
+        section = (result.get(way)
+                   if isinstance(result.get(way), dict) else {})
+        bandwidth = _speedtest_number(section.get("bandwidth"))
+        if bandwidth is None or bandwidth < 0:
+            die(f"the Ookla Speedtest result has no usable {way} "
+                f"bandwidth; not reporting a made-up number")
+        ways[way] = (round(bandwidth * 8 / 1e6, 2),
+                     int(_speedtest_number(section.get("bytes")) or 0))
+    latency = _speedtest_number(ping.get("latency"))
+    if latency is None:
+        die("the Ookla Speedtest result has no ping latency; "
+            "not reporting a made-up number")
+    loss = _speedtest_number(result.get("packetLoss"))
+    return {
+        "timestamp": str(result.get("timestamp") or
+                         datetime.datetime.now(datetime.timezone.utc)
+                         .isoformat(timespec="seconds")),
+        "server_name": str(server.get("name") or ""),
+        "server_location": str(server.get("location") or ""),
+        "server_country": str(server.get("country") or ""),
+        "server_id": (server.get("id")
+                      if isinstance(server.get("id"), int) else None),
+        "isp": str(result.get("isp") or ""),
+        "ping_ms": latency,
+        "jitter_ms": _speedtest_number(ping.get("jitter")) or 0.0,
+        "download_mbps": ways["download"][0],
+        "upload_mbps": ways["upload"][0],
+        "packet_loss": loss,
+        "result_url": str(outcome.get("url") or ""),
+        "download_bytes": ways["download"][1],
+        "upload_bytes": ways["upload"][1],
+    }
+
+
+def run_speedtest():
+    """Run the official Ookla test once, cache it, return the dict.
+
+    One at a time across every surface: a nonblocking flock beside the
+    cache, so the terminal, the Telegram bot and (where it exists) the
+    web panel cannot run two tests over each other and halve both
+    numbers -- the second caller is told plainly instead of queueing
+    behind a test it cannot see. About 30 seconds normally; 120 is the
+    hard stop. Raises ManageError on a concurrent run, a missing binary
+    whose download failed, a timeout, or a CLI/JSON error.
+    """
+    directory = os.path.dirname(SPEEDTEST_CACHE) or "."
+    try:
+        os.makedirs(directory, exist_ok=True)
+        lock = open(SPEEDTEST_CACHE + ".lock", "a+", encoding="utf-8")
+    except OSError as exc:
+        die(f"cannot open the speed test lock in {directory} ({exc})")
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            die("a speed test is already running (terminal, Telegram or "
+                "web panel); wait for it to finish, then try again")
+        binary = ensure_speedtest_bin()
+        # The CLI keeps its accepted-licence state under HOME, and a
+        # systemd service may have none.
+        env = {**os.environ, "HOME": os.environ.get("HOME") or "/root"}
+        try:
+            done = subprocess.run(
+                [binary, "--accept-license", "--accept-gdpr",
+                 "--format=json", "--progress=no"],
+                capture_output=True, text=True, timeout=120, env=env)
+        except subprocess.TimeoutExpired:
+            die("the Ookla speed test did not finish within 120 seconds "
+                "and was stopped; the link or the chosen server is "
+                "probably stalling")
+        except OSError as exc:
+            die(f"the Ookla Speedtest CLI at {binary} could not be run "
+                f"({exc})")
+        if done.returncode != 0:
+            detail = (done.stderr or "").strip() or (done.stdout or "").strip()
+            # A JSON error line carries the real reason; show that, not
+            # the braces around it.
+            for line in detail.splitlines():
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict) and obj.get("message"):
+                    detail = str(obj["message"])
+                    break
+            die(f"the Ookla speed test failed (exit {done.returncode})"
+                + (f": {detail[:300]}" if detail else ""))
+        result = _parse_speedtest_output(done.stdout)
+        atomic_write(SPEEDTEST_CACHE,
+                     json.dumps(result, indent=2) + "\n")
+        return result
+
+
+def speedtest(megabytes=None):
+    """The terminal test: official Ookla, then the result card."""
+    print(_accent("  Speedtest.net by Ookla")
+          + _dim("  ·  official CLI, multi-stream, about 30 seconds"))
+    print(_dim("  Running it accepts Ookla's licence and GDPR terms; "
+               "the result"))
+    print(_dim("  is published at the result URL below, like the website."))
+    if megabytes is not None:
+        print(_dim(f"  (--mb {megabytes} is ignored: Ookla chooses the "
+                   f"test size itself)"))
+    stop = threading.Event()
+    spinner = None
+    if sys.stdout.isatty() and os.environ.get("TERM", "") != "dumb":
+        def spin():
+            frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+            start = time.monotonic()
+            tick = 0
+            while not stop.wait(0.1):
+                tick += 1
+                sys.stdout.write(
+                    f"\r  {_accent(frames[tick % len(frames)])} testing"
+                    f"… {time.monotonic() - start:.0f}s   ")
+                sys.stdout.flush()
+            sys.stdout.write("\r" + " " * 40 + "\r")
+            sys.stdout.flush()
+        spinner = threading.Thread(target=spin, daemon=True)
+        spinner.start()
+    try:
+        result = run_speedtest()
+    finally:
+        stop.set()
+        if spinner is not None:
+            spinner.join(timeout=2)
+    width = _term_width()
+    server = result["server_name"] or "—"
+    if result["server_id"] is not None:
+        server += f"  (id {result['server_id']})"
+    place = ", ".join(part for part in (result["server_location"],
+                                        result["server_country"]) if part)
+    pairs = [
+        ("Ping", f"{result['ping_ms']:.2f} ms"
+                 f"   ·   jitter {result['jitter_ms']:.2f} ms"),
+        ("Packet loss", "not reported" if result["packet_loss"] is None
+         else f"{result['packet_loss']:g}%"),
+        ("Server", server),
+        ("Location", place or "—"),
+        ("ISP", result["isp"] or "—"),
+        ("Data used", f"↓ {format_bytes(result['download_bytes'])}"
+                      f"   ·   ↑ {format_bytes(result['upload_bytes'])}"),
+        ("Tested", result["timestamp"]),
+    ]
+    rows = [
+        f"{_accent('↓ DOWNLOAD')}   "
+        + _num(f"{result['download_mbps']:.2f} Mbps"),
+        f"{_accent('↑ UPLOAD')}     "
+        + _num(f"{result['upload_mbps']:.2f} Mbps"),
+        None,
+        *_detail_rows(pairs, width),
+    ]
+    _print_box("SPEEDTEST · OOKLA", rows, width, style="double")
+    if result["result_url"]:
+        # Unboxed and unwrapped, like the account links: a result URL
+        # broken by a frame is one nobody can copy.
+        print(f"\n  {_accent('▸')} {_head('Result')}")
+        print(result["result_url"])
+    return result
 
 
 # --- Speed limit (tc) ------------------------------------------------------
@@ -5628,7 +5901,7 @@ def _system_menu(state):
         ("Ports", "", ports_report),
         ("System information", "", lambda: system_info(state)),
         ("Bandwidth", "vnstat", bandwidth),
-        ("Speed test", "", lambda: speedtest()),
+        ("Speedtest (Ookla)", "official", lambda: speedtest()),
         ("Change domain", "", lambda: change_domain(
             state, _ask("new domain"))),
         ("Fix TLS certificate", "", lambda: fix_cert(state)),
@@ -5882,7 +6155,10 @@ def build_parser():
     p.add_argument("kind", nargs="?", default="all")
     p.add_argument("name", nargs="?")
     p = sub.add_parser("speedtest")
-    p.add_argument("--mb", type=int, default=25)
+    p.add_argument("--mb", type=int, default=None,
+                   help="ignored: the official Ookla CLI chooses "
+                        "the test size itself (kept so old "
+                        "commands still run)")
     p = sub.add_parser("limit-speed")
     p.add_argument("action", choices=("set", "clear", "status", "apply"))
     p.add_argument("mbps", type=float, nargs="?")

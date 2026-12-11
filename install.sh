@@ -18,9 +18,14 @@
 # DNSTT built here from its pinned upstream commit. The pieces Ubuntu
 # does not package (a badvpn-udpgw compatible UDP gateway and the UDP 53
 # multiplexer) are small original Python programs, never a binary
-# downloaded from a stranger's repository.
+# downloaded from a stranger's repository. The one proprietary piece is
+# the official Ookla Speedtest CLI, downloaded from Ookla pinned by
+# sha256 and never bundled here; it is under Ookla's own terms, not GPL,
+# and running a speed test accepts Ookla's licence and GDPR terms.
 # Fail-fast throughout: if a stage breaks, the install stops there and
-# says so, instead of printing success over a dead stack.
+# says so, instead of printing success over a dead stack. The single
+# exception is that Speedtest download -- a tool, not the stack -- which
+# warns clearly and is retried on the first test.
 #
 # Stack: HAProxy in front in TCP mode (TLS 443/8443/2096/2087, HTTP
 # 80/8080/8880; the reserved paths are recognised from the first
@@ -54,16 +59,16 @@ REPO_RAW="${VPS_AUTOSCRIPT_RAW:-https://raw.githubusercontent.com/techclin/unifi
 # sha256 of the component files in this repo; update these in the same
 # commit whenever manage.py, ssh_ws_proxy.py, ssh_payload_proxy.py,
 # telegram_bot.py, udp53_mux.py or web_panel.py changes.
-MANAGE_SHA256="04783da73f71fe654be827fd98eab5e52a77a33e86f69d80afa08b6d5055c5d4"
+MANAGE_SHA256="6ce8d5c091d421727e956db521bba31d7666e03d9afa86309fdb3602be963d92"
 WS_SHA256="a8163f8178a98b9fb6c966114fbb0c688e9651799e1b993e351aff82f372a9f7"
-TELEGRAM_SHA256="370c476efcce1a61c74f68b6c08e358160bcc12efb1ead3841d5ff096af39afd"
+TELEGRAM_SHA256="3b60760558e6eee66a0c26d9fd957d93c9fef1fec18cb822556046fee84fad04"
 UDP53_SHA256="cef5f7b6b66160de36517c90513b182b452503f9018b4f874161fce25b814680"
 PAYLOAD_SHA256="3a06758ebbd6e164ed4297f4284a792bb660cb12c78337d850a7e2c802b8aeec"
 # PLACEHOLDER, all zeros on purpose: fetch_component requires an exact
 # pin, so the install refuses web_panel.py until this is set to the real
 # sha256 of the web_panel.py in this repo. Update it in the same commit
 # as any web_panel.py change, like every other pin above.
-PANEL_SHA256="ce003167d36cd7cd71587a76a8f86a93345979375e3e5baef6beacc49fa367ef"
+PANEL_SHA256="e186b672ea0956c22ce23526fbab85c76ec0e11b3bc553173875eef82bf493a8"
 
 # Upstream tunnel daemons, pinned exactly. Hysteria2 v2.14.0 (MIT), the
 # plain linux-amd64 asset (not the AVX build, which older VPS CPUs cannot
@@ -78,6 +83,16 @@ HYSTERIA_SHA256="fc25edff9948708cb00a4ff01f3bccde677660aca050133bb1ad46c6860362d
 DNSTT_REPO="https://www.bamsoftware.com/git/dnstt.git"
 DNSTT_TAG="v1.20260501.0"
 DNSTT_COMMIT="0c5c52a57d899c05428c116898941761a2ed83c2"
+# Official Ookla Speedtest CLI 1.2.0 (x86_64 static), for the speed test
+# in the menu, Telegram and, where it exists, the web panel. Proprietary
+# software under Ookla's own terms -- not GPL, and never bundled in this
+# repo; running a test accepts Ookla's licence and GDPR terms. Pinned by
+# the sha256 of the tarball and of the binary inside it; manage.py carries
+# the same two for its first-use retry, so update all of them together.
+SPEEDTEST_VERSION="1.2.0"
+SPEEDTEST_URL="https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux-x86_64.tgz"
+SPEEDTEST_SHA256="5690596c54ff9bed63fa3732f818a05dbc2db19ad36ed68f21ca5f64d5cfeeb7"
+SPEEDTEST_BIN_SHA256="31f1124c5ab8acdae6b9fe1741e704df420f9f2e7d429679fabe62075453c051"
 
 DOMAIN="${DOMAIN:-}"
 EMAIL="${EMAIL:-}"
@@ -1459,6 +1474,41 @@ else
     trap - EXIT
 fi
 
+# Official Ookla Speedtest CLI. Proprietary, under Ookla's own terms
+# (not GPL; running a test accepts Ookla's licence and GDPR terms), so
+# it is downloaded from Ookla here and never bundled in the repo. This
+# one stage is allowed to fail: a speed test is a tool, not the stack,
+# so a network that cannot reach install.speedtest.net gets a clear
+# warning and a working server, and manage.py retries this same pinned
+# download on the first test. A hash mismatch is refused either way --
+# never installed, and an unverified binary already sitting there is
+# removed rather than quietly trusted by that retry.
+log "Installing the official Ookla Speedtest CLI $SPEEDTEST_VERSION"
+if [[ -x "$LIB_DIR/speedtest" && "$(sha256_of "$LIB_DIR/speedtest")" == "$SPEEDTEST_BIN_SHA256" ]]; then
+    log "Ookla Speedtest $SPEEDTEST_VERSION already present and hash-verified; not downloading it again"
+else
+    SPEEDTEST_TMP="$(mktemp -d)"
+    if ! curl -fsSL --retry 3 --max-time 120 "$SPEEDTEST_URL" -o "$SPEEDTEST_TMP/speedtest.tgz"; then
+        warn "Ookla Speedtest download failed: $SPEEDTEST_URL -- the install continues without it, and the first speed test will retry the download"
+    elif [[ "$(sha256_of "$SPEEDTEST_TMP/speedtest.tgz")" != "$SPEEDTEST_SHA256" ]]; then
+        warn "Ookla Speedtest tarball hash mismatch against the pinned sha256; refusing it. The install continues without it, and the first speed test will retry"
+    elif ! tar -xzf "$SPEEDTEST_TMP/speedtest.tgz" -C "$SPEEDTEST_TMP" speedtest; then
+        warn "the verified Ookla Speedtest tarball could not be unpacked; the install continues without it, and the first speed test will retry"
+    elif [[ ! -s "$SPEEDTEST_TMP/speedtest" || "$(sha256_of "$SPEEDTEST_TMP/speedtest")" != "$SPEEDTEST_BIN_SHA256" ]]; then
+        warn "the speedtest binary inside the Ookla tarball does not match its pinned sha256; refusing it. The install continues without it"
+    elif install -m 755 "$SPEEDTEST_TMP/speedtest" "$LIB_DIR/.speedtest.new" \
+            && mv "$LIB_DIR/.speedtest.new" "$LIB_DIR/speedtest"; then
+        log "Ookla Speedtest $SPEEDTEST_VERSION installed, pinned hash verified"
+    else
+        warn "Ookla Speedtest downloaded and verified, but could not be installed at $LIB_DIR/speedtest; the install continues without it"
+    fi
+    rm -rf "$SPEEDTEST_TMP"
+    if [[ -e "$LIB_DIR/speedtest" && "$(sha256_of "$LIB_DIR/speedtest")" != "$SPEEDTEST_BIN_SHA256" ]]; then
+        rm -f "$LIB_DIR/speedtest"
+        warn "removed an unverified $LIB_DIR/speedtest, so the first speed test downloads the pinned one"
+    fi
+fi
+
 # The menu owns hysteria.yaml (accounts, the stats secret, any-SNI TLS);
 # render it here, without restarting, so a fresh install and a rerun
 # both start the daemon on a config that matches the state file. It is
@@ -1940,6 +1990,13 @@ for dnstt_part in dnstt-server dnstt-client; do
         printf '  FAILED  %s binary missing\n' "$dnstt_part"; FAILED=1
     fi
 done
+# Warn, never FAILED: the download above is allowed to fail without
+# taking the stack with it, and the first test retries it.
+if [[ -x "$LIB_DIR/speedtest" && "$(sha256_of "$LIB_DIR/speedtest")" == "$SPEEDTEST_BIN_SHA256" ]]; then
+    printf '  ok      Ookla Speedtest %s binary, pinned hash\n' "$SPEEDTEST_VERSION"
+else
+    printf '  warn    Ookla Speedtest not installed (see the warning above); the first speed test will retry the download\n'
+fi
 # DNSTT is required only once it has been configured; unconfigured is a
 # normal fresh install, and claiming otherwise would fail every one.
 if [[ -s "$STATE_DIR/dnstt.env" ]]; then

@@ -79,8 +79,14 @@ login, member list, quota and limits, lock, kick, expired accounts.
   HTML so DarkTunnel / HTTP Injector show every rule on its own line
   (plain text for terminal SSH). View, edit, reset, enable or disable
   it in the menu or Telegram.
-- **Tools** — backup and restore, change domain, fix cert, speedtest,
-  bandwidth, ports, restart, update, uninstall.
+- **Tools** — backup and restore, change domain, fix cert, bandwidth,
+  ports, restart, update, uninstall.
+- **Speedtest** — the **official Speedtest.net by Ookla** test, in the
+  terminal menu, the Telegram panel and the web panel: download,
+  upload, ping, jitter, server and the real result URL. Not a fake
+  single-stream test. Ookla's CLI is proprietary (downloaded from
+  Ookla, not in this repo); running a test accepts Ookla's licence
+  and GDPR terms.
 - **Web panel** — `https://your-domain:2083`, with your server's real
   Let's Encrypt certificate. Dashboard and accounts from any browser or
   phone. **No default password:** first visit creates your admin account with a one-time setup code.
@@ -205,7 +211,10 @@ GPLv3. See [LICENSE](LICENSE). Use it, change it, share it, but your
 version must stay open source under the same licence.
 
 Upstream tools keep their own licences: Hysteria2 is MIT, DNSTT is CC0,
-Xray and the Ubuntu packages are under their own licences.
+Xray and the Ubuntu packages are under their own licences. The Ookla
+Speedtest CLI is proprietary under Ookla's terms, not GPL — it is
+downloaded from Ookla at install time (pinned by hash), never bundled
+in this repo.
 
 ---
 
