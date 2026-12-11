@@ -2,8 +2,8 @@
 """Account and service manager for unified-vps-panel.
 
 The panel edition of techclin/vps-autoscript: the same stack and this
-same manager, plus the HTTPS web panel in web_panel.py (port 2083, off
-until the owner sets a password; see web_panel_control below). State,
+same manager, plus the HTTPS web panel in web_panel.py (port 2083, first
+visit guarded by a one-time setup code; see web_panel_control below). State,
 service and environment names keep the vps-autoscript spelling on
 purpose, so do not install both scripts on one VPS.
 
@@ -216,9 +216,9 @@ OPTIONAL_SERVICES = ["stunnel4", "stunnel", "vps-autoscript-stunnel",
                      "vps-autoscript-backup.timer",
                      "vps-autoscript-autobackup.timer", "iodine",
                      "vps-autoscript-slowdns", "udp-custom", DNSTT_UNIT, WEB_PANEL_UNIT]
-# Always-on ports only. The web panel (2083) is deliberately absent: it
-# has no listener until the owner sets a password, and an unconfigured
-# panel is not a fault. system_info and ports_report say so separately.
+# Always-on ports only. The web panel (2083) is deliberately absent: the
+# owner may switch it off, and a disabled panel is not a fault.
+# system_info and ports_report say so separately.
 EXPECTED_TCP_PORTS = [22, 80, 109, 143, 443, 445, 777, 1080, 1194, 2053, 2087,
                       2096, 2222, 2223, 8080, 8388, 8443, 8880]
 NAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{1,30}$")
@@ -793,9 +793,9 @@ def _status_groups(state=None):
     if state and state.get("dnstt", {}).get("enabled"):
         groups.append(("DNSTT", (DNSTT_UNIT, UDP53_UNIT), (),
                        (("udp", 53), ("udp", 10053)), ()))
-    # Same rule for the web panel: no password set, no red dot. Once it
-    # is configured the dot is honest -- unit active AND 2083 listening.
-    if _web_panel_configured():
+    # Web panel dot once configured or actually running (an unconfigured
+    # panel serving its setup page is up, not missing).
+    if _web_panel_configured() or _unit_active(WEB_PANEL_UNIT):
         groups.append(("Web panel", (WEB_PANEL_UNIT,), (),
                        (("tcp", WEB_PANEL_PORT),), ()))
     return groups
@@ -3348,9 +3348,8 @@ def restart_services():
     for svc in SERVICES + OPTIONAL_SERVICES:
         if svc.endswith(".timer") or svc == "vps-autoscript-telegram":
             continue  # restarting the stack must not kill the bot asking
-        if svc == WEB_PANEL_UNIT and not (_web_panel_configured()
-                                          and _unit_active(WEB_PANEL_UNIT)):
-            continue  # unconfigured or switched off: a stack restart
+        if svc == WEB_PANEL_UNIT and not _unit_active(WEB_PANEL_UNIT):
+            continue  # switched off: a stack restart
             # must never be what turns the panel on
         if unit_exists(svc):
             units.append(svc)
@@ -3456,7 +3455,7 @@ def system_info(state):
              + ("listening" if WEB_PANEL_PORT in ports["tcp"]
                 else "not listening")
              if _web_panel_configured()
-             else "not set up (menu web-panel setup)"))
+             else "awaiting first-visit setup (menu 14 shows the code)"))
     if shutil.which("vnstat") and not TEST_MODE:
         try:
             result = subprocess.run(["vnstat", "--short"], capture_output=True,
@@ -4167,11 +4166,11 @@ def ports_report():
         elif what.startswith("DNSTT server"):
             mark = "up" if _unit_active(DNSTT_UNIT) else "off"
         elif what.startswith("Web panel"):
-            # Off until a password is set, and that is not a failure.
+            # Awaiting setup still listens; disabled is not a failure.
             mark = ("up" if _unit_active(WEB_PANEL_UNIT)
                     and WEB_PANEL_PORT in listening["tcp"] else "off"
                     if _web_panel_configured()
-                    else "not set up: menu web-panel setup")
+                    else "awaiting first-visit setup: menu 14")
         print(f"{proto:<7} {ports:<28} {what}  [{mark}]")
 
 
@@ -4671,12 +4670,11 @@ def bot_control(action):
 
 
 # --- Web panel (web_panel.py, HTTPS 2083) -----------------------------------
-# Off until the owner sets a password: there is no default, the unit's
-# ConditionPathExists keeps an unconfigured panel from starting at all,
-# and web_panel.py serve refuses on its own as well. The password prompt
-# and the credential file are web_panel.py's alone -- this file never
-# sees, stores or prints a panel password, it only runs the subprocess
-# and works the systemd unit around it.
+# No default password: an unconfigured panel serves only a first-visit
+# setup page guarded by a random one-time code, which status below shows
+# the owner. The password prompt, credential and code files are
+# web_panel.py's alone -- this file never sees a panel password, it only
+# runs the subprocess and works the systemd unit around it.
 
 def _web_panel_path():
     """web_panel.py as installed, else beside this file (a repo checkout)."""
@@ -4703,6 +4701,21 @@ def _web_panel_run(*args):
     return subprocess.run([sys.executable, path, *args], env=env)
 
 
+def _web_panel_setup_code():
+    """Pending one-time code from web_panel.py, or '' when configured."""
+    path = _web_panel_path()
+    if not os.path.isfile(path):
+        return ""
+    env = {**os.environ, "VPS_AUTOSCRIPT_PANEL_AUTH": WEB_PANEL_AUTH,
+           "VPS_AUTOSCRIPT_PANEL_PORT": str(WEB_PANEL_PORT)}
+    try:
+        out = subprocess.run([sys.executable, path, "setup-code"], env=env,
+                             capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return out.stdout.strip() if out.returncode == 0 else ""
+
+
 def _web_panel_unit_present():
     return TEST_MODE or unit_exists(WEB_PANEL_UNIT)
 
@@ -4722,8 +4735,12 @@ def web_panel_control(state, action="status", yes=False):
         print(f"code:      {_web_panel_path()}"
               + ("" if os.path.isfile(_web_panel_path()) else "  (MISSING)"))
         if not configured:
-            print("no default password exists. Set yours (10+ characters): "
-                  "menu web-panel setup")
+            code = _web_panel_setup_code()
+            if code:
+                print(f"setup code: {code}")
+            print("no default password exists. Open the URL above and "
+                  "create the admin account with that one-time code "
+                  "(or in the terminal: menu web-panel setup)")
         return
     if action == "setup":
         if _web_panel_run("set-password").returncode != 0:
@@ -4745,9 +4762,6 @@ def web_panel_control(state, action="status", yes=False):
                    f"active; see: journalctl -u {WEB_PANEL_UNIT}")
         return
     if action in ("start", "restart"):
-        if not _web_panel_configured():
-            die("no panel password set yet, and there is no default; "
-                "run: menu web-panel setup")
         if not _web_panel_unit_present():
             die(f"the {WEB_PANEL_UNIT} unit is missing; rerun install.sh")
         if action == "start":
@@ -4778,17 +4792,23 @@ def web_panel_control(state, action="status", yes=False):
                 print("cancelled; the panel credentials are untouched")
                 return
         # Down first, so nothing keeps serving on credentials that are
-        # about to stop existing.
-        system_run(["systemctl", "disable", "--now", WEB_PANEL_UNIT],
-                   check=False)
+        # about to stop existing; back up after, serving only the
+        # first-visit setup page under a fresh one-time code.
+        system_run(["systemctl", "stop", WEB_PANEL_UNIT], check=False)
         if os.path.isfile(_web_panel_path()):
             if _web_panel_run("clear-credentials").returncode != 0:
                 die("clear-credentials failed; the panel is stopped, but "
                     f"check {WEB_PANEL_AUTH} by hand")
         elif os.path.isfile(WEB_PANEL_AUTH):
             os.unlink(WEB_PANEL_AUTH)  # panel code gone; still honour this
-        print("web panel stopped, disabled and its credentials deleted; "
-              "menu web-panel setup sets a new password")
+        if _web_panel_unit_present():
+            system_run(["systemctl", "enable", "--now", WEB_PANEL_UNIT],
+                       check=False)
+        code = _web_panel_setup_code()
+        print("web panel credentials deleted; first-visit setup is ready "
+              f"at {url}")
+        if code:
+            print(f"setup code: {code}")
         return
     die("web-panel takes status, setup, start, stop, restart or clear")
 
@@ -5722,7 +5742,7 @@ def _web_panel_menu(state):
     ]
     _submenu(state, "WEB PANEL", entries,
              note=(_web_panel_url(state) if _web_panel_configured()
-                   else "off · no default password"))
+                   else "awaiting setup · Status shows the code"))
 
 
 def interactive(state):

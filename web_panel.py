@@ -9,9 +9,11 @@ telegram_bot.py does it. That is the whole design point: the terminal menu,
 the Telegram panel and this panel cannot disagree about what an account is,
 what a quota means, or which daemon has to be restarted when one changes.
 
-There is deliberately no default login. Until an operator runs
-``web_panel.py set-password`` (or the menu item that calls it) there is no
-credential file and ``serve`` refuses to start. The credential file holds
+There is deliberately no default login. An unconfigured panel serves only
+a first-visit setup page guarded by a random one-time code (root-only file,
+printed by the installer to the terminal and shown in menu 14); scanners
+who find the port cannot claim it. Terminal ``set-password`` remains an
+alternative. The credential file holds
 only a scrypt hash, mode 0600. Sessions live server-side in memory, so a
 restart logs everybody out; the cookie is HttpOnly, SameSite=Strict and
 Secure whenever TLS is on. Every POST carries a per-session CSRF token,
@@ -97,6 +99,10 @@ PANEL_PORT = _env_port()
 PANEL_BIND = os.environ.get("VPS_AUTOSCRIPT_PANEL_BIND", "0.0.0.0")
 AUTH_PATH = os.environ.get("VPS_AUTOSCRIPT_PANEL_AUTH",
                            f"{manage.ETC_DIR}/web-panel.json")
+SETUP_CODE_PATH = os.environ.get(
+    "VPS_AUTOSCRIPT_PANEL_SETUP_CODE",
+    os.path.join(os.path.dirname(AUTH_PATH) or ".",
+                 "web-panel-setup-code.txt"))
 NO_TLS = os.environ.get("VPS_AUTOSCRIPT_PANEL_NO_TLS") == "1"
 COOKIE = "vps_panel_session"
 SESSION_IDLE = 2 * 3600          # two quiet hours and you log in again
@@ -106,6 +112,9 @@ LOGIN_FAILURES = 8               # per source IP, per window below
 LOGIN_WINDOW = 15 * 60
 USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,31}$")
 _SCRYPT = {"n": 2 ** 14, "r": 8, "p": 1, "dklen": 32}
+_SETUP_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # no look-alikes
+_SETUP_RE = re.compile(r"^[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$")
+_SETUP_LOCK = threading.RLock()
 
 # key -> (label, manage.py kind, one-line note, glyph). The same eight
 # doors as the Telegram panel, in the same order.
@@ -185,6 +194,41 @@ def is_configured():
     return _read_auth() is not None
 
 
+def _new_setup_code():
+    raw = "".join(secrets.choice(_SETUP_ALPHABET) for _ in range(12))
+    code = "-".join(raw[i:i + 4] for i in (0, 4, 8))
+    # Plaintext on purpose, 0600 root-only: the terminal menu must be able
+    # to show it to the owner. It is one-time and deleted on setup; anyone
+    # who can read it is already root on the box.
+    manage.atomic_write(SETUP_CODE_PATH, code + "\n", 0o600)
+    return code
+
+
+def ensure_setup_code():
+    """The pending one-time code, creating it when unconfigured."""
+    with _SETUP_LOCK:
+        if is_configured():
+            return None
+        try:
+            with open(SETUP_CODE_PATH, encoding="utf-8") as fh:
+                code = fh.read().strip().upper()
+            if _SETUP_RE.match(code):
+                return code
+        except OSError:
+            pass
+        return _new_setup_code()
+
+
+def _normalise_code(value):
+    return re.sub(r"[^A-Za-z0-9]", "", value or "").upper()
+
+
+def check_setup_code(value):
+    code = ensure_setup_code()
+    return bool(code) and hmac.compare_digest(
+        _normalise_code(value), _normalise_code(code))
+
+
 def _auth_fingerprint():
     """Sessions are tied to the exact credential file they logged in
     against, so clearing or replacing it elsewhere logs this panel out."""
@@ -217,16 +261,22 @@ def set_credentials(username, password):
     }
     # manage.atomic_write chmods before the rename: 0600 from the first byte.
     manage.atomic_write(AUTH_PATH, json.dumps(payload, indent=2) + "\n", 0o600)
+    with contextlib.suppress(OSError):
+        os.unlink(SETUP_CODE_PATH)   # one-time: gone however setup happened
     return username
 
 
 def clear_credentials():
-    """Remove the panel login. True when there was one to remove."""
-    try:
-        os.unlink(AUTH_PATH)
-        return True
-    except FileNotFoundError:
-        return False
+    """Remove the panel login and mint a fresh one-time setup code.
+    True when there was a login to remove."""
+    with _SETUP_LOCK:
+        try:
+            os.unlink(AUTH_PATH)
+            removed = True
+        except FileNotFoundError:
+            removed = False
+        _new_setup_code()            # old code, if any, never works again
+        return removed
 
 
 def check_credentials(username, password):
@@ -336,6 +386,7 @@ class Sessions:
 
 SESSIONS = Sessions()
 LIMITER = RateLimiter()
+SETUP_LIMITER = RateLimiter()
 
 
 # --------------------------------------------------------------------------
@@ -585,6 +636,32 @@ def page(session, title, body, active="", state=None, eyebrow="VPS Autoscript",
 </main></div><script>{JS}</script></body></html>"""
 
 
+def setup_page(session, error=""):
+    inner = f"""<h1>Create admin account</h1>
+<p class="lede" style="margin-bottom:20px">First visit — there is no
+default password. Enter the one-time setup code shown at the end of the
+install (or in <code>menu</code> → <b>14 Web Panel</b>), then choose your
+own login. The code stops working the moment this succeeds.</p>
+{f'<div class="flash error">{e(error)}</div>' if error else ''}
+<form method="post" action="/setup">{csrf_field(session)}
+{field('One-time setup code', 'setup_code', required=True, hint='XXXX-XXXX-XXXX · menu 14 shows it', attrs='autocomplete="one-time-code" autofocus autocapitalize="characters" spellcheck="false"')}
+{field('Username', 'username', required=True, attrs='autocomplete="username"')}
+{field('Password', 'password', kind='password', required=True, hint='10+ characters — this panel manages every account', attrs='autocomplete="new-password"')}
+{field('Confirm password', 'confirm_password', kind='password', required=True, attrs='autocomplete="new-password"')}
+<button class="btn primary">Create admin account</button></form>
+<p class="muted">Prefer the terminal? <code>menu web-panel setup</code>
+does the same thing.</p>"""
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Create admin account · vps-autoscript</title><style>{CSS}</style></head>
+<body><div class="login"><div class="loginbox"><div class="card">
+<div class="brand"><div class="mark">V</div><div><b>VPS AUTOSCRIPT</b>
+<small>premium tunnel panel</small></div></div>{inner}
+</div></div></div></body></html>"""
+
+
 def login_page(session, error=""):
     configured = is_configured()
     if configured:
@@ -597,11 +674,7 @@ quotas and tunnels.</p>
 {field('Password', 'password', kind='password', required=True, attrs='autocomplete="current-password"')}
 <button class="btn primary">Sign in</button></form>"""
     else:
-        inner = """<h1>Panel not set up</h1>
-<p class="lede">There is no default password. On the server, run the web
-panel setup from the menu, or:</p>
-<pre>web_panel.py set-password</pre>
-<p class="muted">Then reload this page.</p>"""
+        return setup_page(session, error)
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1368,6 +1441,18 @@ class PanelHandler(BaseHTTPRequestHandler):
                  urllib.parse.parse_qs(parsed.query).items()}
         token, session = self.current_session()
         try:
+            if not is_configured():
+                ensure_setup_code()
+                if path != "/setup":
+                    return self.redirect("/setup")
+                extra = ()
+                if not session:
+                    token, session = SESSIONS.create()
+                    extra = (self.cookie_header(token),)
+                return self.send_html(setup_page(session), extra=extra)
+            if path == "/setup":
+                return self.redirect("/" if session and session.get("username")
+                                     else "/login")
             if path == "/login":
                 if session and session.get("username"):
                     return self.redirect("/")
@@ -1447,6 +1532,10 @@ class PanelHandler(BaseHTTPRequestHandler):
                 "<!doctype html><title>Forbidden</title><p>CSRF check "
                 "failed. Reload the page and try again.</p>", status=403)
         try:
+            if path == "/setup":
+                return self._setup(token, session, form)
+            if not is_configured():
+                return self.redirect("/setup")
             if path == "/login":
                 return self._login(token, session, form)
             if not session.get("username"):
@@ -1465,6 +1554,41 @@ class PanelHandler(BaseHTTPRequestHandler):
             self.flash(session, "error", str(exc) or exc.__class__.__name__)
             return self.redirect(self.safe_back())
 
+    def _setup(self, token, session, form):
+        if is_configured():
+            return self.redirect("/login")
+        ip = self.client_address[0]
+        if SETUP_LIMITER.blocked(ip):
+            return self.send_html(setup_page(
+                session, "Too many wrong setup codes from this address. "
+                         "Wait 15 minutes."), status=429)
+        with _SETUP_LOCK:
+            if is_configured():      # someone finished setup meanwhile
+                return self.redirect("/login")
+            if not check_setup_code(form.get("setup_code") or ""):
+                blocked = SETUP_LIMITER.fail(ip)
+                return self.send_html(setup_page(
+                    session, "Too many wrong setup codes from this "
+                             "address. Wait 15 minutes." if blocked else
+                             "Wrong setup code. Menu 14 on the server "
+                             "shows the current one."),
+                    status=429 if blocked else 401)
+            password = form.get("password") or ""
+            if password != (form.get("confirm_password") or ""):
+                return self.send_html(setup_page(
+                    session, "Passwords do not match."), status=400)
+            try:
+                username = set_credentials(form.get("username") or "",
+                                           password)
+            except ValueError as exc:
+                return self.send_html(setup_page(session, str(exc)),
+                                      status=400)
+        SETUP_LIMITER.succeed(ip)
+        SESSIONS.drop(token)              # no session fixation
+        new_token, _new = SESSIONS.create(username)
+        return self.redirect("/", (self.cookie_header(new_token),))
+
+
     def _login(self, token, session, form):
         ip = self.client_address[0]
         if LIMITER.blocked(ip):
@@ -1472,7 +1596,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                 session, "Too many failed logins from this address. "
                          "Wait 15 minutes."), status=429)
         if not is_configured():
-            return self.send_html(login_page(session), status=503)
+            return self.redirect("/setup")
         username = (form.get("username") or "").strip()
         if not check_credentials(username, form.get("password") or ""):
             blocked = LIMITER.fail(ip)
@@ -1730,10 +1854,8 @@ def make_server(bind=None, port=None, no_tls=None):
 
 def serve():
     if not is_configured():
-        print("web panel is not set up: no login exists, and there is no "
-              "default password. Run: web_panel.py set-password",
-              file=sys.stderr)
-        return 1
+        ensure_setup_code()   # first visit needs a code to check against;
+        # never printed here, so it cannot land in the journal
     try:
         server = make_server()
     except (ValueError, OSError, ssl.SSLError) as exc:
@@ -1768,8 +1890,9 @@ def status():
     print(f"port: {PANEL_PORT}")
     print(f"credentials: {AUTH_PATH}")
     if not data:
-        print("set one up with: web_panel.py set-password "
-              "(there is no default password)")
+        print(f"setup code: {ensure_setup_code()}")
+        print("open the URL above and create the admin account with that "
+              "one-time code (or: web_panel.py set-password)")
     return 0
 
 
@@ -1805,17 +1928,25 @@ def main(argv=None):
                        help="panel username (prompted, default admin)")
     sub.add_parser("status", help="configured or not, and the URL")
     sub.add_parser("clear-credentials",
-                   help="remove the panel login entirely")
+                   help="remove the panel login, mint a new setup code")
+    sub.add_parser("setup-code",
+                   help="print the pending one-time setup code")
     args = parser.parse_args(argv)
     if args.command == "set-password":
         return set_password_cli(args.username)
     if args.command == "status":
         return status()
+    if args.command == "setup-code":
+        code = ensure_setup_code()
+        if code:
+            print(code)
+        return 0 if code else 1
     if args.command == "clear-credentials":
-        print("web panel credentials removed; the panel will refuse to "
-              "start until set-password is run again"
+        print("web panel credentials removed; a fresh one-time setup "
+              "code is ready (menu web-panel status shows it)"
               if clear_credentials() else
-              "web panel had no credentials to remove")
+              "web panel had no credentials; a fresh one-time setup "
+              "code is ready (menu web-panel status shows it)")
         return 0
     return serve()
 

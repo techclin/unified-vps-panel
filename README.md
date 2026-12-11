@@ -83,7 +83,7 @@ login, member list, quota and limits, lock, kick, expired accounts.
   bandwidth, ports, restart, update, uninstall.
 - **Web panel** — `https://your-domain:2083`, with your server's real
   Let's Encrypt certificate. Dashboard and accounts from any browser or
-  phone. **No default password:** it stays off until you set yours.
+  phone. **No default password:** first visit creates your admin account with a one-time setup code.
 - **Telegram panel** (optional, admins only) — buttons, not commands:
   dashboard, every protocol, create/trial/renew/delete accounts,
   online users, status and backup from your phone.
@@ -112,18 +112,17 @@ menu
 
 ## Web panel
 
-The installer asks at the end if you want it now. Or set it up any time:
-
-```bash
-menu web-panel setup
-```
-
-You choose the password (10+ characters) — there is no default, and the
-panel does not run at all until you set one. Then open:
+Open it and create your admin account on first visit:
 
 ```text
 https://your-domain:2083
 ```
+
+You need the random **one-time setup code** printed at the end of the
+install (or in `menu` → **14 Web Panel** → Status), so scanners who find
+the port cannot claim your panel. Choose your own username and password
+(10+ characters); the code stops working once setup succeeds. Terminal
+alternative: `menu web-panel setup`.
 
 `menu` → **Web Panel** (or `menu web-panel status|start|stop|restart|clear`)
 shows the URL, resets the password, or switches the panel off. Off means
@@ -145,7 +144,7 @@ off: a reboot or an update does not bring it back.
 | SOCKS5 | 1080 |
 | Hysteria2 | UDP 443, UDP 53, UDP 20000–30000 (hopping) |
 | DNSTT | UDP 53 (shared with Hysteria2) |
-| Web panel | 2083 HTTPS (off until you set a password) |
+| Web panel | 2083 HTTPS (first-visit setup code) |
 
 Xray paths: `/vmess`, `/vless`, `/trojan`, `/ss`. SSH-WS: `/ssh-ws`.
 OpenVPN-WS: `/ovpn-ws`. Any other payload goes to SSH.

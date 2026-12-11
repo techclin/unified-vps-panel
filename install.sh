@@ -9,8 +9,8 @@
 # vps-autoscript-* units), so the code and data stay compatible. For
 # exactly that reason, do NOT install both scripts on the same VPS:
 # they own the same ports, files and units. Pick one.
-# The web panel has no default password and stays off until the owner
-# sets one (the installer offers at the end, or: menu web-panel setup).
+# The web panel has no default password: first visit creates the admin
+# account, guarded by a random one-time setup code printed at the end.
 #
 # No script password, no licence or IP check, no phone-home, no mystery
 # blobs. Ubuntu distro packages, the official XTLS Xray installer, the
@@ -54,7 +54,7 @@ REPO_RAW="${VPS_AUTOSCRIPT_RAW:-https://raw.githubusercontent.com/techclin/unifi
 # sha256 of the component files in this repo; update these in the same
 # commit whenever manage.py, ssh_ws_proxy.py, ssh_payload_proxy.py,
 # telegram_bot.py, udp53_mux.py or web_panel.py changes.
-MANAGE_SHA256="406f46dd5cdbc850eb07a230fe312dfe71ceb2bf41a560047f56567188428f8f"
+MANAGE_SHA256="04783da73f71fe654be827fd98eab5e52a77a33e86f69d80afa08b6d5055c5d4"
 WS_SHA256="a8163f8178a98b9fb6c966114fbb0c688e9651799e1b993e351aff82f372a9f7"
 TELEGRAM_SHA256="370c476efcce1a61c74f68b6c08e358160bcc12efb1ead3841d5ff096af39afd"
 UDP53_SHA256="cef5f7b6b66160de36517c90513b182b452503f9018b4f874161fce25b814680"
@@ -63,7 +63,7 @@ PAYLOAD_SHA256="3a06758ebbd6e164ed4297f4284a792bb660cb12c78337d850a7e2c802b8aeec
 # pin, so the install refuses web_panel.py until this is set to the real
 # sha256 of the web_panel.py in this repo. Update it in the same commit
 # as any web_panel.py change, like every other pin above.
-PANEL_SHA256="b10b1533c0ae23dc8cb5b25e8ba2b184ec38a47c5e0860e6fea5146340199d46"
+PANEL_SHA256="ce003167d36cd7cd71587a76a8f86a93345979375e3e5baef6beacc49fa367ef"
 
 # Upstream tunnel daemons, pinned exactly. Hysteria2 v2.14.0 (MIT), the
 # plain linux-amd64 asset (not the AVX build, which older VPS CPUs cannot
@@ -1688,11 +1688,9 @@ ExecStart=$LIB_DIR/manage.py limit-speed apply
 [Install]
 WantedBy=multi-user.target
 EOF
-# Web panel (HTTPS on $PANEL_PORT). Enabled, but ConditionPathExists
-# keeps it from ever starting -- or crash-looping under Restart= -- until
-# the owner sets a password and $PANEL_AUTH exists; web_panel.py serve
-# also refuses on its own when unconfigured. There is no default
-# password. An operator who disabled the panel keeps it disabled on a
+# Web panel (HTTPS on $PANEL_PORT). Runs even unconfigured, serving only
+# the first-visit setup page guarded by a random one-time code. There is
+# no default password. An operator who disabled it keeps it disabled on a
 # rerun: that choice is read before the unit is rewritten, below.
 PANEL_DISABLED=0
 if [[ -f /etc/systemd/system/vps-autoscript-web-panel.service ]] \
@@ -1704,7 +1702,6 @@ cat > /etc/systemd/system/vps-autoscript-web-panel.service <<EOF
 Description=unified-vps-panel web panel (HTTPS $PANEL_PORT)
 After=network-online.target
 Wants=network-online.target
-ConditionPathExists=$PANEL_AUTH
 
 [Service]
 Type=simple
@@ -1815,14 +1812,14 @@ if [[ -s "$STATE_DIR/dnstt.env" ]]; then
     systemctl is-active --quiet vps-autoscript-dnstt \
         || die "vps-autoscript-dnstt died on start; see: journalctl -u vps-autoscript-dnstt"
 fi
-# Web panel: enabled for boot, but its condition skips it until a
-# password is set. Configured means restart it too, so a rerun picks up
-# the new code; disabled by the operator means leave it exactly alone.
+# Web panel: enabled and running, configured or awaiting first-visit
+# setup (code minted now, never logged); disabled means leave it alone.
 if [[ $PANEL_DISABLED -eq 0 ]]; then
-    systemctl enable vps-autoscript-web-panel >/dev/null
-    if [[ -s "$PANEL_AUTH" ]]; then
-        systemctl restart vps-autoscript-web-panel
+    if [[ ! -s "$PANEL_AUTH" ]]; then
+        /usr/bin/python3 "$LIB_DIR/web_panel.py" setup-code >/dev/null
     fi
+    systemctl enable vps-autoscript-web-panel >/dev/null
+    systemctl restart vps-autoscript-web-panel
 fi
 
 # --- vnstat (distro package, current syntax) and fail2ban -------------------
@@ -1906,7 +1903,7 @@ check_port() {   # proto port [loopback]
     fi
 }
 for port in "${PUBLIC_TCP[@]}"; do
-    # 2083 is checked below, and only once the panel is configured.
+    # 2083 is checked below, unless the operator disabled the panel.
     [[ "$port" == "$PANEL_PORT" ]] || check_port tcp "$port"
 done
 for port in "${PUBLIC_UDP[@]}"; do
@@ -1960,60 +1957,39 @@ if [[ -x "$LIB_DIR/web_panel.py" ]]; then
 else
     printf '  FAILED  web_panel.py missing\n'; FAILED=1
 fi
-# Like DNSTT, the panel is required only once it has been configured:
-# no password set is a normal fresh install, not a failure, and a panel
-# the operator disabled is not switched back on to pass a check.
-if [[ -s "$PANEL_AUTH" && $PANEL_DISABLED -eq 0 ]]; then
+# The panel is required unless the operator disabled it: unconfigured
+# still serves the setup page, so a fresh install proves the listener.
+if [[ $PANEL_DISABLED -eq 0 ]]; then
     if systemctl is-active --quiet vps-autoscript-web-panel; then
         printf '  ok      vps-autoscript-web-panel\n'
     else
         printf '  FAILED  vps-autoscript-web-panel\n'; FAILED=1
     fi
     check_port tcp "$PANEL_PORT"
-elif [[ -s "$PANEL_AUTH" ]]; then
-    printf '  ok      web panel configured but disabled (menu web-panel start)\n'
 else
-    printf '  ok      web panel not set up yet (menu web-panel setup)\n'
+    printf '  ok      web panel disabled by operator (menu web-panel start)\n'
 fi
 [[ $FAILED -eq 0 ]] || die "verification failed above; the install is NOT complete. See: systemctl --failed, and $LOG_FILE"
 
-# --- Web panel setup, offered once at the end and never forced. The
-# --- password is the owner's alone: no default exists, nothing here
-# --- generates or prints one, and the prompt runs on /dev/tty so it
-# --- cannot land in the install log. A panel problem here does not
-# --- un-verify the stack above; it is reported and the menu can retry.
-# --- Non-interactive installs skip this entirely and say how, below.
+# --- Web panel first visit. The one-time setup code goes to /dev/tty
+# --- only, never the install log; menu 14 can show it again until used.
 if [[ ! -s "$PANEL_AUTH" ]] && have_tty; then
-    printf '\nSet up web panel now? [y/N] ' > /dev/tty
-    IFS= read -r PANEL_CHOICE < /dev/tty || PANEL_CHOICE=""
-    case "${PANEL_CHOICE,,}" in
-        y|yes)
-            if /usr/bin/python3 "$LIB_DIR/web_panel.py" set-password \
-                    < /dev/tty > /dev/tty 2>&1; then
-                PANEL_DISABLED=0
-                systemctl enable vps-autoscript-web-panel >/dev/null
-                systemctl restart vps-autoscript-web-panel || true
-                sleep 1  # Type=simple: an instant exit still returns 0
-                if systemctl is-active --quiet vps-autoscript-web-panel; then
-                    log "Web panel running: https://$DOMAIN:$PANEL_PORT"
-                else
-                    warn "panel password set, but the unit is not running; see: journalctl -u vps-autoscript-web-panel"
-                fi
-            else
-                warn "web panel setup did not finish; retry any time: menu web-panel setup"
-            fi
-            ;;
-        *) ;;
-    esac
+    PANEL_CODE="$(/usr/bin/python3 "$LIB_DIR/web_panel.py" setup-code)"
+    {
+        printf '\nWeb panel: https://%s:%s\n' "$DOMAIN" "$PANEL_PORT"
+        printf 'One-time setup code: %s\n' "$PANEL_CODE"
+        printf 'Open the URL and create your admin account with that code.\n'
+        printf '(Lost it? menu -> 14 Web Panel -> Status shows it until used.)\n'
+    } > /dev/tty
+    unset PANEL_CODE
 fi
 if [[ -s "$PANEL_AUTH" && $PANEL_DISABLED -eq 0 ]]; then
     PANEL_SUMMARY="https://$DOMAIN:$PANEL_PORT  (menu web-panel status)"
-elif [[ -s "$PANEL_AUTH" ]]; then
-    PANEL_SUMMARY="configured but disabled; switch it on: menu web-panel start"
+elif [[ $PANEL_DISABLED -ne 0 ]]; then
+    PANEL_SUMMARY="disabled; switch it on: menu web-panel start"
 else
-    PANEL_SUMMARY="off; no default password exists. Set yours (10+ characters)
-               with: menu web-panel setup   then open
-               https://$DOMAIN:$PANEL_PORT"
+    PANEL_SUMMARY="https://$DOMAIN:$PANEL_PORT  awaiting first-visit setup;
+               one-time code in menu 14 (no default password)"
 fi
 
 log "Install complete and verified"
