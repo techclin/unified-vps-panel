@@ -888,6 +888,8 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#070b14;border:1px so
 .once{border-color:rgba(255,214,0,.42);background:linear-gradient(180deg,rgba(54,43,8,.72),rgba(20,18,10,.9))}
 .section{margin-top:16px}.split{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(300px,.75fr);gap:16px;align-items:start}
 .foot{color:#5f6c88;font-size:12px;margin-top:28px}
+.credit{text-align:center;color:#7d8aa7;font-size:12.5px;line-height:1.8;margin-top:14px;overflow-wrap:anywhere}
+.credit a{color:#9cecff;font-weight:700;text-decoration:none}.credit a:hover{text-decoration:underline}
 @property --p{syntax:"<number>";inherits:false;initial-value:0}
 .gauges{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;justify-items:center;padding:8px 0 2px}
 .gauge-wrap{text-align:center}.gauge-wrap .label{margin:13px 0 0}
@@ -998,6 +1000,14 @@ if(sp){var misses=0;
 """
 
 
+FOOTER_CREDIT = (
+    '<div class="credit">© 2026 <a href="https://github.com/techclin" '
+    'target="_blank" rel="noopener noreferrer">techclin</a><br>'
+    'Telegram: <a href="https://t.me/+KfbiD7eYYME5Y2Y0" '
+    'target="_blank" rel="noopener noreferrer">'
+    'https://t.me/+KfbiD7eYYME5Y2Y0</a></div>')
+
+
 def page(session, title, body, active="", state=None, eyebrow="VPS Autoscript",
          lede=""):
     flashes = session.pop("flash", []) if session else []
@@ -1049,6 +1059,7 @@ def page(session, title, body, active="", state=None, eyebrow="VPS Autoscript",
  {flash_html}{body}
  <div class="foot">manage.py is the source of truth — terminal, Telegram and
  web all use the same accounts, quotas and service logic.</div>
+ {FOOTER_CREDIT}
 </main></div><script>{JS}</script></body></html>"""
 
 
@@ -1075,7 +1086,7 @@ does the same thing.</p>"""
 <body><div class="login"><div class="loginbox"><div class="card">
 <div class="brand"><div class="mark">V</div><div><b>VPS AUTOSCRIPT</b>
 <small>premium tunnel panel</small></div></div>{inner}
-</div></div></div></body></html>"""
+</div>{FOOTER_CREDIT}</div></div></body></html>"""
 
 
 def login_page(session, error=""):
@@ -1099,7 +1110,7 @@ quotas and tunnels.</p>
 <body><div class="login"><div class="loginbox"><div class="card">
 <div class="brand"><div class="mark">V</div><div><b>VPS AUTOSCRIPT</b>
 <small>premium tunnel panel</small></div></div>{inner}
-</div></div></div></body></html>"""
+</div>{FOOTER_CREDIT}</div></div></body></html>"""
 
 
 def _proc_stat():
@@ -2156,7 +2167,8 @@ class PanelHandler(BaseHTTPRequestHandler):
             traceback.print_exc()
             return self.send_html(
                 "<!doctype html><title>Error</title>"
-                "<p>The panel hit an internal error; see its journal.</p>",
+                "<p>The panel hit an internal error; see its journal.</p>"
+                + FOOTER_CREDIT,
                 status=500)
 
     # -- POST ---------------------------------------------------------------
@@ -2166,12 +2178,13 @@ class PanelHandler(BaseHTTPRequestHandler):
         try:
             form = self.read_form()
         except ValueError as exc:
-            return self.send_html(f"<!doctype html><p>{e(exc)}</p>",
+            return self.send_html(f"<!doctype html><p>{e(exc)}</p>" + FOOTER_CREDIT,
                                   status=413 if "large" in str(exc) else 400)
         if not self.check_csrf(session, form):
             return self.send_html(
                 "<!doctype html><title>Forbidden</title><p>CSRF check "
-                "failed. Reload the page and try again.</p>", status=403)
+                "failed. Reload the page and try again.</p>" + FOOTER_CREDIT,
+                status=403)
         try:
             if path == "/setup":
                 return self._setup(token, session, form)
