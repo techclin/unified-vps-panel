@@ -792,7 +792,11 @@ _STATUS_GROUPS = [
     ("Xray", ("xray",), (),
      tuple(("tcp", n) for n in (8388, 10001, 10002, 10003, 10004, 10005,
                                 10006, 10007, 10085)) + (("udp", 8388),), ()),
-    ("SSH", ("ssh",), (), tuple(("tcp", n) for n in (22, 2222, 2223)), ()),
+    # Socket-activated 24.04: ssh.service is inactive until the first
+    # login after a boot, while ssh.socket holds the ports. Either unit
+    # plus all three ports listening is green.
+    ("SSH", (), ("ssh", "ssh.socket"),
+     tuple(("tcp", n) for n in (22, 2222, 2223)), ()),
     ("Dropbear", ("dropbear",), (), (("tcp", 109), ("tcp", 143)), ()),
     ("WebSocket", ("ssh-ws", "ovpn-ws"), (),
      (("tcp", 10012), ("tcp", 10015)), ()),
@@ -4430,7 +4434,14 @@ def uninstall(state, yes=False):
         # Our drop-in is gone; prove the remaining config is valid before
         # reloading, so root SSH can never be the casualty of an uninstall.
         if subprocess.run(["sshd", "-t"]).returncode == 0:
-            system_run(["systemctl", "reload", "ssh"], check=False)
+            # Socket mode needs the socket restarted to drop our extra
+            # ports (daemon-reload above already reran the generator);
+            # a service reload alone would leave 2222/2223 listening.
+            socket = subprocess.run(
+                ["systemctl", "is-enabled", "--quiet", "ssh.socket"],
+                capture_output=True).returncode == 0
+            system_run(["systemctl", "restart", "ssh.socket"] if socket
+                       else ["systemctl", "reload", "ssh"], check=False)
         else:
             print("sshd -t failed without our drop-in, so SSH was NOT "
                   "reloaded; fix /etc/ssh/sshd_config before you log out")

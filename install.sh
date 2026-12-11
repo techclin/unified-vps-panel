@@ -60,7 +60,7 @@ REPO_RAW="${VPS_AUTOSCRIPT_RAW:-https://raw.githubusercontent.com/techclin/unifi
 # sha256 of the component files in this repo; update these in the same
 # commit whenever manage.py, ssh_ws_proxy.py, ssh_payload_proxy.py,
 # telegram_bot.py, udp53_mux.py or web_panel.py changes.
-MANAGE_SHA256="3527b30cf185dda51af4f62bc46137be0c76b423e16985920b7d1364048ed1b5"
+MANAGE_SHA256="740294704d4609a646dffff9245c1b96bd7062f55d0e0d91a62dbbdcefc4d6d1"
 WS_SHA256="a8163f8178a98b9fb6c966114fbb0c688e9651799e1b993e351aff82f372a9f7"
 TELEGRAM_SHA256="56884134d7bfc69b8c5f507b85043db611e5bfb4268d55c8bf4134e2ebf06221"
 UDP53_SHA256="cef5f7b6b66160de36517c90513b182b452503f9018b4f874161fce25b814680"
@@ -398,31 +398,78 @@ ClientAliveCountMax 3
 Banner $STATE_DIR/banner.plain.txt
 EOF
 sshd -t
-# Ubuntu 24.04 socket-activates SSH: ssh.socket holds port 22 alone and
-# sshd ignores the Port lines above, so 2222/2223 would never listen and
-# ssh.service would sit inactive until the first login. Switch to the
-# traditional service when the socket is enabled (22.04 normally is not).
-# Existing sessions survive (KillMode=process); if the service will not
-# come up, put the socket back rather than leave the box without SSH.
+# Ubuntu 24.04 socket-activates SSH, and it stays that way here.
+# An earlier version switched it to the traditional service (disable and
+# stop ssh.socket, enable ssh, stop ssh, kill the old listener, start
+# ssh). On 11 Dec 2026 that sequence crashed systemd itself on a fresh
+# 24.04 box -- PID 1 caught <ABRT> and froze execution, leaving every
+# later systemctl call at "Transport endpoint is not connected" -- while
+# the identical install an hour earlier was clean. PID 1 aborting is a
+# systemd bug, not something an installer can retry its way out of, so
+# the fix is to never make that sequence of unit changes at all.
+# It is also unnecessary: 24.04 ships sshd-socket-generator, which reads
+# the Port lines above on every daemon-reload and boot and gives them to
+# ssh.socket. sshd still reads the rest of the drop-in (banner, password
+# auth, forwarding) itself; only the listening sockets come from systemd.
+# This is Ubuntu's own documented way to change SSH ports in 24.04.
+# Existing sessions survive a socket restart (KillMode=process), and no
+# daemon-reexec is added anywhere here: re-execing PID 1 has its own
+# freeze bugs on 24.04, and needrestart is list-only in this install.
+# 22.04, and boxes an older version of this script already switched,
+# simply keep the traditional service.
+wait_for_systemd_jobs() {
+    # Let apt's unit work fully settle before touching SSH, so no reload
+    # or restart here ever overlaps a unit that is still stopping.
+    local i
+    for i in $(seq 1 30); do
+        [[ -z "$(systemctl list-jobs --no-legend 2>/dev/null)" ]] && return 0
+        sleep 1
+    done
+    warn "systemd jobs still queued after 30s; continuing carefully"
+}
+ssh_ports_listening() {
+    local port listening
+    listening="$(ss -tln | awk '{print $4}')"
+    for port in 22 2222 2223; do
+        grep -E "[:.]${port}$" <<<"$listening" >/dev/null || return 1
+    done
+}
+ssh_answers() {
+    # A listening socket is not proof: in socket mode systemd holds the
+    # ports even if sshd would die on start. Connect and require the SSH
+    # protocol banner, which also activates ssh.service.
+    python3 -c '
+import socket, sys
+try:
+    with socket.create_connection(("127.0.0.1", 22), timeout=5) as s:
+        sys.exit(0 if s.recv(64).startswith(b"SSH-") else 1)
+except OSError:
+    sys.exit(1)
+'
+}
+SSH_SOCKET=0
+wait_for_systemd_jobs
 if systemctl is-enabled --quiet ssh.socket 2>/dev/null; then
-    log "SSH is socket-activated; switching to the ssh service for 22/2222/2223"
-    systemctl disable ssh.socket
-    systemctl stop ssh.socket
+    SSH_SOCKET=1
+    log "SSH is socket-activated; keeping ssh.socket for 22/2222/2223"
+    systemctl daemon-reload
+    if ! systemctl restart ssh.socket; then
+        systemctl start ssh.socket || true
+        die "ssh.socket would not restart; your current session is untouched, see: journalctl -u ssh.socket"
+    fi
+else
+    systemctl enable ssh >/dev/null 2>&1 || true
+    systemctl restart ssh \
+        || die "could not start SSH; see: journalctl -u ssh"
 fi
-systemctl enable ssh >/dev/null 2>&1 || true
-# Stop, then clear any orphan listener: the socket-activated sshd on
-# 24.04 survives a service restart (KillMode=process, and it is no
-# longer the main pid) and keeps port 22 on the old config while the
-# new sshd takes 2222/2223 -- proven live. Session children are
-# "sshd: user@...", never "[listener]", so logged-in sessions survive.
-systemctl stop ssh || true
-pkill -f 'sshd.*\[listener\]' || true
-sleep 1
-if ! systemctl start ssh; then
-    warn "ssh service would not start; restoring ssh.socket"
-    systemctl enable --now ssh.socket || true
-    die "could not start SSH; socket restored, see: journalctl -u ssh"
-fi
+SSH_OK=0
+for _ in 1 2 3 4 5; do
+    if ssh_ports_listening && ssh_answers; then SSH_OK=1; break; fi
+    sleep 2
+done
+[[ $SSH_OK -eq 1 ]] \
+    || die "SSH is not answering on 22/2222/2223 after the restart; your current session is untouched, see: journalctl -u ssh -u ssh.socket"
+log "SSH answering on 22/2222/2223"
 
 # --- Dropbear: distro package, not an old source build ---------------------
 log "Configuring Dropbear on 109/143"
@@ -1909,7 +1956,16 @@ for download in client-tcp.ovpn client-udp.ovpn index.html; do
     fi
 done
 
-for svc in ssh dropbear haproxy nginx xray ssh-ws ovpn-ws \
+# In socket mode ssh.service may be inactive until the first login;
+# ssh.socket is the unit that must be up (the port checks below prove
+# 22/2222/2223 either way).
+if [[ $SSH_SOCKET -eq 1 ]]; then SSH_UNIT=ssh.socket; else SSH_UNIT=ssh; fi
+if systemctl is-active --quiet "$SSH_UNIT"; then
+    printf '  ok      %s\n' "$SSH_UNIT"
+else
+    printf '  FAILED  %s\n' "$SSH_UNIT"; FAILED=1
+fi
+for svc in dropbear haproxy nginx xray ssh-ws ovpn-ws \
            vps-autoscript-ssh-payload \
            vps-autoscript-stunnel vps-autoscript-udpgw@7100 \
            vps-autoscript-udpgw@7200 vps-autoscript-udpgw@7300 \
