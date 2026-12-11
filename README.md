@@ -42,13 +42,14 @@ Type `menu` after installing. It looks like this (in colour):
 │ SSH 0  VMess 1  VLESS 1  Trojan 1  Shadowsocks 1  Hysteria2 0  Online 0    │
 ╰────────────────────────────────────────────────────────────────────────────╯
 ╭─ MAIN MENU ────────────────────────────────────────────────────────────────╮
-│  1  SSH  22 · WS · SSL              │  8  OpenVPN & UDP  1194 · udpgw      │
-│  2  VMess  WS · gRPC                │  9  All Accounts  online · quota     │
-│  3  VLESS  WS · gRPC                │ 10  System & Tools  ports · cert     │
-│  4  Trojan  WS · gRPC               │ 11  Backup & Restore  rclone         │
-│  5  Shadowsocks  WS · 8388          │ 12  Telegram Bot  panel              │
-│  6  Hysteria2  UDP 53/443 · hopping │ 13  Banner Message                   │
-│  7  DNSTT  DNS tunnel · UDP 53      │ 14  Web Panel  HTTPS 2083            │
+│  1  SSH  22 · WS · SSL              │  9  All Accounts  online · quota     │
+│  2  VMess  WS · gRPC                │ 10  System & Tools  ports · cert     │
+│  3  VLESS  WS · gRPC                │ 11  Backup & Restore  rclone         │
+│  4  Trojan  WS · gRPC               │ 12  Telegram Bot  panel              │
+│  5  Shadowsocks  WS · 8388          │ 13  Banner Message                   │
+│  6  Hysteria2  UDP 53/443 · hopping │ 14  Web Panel  HTTPS 2083            │
+│  7  DNSTT  DNS tunnel · UDP 53      │ 15  Auto Reboot                      │
+│  8  OpenVPN & UDP  1194 · udpgw                                            │
 ├────────────────────────────────────────────────────────────────────────────┤
 │  0  Exit                                                                   │
 ╰────────────────────────────────────────────────────────────────────────────╯
@@ -79,6 +80,10 @@ login, member list, quota and limits, lock, kick, expired accounts.
   HTML so DarkTunnel / HTTP Injector show every rule on its own line
   (plain text for terminal SSH). View, edit, reset, enable or disable
   it in the menu or Telegram.
+- **Auto Reboot** — off by default, on the main menu, in
+  Telegram and in the web panel: every 6, 12 or 24 hours, or every 30 days, with
+  the VPS timezone, the next reboot and a countdown. Counted
+  from when you switch it on, then from each boot.
 - **Tools** — backup and restore, change domain, fix cert, bandwidth,
   ports, restart, update, uninstall.
 - **Speedtest** — the **official Speedtest.net by Ookla** test, in the
@@ -88,8 +93,9 @@ login, member list, quota and limits, lock, kick, expired accounts.
   Ookla, not in this repo); running a test accepts Ookla's licence
   and GDPR terms.
 - **Web panel** — `https://your-domain:2083`, with your server's real
-  Let's Encrypt certificate. Dashboard and accounts from any browser or
-  phone. **No default password:** first visit creates your admin account with a one-time setup code.
+  Let's Encrypt certificate. Live dashboard (CPU, RAM and network charts),
+  every account, and Auto Reboot from any browser or phone — glass design,
+  no CDN, nothing loaded from anywhere else. **No default password:** first visit creates your admin account with a one-time setup code.
 - **Telegram panel** (optional, admins only) — buttons, not commands:
   dashboard, every protocol, create/trial/renew/delete accounts,
   online users, status and backup from your phone.

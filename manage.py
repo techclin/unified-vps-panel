@@ -43,6 +43,8 @@ VPS_AUTOSCRIPT_STATE, VPS_AUTOSCRIPT_XRAY_CONFIG, VPS_AUTOSCRIPT_XRAY_BIN,
 VPS_AUTOSCRIPT_XRAY_ACCESS_LOG, VPS_AUTOSCRIPT_ETC_DIR,
 VPS_AUTOSCRIPT_DOWNLOAD_TOKEN, VPS_AUTOSCRIPT_TELEGRAM_ENV,
 VPS_AUTOSCRIPT_WEBROOT, VPS_AUTOSCRIPT_SYSTEMD_DIR, VPS_AUTOSCRIPT_SHADOW,
+VPS_AUTOSCRIPT_AUTO_REBOOT, VPS_AUTOSCRIPT_LOCALTIME,
+VPS_AUTOSCRIPT_TIMEZONE_FILE,
 and VPS_AUTOSCRIPT_TEST=1, which drops the root requirement and skips
 system-mutating commands (systemctl, useradd, certbot and friends) so the
 state/config logic can be unit-tested in a temp directory.
@@ -77,6 +79,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zoneinfo
 
 TEST_MODE = os.environ.get("VPS_AUTOSCRIPT_TEST") == "1"
 ETC_DIR = os.environ.get("VPS_AUTOSCRIPT_ETC_DIR", "/etc/vps-autoscript")
@@ -140,6 +143,12 @@ BANNER_PLAIN_PATH = os.environ.get(
     "VPS_AUTOSCRIPT_BANNER_PLAIN", f"{ETC_DIR}/banner.plain.txt")
 SSH_ACCOUNTING_PATH = os.environ.get(
     "VPS_AUTOSCRIPT_SSH_ACCOUNTING", f"{ETC_DIR}/ssh-accounting.json")
+AUTO_REBOOT_PATH = os.environ.get(
+    "VPS_AUTOSCRIPT_AUTO_REBOOT", f"{ETC_DIR}/auto-reboot.json")
+LOCALTIME_PATH = os.environ.get("VPS_AUTOSCRIPT_LOCALTIME",
+                                "/etc/localtime")
+TIMEZONE_PATH = os.environ.get("VPS_AUTOSCRIPT_TIMEZONE_FILE",
+                               "/etc/timezone")
 # Official Ookla Speedtest CLI 1.2.0, x86_64 static build. Proprietary,
 # under Ookla's own terms (not GPL, never bundled in this repo): the
 # installer downloads it from Ookla, and a first test retries the same
@@ -3869,47 +3878,427 @@ def restore(path):
 
 
 # --------------------------------------------------------------------------
-# Daily reboot, Telegram setup, uninstall
+# Auto reboot, Telegram setup, uninstall
 # --------------------------------------------------------------------------
 
-def reboot_settings(action, time=None):
-    timer = "vps-autoscript-reboot.timer"
-    if action == "status":
-        drop_in = f"{SYSTEMD_DIR}/{timer}.d/override.conf"
-        if os.path.isfile(drop_in):
-            with open(drop_in, encoding="utf-8") as fh:
-                print("scheduled time override:\n" + fh.read().strip())
-        if TEST_MODE:
-            print("timer state is not available in test mode")
-            return
-        for query in ("is-enabled", "is-active"):
-            result = subprocess.run(["systemctl", query, timer],
-                                    capture_output=True, text=True)
-            print(f"{timer} {query}: {result.stdout.strip() or 'unknown'}")
-        result = subprocess.run(["systemctl", "list-timers", "--no-pager",
-                                 timer], capture_output=True, text=True)
-        if result.stdout.strip():
-            print(result.stdout.strip())
-        return
-    if action == "disable":
-        system_run(["systemctl", "disable", "--now", timer], check=False)
-        print("daily reboot disabled")
-        return
-    if action != "enable":
-        die("reboot-settings takes enable, disable or status")
+# Auto reboot is an elapsed-time interval, never a fixed clock time.
+# OnCalendar= cannot express "every 30 days" (day-of-month steps reset
+# every month), and OnBootSec= would fire at once when switched on after
+# the interval had already passed since boot. OnActiveSec= is relative
+# to the timer starting: choosing an interval schedules the first reboot
+# one full interval from now, and at every boot the enabled timer starts
+# again, so the next reboot is one full interval of uptime later. A
+# manual reboot therefore resets the countdown. Persistent= is not used:
+# it only applies to calendar timers, and a missed calendar reboot must
+# not fire the moment a box comes back. The VPS timezone changes no
+# interval; it is what every panel displays the server and next-reboot
+# times in. This file owns both units dynamically -- the installer only
+# calls "auto-reboot ensure", so a rerun can never overwrite the choice
+# stored in AUTO_REBOOT_PATH with a default.
+AUTO_REBOOT_TIMER = "vps-autoscript-reboot.timer"
+AUTO_REBOOT_SERVICE = "vps-autoscript-reboot.service"
+AUTO_REBOOT_INTERVALS = {
+    "6h": {"seconds": 6 * 60 * 60, "label": "Every 6 hours"},
+    "12h": {"seconds": 12 * 60 * 60, "label": "Every 12 hours"},
+    "24h": {"seconds": 24 * 60 * 60, "label": "Every 24 hours"},
+    "30d": {"seconds": 30 * 24 * 60 * 60, "label": "Every 30 days"},
+}
+
+
+def _auto_reboot_options():
+    return [{"value": value, "label": spec["label"],
+             "seconds": spec["seconds"]}
+            for value, spec in AUTO_REBOOT_INTERVALS.items()]
+
+
+def _normalize_auto_reboot(interval):
+    if interval is None:
+        return None
+    value = str(interval).strip().lower().replace(" ", "")
+    if value in ("", "off", "none", "disable", "disabled"):
+        return None
+    value = {"6hours": "6h", "12hours": "12h", "24hours": "24h",
+             "1d": "24h", "30days": "30d"}.get(value, value)
+    if value not in AUTO_REBOOT_INTERVALS:
+        die("auto reboot interval must be 6h, 12h, 24h, 30d or off")
+    return value
+
+
+def _valid_timezone(name):
+    name = str(name or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_+\-/]+", name):
+        return None
+    try:
+        zoneinfo.ZoneInfo(name)
+    except (KeyError, ValueError, OSError):
+        return None
+    return name
+
+
+def vps_timezone():
+    """The VPS's own default timezone name, e.g. Africa/Lagos.
+
+    timedatectl first (systemd's answer), then the /etc/localtime
+    symlink, then /etc/timezone; $TZ is deliberately ignored, because
+    one shell or service environment is not the server's timezone."""
+    if not TEST_MODE and shutil.which("timedatectl"):
+        try:
+            result = subprocess.run(
+                ["timedatectl", "show", "--property=Timezone", "--value"],
+                capture_output=True, text=True, timeout=5)
+            if result.returncode == 0 and _valid_timezone(result.stdout):
+                return _valid_timezone(result.stdout)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    try:
+        link = os.readlink(LOCALTIME_PATH)
+    except OSError:
+        link = ""
+    if "zoneinfo/" in link:
+        name = _valid_timezone(link.split("zoneinfo/", 1)[1])
+        if name:
+            return name
+    try:
+        with open(TIMEZONE_PATH, encoding="utf-8") as fh:
+            name = _valid_timezone(fh.read())
+        if name:
+            return name
+    except OSError:
+        pass
+    return "Etc/UTC"
+
+
+def _auto_reboot_query():
+    """systemd's real timer state. next_us comes from list-timers, the
+    same schedule `systemctl list-timers` shows the operator -- never a
+    next time calculated here and hoped to match. None means unknown
+    (test mode or systemctl would not answer)."""
+    query = {"active": None, "enabled": None, "next_us": None}
+    if TEST_MODE or not shutil.which("systemctl"):
+        return query
+    try:
+        result = subprocess.run(
+            ["systemctl", "show",
+             "--property=LoadState,ActiveState,UnitFileState",
+             AUTO_REBOOT_TIMER],
+            capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return query
+    props = dict(line.split("=", 1) for line in result.stdout.splitlines()
+                 if "=" in line)
+    if props.get("LoadState") == "not-found":
+        return {"active": False, "enabled": False, "next_us": None}
+    if "ActiveState" in props:
+        query["active"] = props["ActiveState"] == "active"
+        query["enabled"] = props.get("UnitFileState") in (
+            "enabled", "enabled-runtime")
+    try:
+        result = subprocess.run(
+            ["systemctl", "list-timers", "--all", "--no-pager",
+             "--output=json", AUTO_REBOOT_TIMER],
+            capture_output=True, text=True, timeout=10)
+        rows = json.loads(result.stdout or "[]")
+        for row in rows if isinstance(rows, list) else ():
+            if isinstance(row, dict) and row.get("unit") == AUTO_REBOOT_TIMER:
+                nxt = row.get("next")
+                if isinstance(nxt, str) and nxt.isdigit():
+                    nxt = int(nxt)
+                if (isinstance(nxt, (int, float))
+                        and not isinstance(nxt, bool) and nxt > 0):
+                    query["next_us"] = int(nxt)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return query
+
+
+def _read_auto_reboot_state():
+    """(interval-or-None, state-file-exists). A corrupt file is an error,
+    never quietly read as off while a timer may be about to fire."""
+    try:
+        with open(AUTO_REBOOT_PATH, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return None, False
+    except (OSError, ValueError) as exc:
+        die(f"{AUTO_REBOOT_PATH} is not readable JSON: {exc}")
+    if not isinstance(data, dict) or "interval" not in data:
+        die(f"{AUTO_REBOOT_PATH} holds no interval; fix or delete it")
+    try:
+        return _normalize_auto_reboot(data["interval"]), True
+    except ManageError as exc:
+        die(f"{AUTO_REBOOT_PATH}: {exc}")
+
+
+def _auto_reboot_configured(query):
+    """(interval, legacy, state-exists). With no state file, a timer
+    that is actually enabled or active is read back: the old fixed-time
+    daily timer counts as legacy 24h until ensure migrates it."""
+    interval, exists = _read_auto_reboot_state()
+    if exists or not (query["active"] or query["enabled"]):
+        return interval, False, exists
+    text = ""
+    for path in (f"{SYSTEMD_DIR}/{AUTO_REBOOT_TIMER}",
+                 f"{SYSTEMD_DIR}/{AUTO_REBOOT_TIMER}.d/override.conf"):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                text += fh.read()
+        except OSError:
+            pass
+    match = re.search(r"(?m)^OnActiveSec=(6h|12h|24h|30d)\s*$", text)
+    if match:
+        return match.group(1), False, False
+    if re.search(r"(?m)^OnCalendar=\S", text):
+        return "24h", True, False
+    return None, False, False
+
+
+def _auto_reboot_countdown(seconds):
+    seconds = max(0, int(seconds))
+    days, rest = divmod(seconds, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes, secs = divmod(rest, 60)
+    if days:
+        return f"{days}d {hours}h {minutes}m"
+    if hours:
+        return f"{hours}h {minutes}m"
+    if minutes:
+        return f"{minutes}m {secs}s"
+    return f"{secs}s"
+
+
+def _auto_reboot_display(moment):
+    return f"{moment:%a %d %b %Y · %H:%M %Z}"
+
+
+def auto_reboot_status():
+    """The one auto-reboot status every panel shows.
+
+    Returns a dict: enabled (bool, the stored choice), interval
+    ("6h"/"12h"/"24h"/"30d" or None), interval_seconds (int or None),
+    interval_label ("Every 6 hours" ... or "Off"), timezone (the VPS
+    default, e.g. "Africa/Lagos"), now / next_reboot (ISO 8601 with
+    offset in that timezone; next_reboot None when systemd has no run
+    scheduled), now_display / next_reboot_display (human, same
+    timezone), seconds_remaining (int or None), countdown ("5h 59m"
+    or None), timer_active / timer_enabled (bool, or None when
+    systemctl cannot be asked), legacy (old daily timer, not yet
+    migrated), warning (str or None -- show it when set), and options
+    ([{"value", "label", "seconds"}, ...] for the four intervals)."""
+    query = _auto_reboot_query()
+    interval, legacy, exists = _auto_reboot_configured(query)
+    tz_name = vps_timezone()
+    tz = zoneinfo.ZoneInfo(tz_name)
+    now = datetime.datetime.now(tz)
+    nxt = (datetime.datetime.fromtimestamp(query["next_us"] / 1e6, tz)
+           if query["next_us"] else None)
+    remaining = (max(0, int(round((nxt - now).total_seconds())))
+                 if nxt else None)
+    warning = None
+    if legacy:
+        warning = ("legacy fixed-time daily reboot timer; choose an "
+                   "interval to migrate it")
+    elif interval and not exists:
+        warning = "state file missing; interval read from the timer"
+    elif interval and query["active"] is False:
+        warning = ("timer is not active; choose the interval again "
+                   "to schedule it")
+    elif interval and query["active"] and nxt is None:
+        warning = ("timer has no next run; choose the interval again "
+                   "to schedule it")
+    elif interval and query["enabled"] is False:
+        warning = "timer is not enabled for boot; choose the interval again"
+    elif not interval and query["active"]:
+        warning = ("timer is active although auto reboot is off; "
+                   "disable it again")
+    spec = AUTO_REBOOT_INTERVALS.get(interval)
+    return {
+        "enabled": interval is not None,
+        "interval": interval,
+        "interval_seconds": spec["seconds"] if spec else None,
+        "interval_label": spec["label"] if spec else "Off",
+        "timezone": tz_name,
+        "now": now.isoformat(timespec="seconds"),
+        "now_display": _auto_reboot_display(now),
+        "next_reboot": nxt.isoformat(timespec="seconds") if nxt else None,
+        "next_reboot_display": _auto_reboot_display(nxt) if nxt else None,
+        "seconds_remaining": remaining,
+        "countdown": (_auto_reboot_countdown(remaining)
+                      if remaining is not None else None),
+        "timer_active": query["active"],
+        "timer_enabled": query["enabled"],
+        "legacy": legacy,
+        "warning": warning,
+        "options": _auto_reboot_options(),
+    }
+
+
+def _auto_reboot_units(interval):
+    spec = AUTO_REBOOT_INTERVALS[interval]
+    return {
+        f"{SYSTEMD_DIR}/{AUTO_REBOOT_SERVICE}": (
+            "[Unit]\n"
+            "Description=Auto reboot (vps-autoscript)\n\n"
+            "[Service]\n"
+            "Type=oneshot\n"
+            "ExecStart=/usr/bin/systemctl reboot\n"),
+        f"{SYSTEMD_DIR}/{AUTO_REBOOT_TIMER}": (
+            "[Unit]\n"
+            f"Description=Auto reboot {spec['label'].lower()} "
+            "(vps-autoscript)\n\n"
+            "[Timer]\n"
+            f"OnActiveSec={interval}\n"
+            "AccuracySec=1s\n"
+            f"Unit={AUTO_REBOOT_SERVICE}\n\n"
+            "[Install]\n"
+            "WantedBy=timers.target\n"),
+    }
+
+
+def _auto_reboot_systemctl(*args, check=True):
+    result = system_run(["systemctl", *args], check=False,
+                        capture_output=True, text=True)
+    if check and result.returncode:
+        detail = (result.stderr or result.stdout or "").strip()
+        die(f"systemctl {' '.join(args)} failed"
+            + (f": {detail}" if detail else f" ({result.returncode})"))
+    return result
+
+
+def _write_auto_reboot_state(interval):
+    atomic_write(AUTO_REBOOT_PATH,
+                 json.dumps({"interval": interval}, indent=2) + "\n", 0o600)
+
+
+def _remove_auto_reboot_dropin():
+    dropin = f"{SYSTEMD_DIR}/{AUTO_REBOOT_TIMER}.d"
+    if os.path.isdir(dropin):
+        shutil.rmtree(dropin)
+        return True
+    return False
+
+
+def auto_reboot_set(interval=None):
+    """Set auto reboot to "6h", "12h", "24h" or "30d", or off with
+    None (also "off"). Enabling rewrites both units, reloads systemd,
+    enables the timer for boot and restarts it, so the first reboot is
+    one full interval from now and systemd's real next run is checked
+    before success is claimed. Disabling stops and disables the timer
+    and removes the units. Returns auto_reboot_status(); raises
+    ManageError on a bad interval or a systemctl failure."""
+    interval = _normalize_auto_reboot(interval)
+    if interval is None:
+        _auto_reboot_systemctl("disable", "--now", AUTO_REBOOT_TIMER,
+                               check=False)
+        removed = _remove_auto_reboot_dropin()
+        for unit in (AUTO_REBOOT_TIMER, AUTO_REBOOT_SERVICE):
+            try:
+                os.unlink(f"{SYSTEMD_DIR}/{unit}")
+                removed = True
+            except FileNotFoundError:
+                pass
+        _write_auto_reboot_state(None)
+        if removed:
+            _auto_reboot_systemctl("daemon-reload")
+        return auto_reboot_status()
+    _write_auto_reboot_state(interval)
+    _remove_auto_reboot_dropin()  # the old fixed-time override, if any
+    for path, content in _auto_reboot_units(interval).items():
+        atomic_write(path, content, 0o644)
+    _auto_reboot_systemctl("daemon-reload")
+    _auto_reboot_systemctl("enable", AUTO_REBOOT_TIMER)
+    _auto_reboot_systemctl("restart", AUTO_REBOOT_TIMER)
+    status = auto_reboot_status()
+    if not TEST_MODE and (not status["timer_active"]
+                          or not status["next_reboot"]):
+        die(f"{AUTO_REBOOT_TIMER} did not schedule a next run; see: "
+            f"systemctl status {AUTO_REBOOT_TIMER}")
+    return status
+
+
+def auto_reboot_ensure():
+    """Installer entry point. Fresh box: default off, written down, no
+    units. Rerun: the stored choice is kept, and a healthy timer is
+    left strictly alone so its countdown survives the rerun; only a
+    missing, changed, inactive or unscheduled timer is re-applied
+    (which starts a full interval). An enabled legacy daily timer is
+    migrated to 24h, a disabled one removed. Returns the status."""
+    query = _auto_reboot_query()
+    interval, legacy, exists = _auto_reboot_configured(query)
+    if interval is None:
+        stray = (query["active"] or query["enabled"] or any(
+            os.path.exists(f"{SYSTEMD_DIR}/{unit}")
+            for unit in (AUTO_REBOOT_TIMER, AUTO_REBOOT_SERVICE)))
+        if stray:
+            return auto_reboot_set(None)
+        if not exists:
+            _write_auto_reboot_state(None)
+        return auto_reboot_status()
+    if legacy or not exists:
+        return auto_reboot_set(interval)
+    units_match = not os.path.isdir(f"{SYSTEMD_DIR}/{AUTO_REBOOT_TIMER}.d")
+    for path, content in _auto_reboot_units(interval).items():
+        try:
+            with open(path, encoding="utf-8") as fh:
+                units_match = units_match and fh.read() == content
+        except OSError:
+            units_match = False
+    if units_match and query["active"] and query["next_us"]:
+        if not query["enabled"]:
+            _auto_reboot_systemctl("enable", AUTO_REBOOT_TIMER)
+        return auto_reboot_status()
+    return auto_reboot_set(interval)
+
+
+def auto_reboot_summary(status=None):
+    """One line for the installer's final report."""
+    status = status or auto_reboot_status()
+    if not status["enabled"]:
+        text = "off (default; switch on in the menu)"
+    else:
+        text = f"{status['interval_label'].lower()} · {status['timezone']}"
+        if status["next_reboot_display"]:
+            text += (f" · next {status['next_reboot_display']} "
+                     f"(in {status['countdown']})")
+    return text + (f" · warning: {status['warning']}"
+                   if status["warning"] else "")
+
+
+def reboot_settings(action="status", time=None, interval=None):
+    """CLI / terminal wrapper over auto_reboot_status/_set/_ensure.
+    Actions: status, ensure (one summary line), 6h, 12h, 24h, 30d,
+    enable (with interval), disable, off. Returns the status dict."""
     if time:
-        match = re.fullmatch(r"([01]\d|2[0-3]):([0-5]\d)", time)
-        if not match:
-            die("time must be HH:MM, 24-hour")
-        # A drop-in, so the installer's unit is never edited in place. The
-        # empty OnCalendar= first clears the unit's own schedule.
-        atomic_write(f"{SYSTEMD_DIR}/{timer}.d/override.conf",
-                     "[Timer]\nOnCalendar=\n"
-                     f"OnCalendar=*-*-* {time}:00\nPersistent=false\n",
-                     0o644)
-        system_run(["systemctl", "daemon-reload"])
-    system_run(["systemctl", "enable", "--now", timer])
-    print("daily reboot enabled" + (f" at {time} server time" if time else ""))
+        die("the fixed-time daily reboot is gone; choose an interval: "
+            "6h, 12h, 24h or 30d")
+    action = str(action or "status").strip().lower()
+    if action == "ensure":
+        status = auto_reboot_ensure()
+        print(auto_reboot_summary(status))
+        return status
+    if action in AUTO_REBOOT_INTERVALS:
+        status = auto_reboot_set(action)
+    elif action == "enable":
+        if not interval:
+            die("enable needs an interval: 6h, 12h, 24h or 30d")
+        status = auto_reboot_set(interval)
+    elif action in ("disable", "off"):
+        status = auto_reboot_set(None)
+    elif action == "status":
+        status = auto_reboot_status()
+    else:
+        die("auto-reboot takes status, 6h, 12h, 24h, 30d or off")
+    print(f"Auto reboot: {status['interval_label']}")
+    print(f"Timezone:    {status['timezone']} (the VPS default)")
+    print(f"Server time: {status['now_display']}")
+    print("Next reboot: " + (
+        f"{status['next_reboot_display']} (in {status['countdown']})"
+        if status["next_reboot_display"] else "—"))
+    print("Counted from when the timer starts, then from each boot — "
+          "not a fixed clock time; a manual reboot resets it.")
+    if status["warning"]:
+        print(f"warning: {status['warning']}")
+    return status
+
 
 
 def setup_telegram(admins=None, token=None):
@@ -6442,11 +6831,6 @@ def _accounts_menu(state):
 
 
 def _system_menu(state):
-    def reboot_prompt():
-        action = _ask("enable/disable/status", "status").lower()
-        reboot_settings(action, _ask("time HH:MM (blank = unit default)")
-                        or None if action == "enable" else None)
-
     def speed_prompt():
         action = _ask("set/clear/status", "status").lower()
         limit_speed(state, action,
@@ -6477,7 +6861,6 @@ def _system_menu(state):
         ("Clear cache", "", clear_cache),
         ("Clear logs", "", clear_logs),
         ("Speed limit", "tc", speed_prompt),
-        ("Daily reboot", "", reboot_prompt),
         ("Autokill multi-login", "", lambda: autokill_settings(
             _ask("enable/disable/status", "status").lower())),
         ("SlowDNS", "status/setup", lambda: slowdns(
@@ -6518,6 +6901,53 @@ def _telegram_menu(state):
     ]
     _submenu(state, "TELEGRAM BOT", entries,
              note="admin-only · your own token")
+
+
+def _auto_reboot_menu(state):
+    """Main-menu auto reboot: live status above the four intervals, so
+    the countdown on screen is systemd's, refreshed every visit."""
+    while True:
+        _clear()
+        width = _term_width()
+        print("\n".join(_mini_header(state, "AUTO REBOOT", width,
+                                     note="6h · 12h · 24h · 30d")))
+        try:
+            status = auto_reboot_status()
+        except ManageError as exc:
+            print(f"  {_bad('✗')} {exc}")
+            _pause()
+            return
+        rows = [
+            _kv("Status", ("● " if status["enabled"] else "○ ")
+                + status["interval_label"], 13),
+            _kv("Timezone", status["timezone"] + " (VPS default)", 13),
+            _kv("Server time", status["now_display"], 13),
+            _kv("Next reboot", (
+                f"{status['next_reboot_display']} "
+                f"(in {status['countdown']})"
+                if status["next_reboot_display"] else "—"), 13),
+            _dim("Counted from when the timer starts, then from each "
+                 "boot —"),
+            _dim("not a fixed clock time; a manual reboot resets it."),
+        ]
+        if status["warning"]:
+            rows.append(_warn("⚠ " + status["warning"]))
+        print("\n".join(_box("STATUS", rows, width)))
+        entries = [(option["label"],
+                    "current" if option["value"] == status["interval"]
+                    else "",
+                    lambda value=option["value"]: reboot_settings(value))
+                   for option in status["options"]]
+        entries.append(("Disable auto reboot",
+                        "" if status["enabled"] else "current",
+                        lambda: reboot_settings("off")))
+        print("\n".join(_menu_box(
+            "MENU", [(label, hint) for label, hint, _fn in entries],
+            width)))
+        index = _choose(entries)
+        if index is None:
+            return
+        _run_action(entries[index][2])
 
 
 def _banner_menu(state):
@@ -6605,6 +7035,8 @@ def interactive(state):
          lambda: _banner_menu(state)),
         ("Web Panel", f"HTTPS {WEB_PANEL_PORT}",
          lambda: _web_panel_menu(state)),
+        ("Auto Reboot", "6h · 12h · 24h · 30d",
+         lambda: _auto_reboot_menu(state)),
     ]
     while True:
         _clear()
@@ -6758,9 +7190,16 @@ def build_parser():
                         "rclone-copied if a remote is set (for the timer)")
     p.add_argument("--keep", type=int, default=7)
     p = sub.add_parser("restore"); p.add_argument("path")
-    p = sub.add_parser("reboot-settings", aliases=["autoreboot"])
-    p.add_argument("action", choices=("enable", "disable", "status"))
-    p.add_argument("--time", help="HH:MM server time")
+    p = sub.add_parser("auto-reboot",
+                       aliases=["autoreboot", "reboot-settings"])
+    p.add_argument("action", nargs="?", default="status",
+                   choices=("status", "ensure", "enable", "disable",
+                            "off", "6h", "12h", "24h", "30d"),
+                   help="status (default), an interval, or off; "
+                        "ensure is the installer's rerun-safe check")
+    p.add_argument("--interval", choices=("6h", "12h", "24h", "30d"),
+                   help="with enable")
+    p.add_argument("--time", help="gone: intervals are not fixed times")
     p = sub.add_parser("setup-telegram")
     p.add_argument("--admins", help="comma separated Telegram user ids; "
                                     "the token is read from $TELEGRAM_TOKEN "
@@ -6800,13 +7239,17 @@ def main(argv=None):
                     else open(args.file, encoding="utf-8").read())
         banner_action(args.action, text)
         return 0
+    if args.command in ("auto-reboot", "autoreboot", "reboot-settings"):
+        # Independent of the account state; the installer ensures it.
+        reboot_settings(args.action, args.time, args.interval)
+        return 0
     state = load_state()
     command = {"check-login": "online", "quota": "check-limit",
                "xp": "expired", "tendang": "kick",
                "delete-expired": "prune", "addhost": "change-domain",
                "add-hy2": "add-hysteria",
                "panel": "web-panel",
-               "autoreboot": "reboot-settings"}.get(args.command,
+               }.get(args.command,
                                                      args.command)
     if command is None:
         interactive(state)
@@ -6910,8 +7353,6 @@ def main(argv=None):
     elif command == "backup":
         auto_backup(state, args.keep) if args.auto else backup(state,
                                                                args.path)
-    elif command == "reboot-settings":
-        reboot_settings(args.action, args.time)
     elif command == "setup-telegram":
         setup_telegram(args.admins)
     elif command == "web-panel":

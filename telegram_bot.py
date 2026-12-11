@@ -82,6 +82,7 @@ COMMANDS = [
     ("speedtest", "Ookla Speedtest"),
     ("backup", "Dated backup on the server"),
     ("banner", "SSH banner message"),
+    ("autoreboot", "Auto reboot 6h/12h/24h/30d"),
     ("help", "Typed commands"),
 ]
 
@@ -96,6 +97,7 @@ The buttons do all of this — these are the fallback.
 /addhysteria &lt;name&gt; &lt;days&gt; [quota GB] [devices]
 /dnstt — DNSTT status and records
 /banner — SSH banner message
+/autoreboot — auto reboot 6h · 12h · 24h · 30d
 /trial &lt;kind&gt; [days] [quota GB]
 /delete &lt;kind&gt; &lt;name&gt; — asks to confirm
 /checklogin [kind]
@@ -502,7 +504,8 @@ class Panel:
             [btn("🛠 System", "system"), btn("🚀 Speedtest", "speedtest")],
             [btn("💾 Backup", "backup"),
              btn("📜 Banner Message", "banner")],
-            [btn("🔄 Refresh", "menu")],
+            [btn("🔁 Auto Reboot", "autoreboot"),
+             btn("🔄 Refresh", "menu")],
         ]
         return fit(lines), kb(*rows)
 
@@ -536,11 +539,20 @@ class Panel:
         optional = []
         if not state.get("dnstt", {}).get("enabled"):
             optional.append("⚪ DNSTT — not enabled")
-        for unit, label in (("vps-autoscript-reboot.timer", "Auto-reboot"),
-                            ("vps-autoscript-slowdns", "SlowDNS (iodine)")):
-            active = mg._unit_active(unit)
-            optional.append(f"{'🟢' if active else '⚪'} {label} — "
-                            + ("on" if active else "off, optional"))
+        try:
+            reboot = mg.auto_reboot_status()
+            optional.append(
+                f"{'🟢' if reboot['enabled'] else '⚪'} Auto Reboot — "
+                + (esc(reboot["interval_label"])
+                   + (f" · next {esc(reboot['next_reboot_display'])} "
+                      f"(in {esc(reboot['countdown'])})"
+                      if reboot["next_reboot_display"] else "")
+                   if reboot["enabled"] else "off, optional"))
+        except Exception:
+            optional.append("🟡 Auto Reboot — status unavailable")
+        active = mg._unit_active("vps-autoscript-slowdns")
+        optional.append(f"{'🟢' if active else '⚪'} SlowDNS (iodine) — "
+                        + ("on" if active else "off, optional"))
         lines += ["", "<b>Optional</b>"] + optional
         rows = [[btn("🔄 Refresh", "status"), btn("🔌 Ports", "ports")]]
         if not state.get("dnstt", {}).get("enabled"):
@@ -1349,6 +1361,70 @@ class Panel:
                    "disable": "✅ <b>Banner disabled.</b> Text kept."}
         return self.banner_screen(notices[action])
 
+    def auto_reboot_screen(self, notice=None):
+        # manage.py's status whole: stored interval, the VPS default
+        # timezone, and systemd's real next run with its countdown.
+        status = self.mg.auto_reboot_status()
+        lines = ["🔁 <b>Auto Reboot</b>"]
+        if notice:
+            lines += ["", notice]
+        lines += [
+            "",
+            ("🟢 <b>" + esc(status["interval_label"]) + "</b>"
+             if status["enabled"] else "⚪ <b>Off</b>"),
+            f"🌍 Timezone <b>{esc(status['timezone'])}</b> "
+            "<i>(VPS default)</i>",
+            f"🕐 Server time {esc(status['now_display'])}",
+            "⏭ Next reboot " + (
+                f"<b>{esc(status['next_reboot_display'])}</b> "
+                f"(in {esc(status['countdown'])})"
+                if status["next_reboot_display"] else "—"),
+            "",
+            "<i>Counted from when the timer starts, then from each "
+            "boot — not a fixed clock time. A manual reboot resets "
+            "it.</i>",
+        ]
+        if status["warning"]:
+            lines += ["", f"🟡 {esc(status['warning'])}"]
+        buttons = [btn(("✅ " if option["value"] == status["interval"]
+                        else "")
+                       + option["label"].removeprefix("Every "),
+                       f"autoreboot|set|{option['value']}")
+                   for option in status["options"]]
+        rows = [buttons[:2], buttons[2:]]
+        if status["enabled"]:
+            rows.append([btn("⏻ Disable auto reboot", "autoreboot|off")])
+        rows += [[btn("🔄 Refresh", "autoreboot")],
+                 [btn("⬅️ Main menu", "menu")]]
+        return fit(lines), kb(*rows)
+
+    def auto_reboot_confirm(self, interval):
+        if interval is None:
+            return ("🔁 <b>Auto Reboot</b>\n\nDisable auto reboot?\n"
+                    "<i>The VPS will stay up until you reboot it "
+                    "yourself.</i>",
+                    kb([btn("⏻ Yes, disable", "autoreboot|offyes")],
+                       [btn("⬅️ Cancel", "autoreboot")]))
+        options = {option["value"]: option
+                   for option in self.mg.auto_reboot_status()["options"]}
+        if interval not in options:
+            raise ValueError("that button is out of date — tap /menu")
+        label = options[interval]["label"]
+        return (f"🔁 <b>Auto Reboot</b>\n\n"
+                f"Reboot the VPS <b>{esc(label.lower())}</b>?\n\n"
+                "<i>The first reboot is one full interval from now, "
+                "then one interval after each boot. Connected users "
+                "are dropped at every reboot.</i>",
+                kb([btn("✅ Yes, enable", f"autoreboot|yes|{interval}")],
+                   [btn("⬅️ Cancel", "autoreboot")]))
+
+    def do_auto_reboot(self, interval):
+        status = self.mg.auto_reboot_set(interval)
+        notice = (f"✅ <b>Auto reboot: {esc(status['interval_label'])}."
+                  "</b>" if status["enabled"]
+                  else "✅ <b>Auto reboot disabled.</b>")
+        return self.auto_reboot_screen(notice)
+
     def ovpn_files_screen(self):
         state = self.state()
         self._quiet(self.mg.ensure_openvpn_client_files, state)
@@ -1627,6 +1703,8 @@ class Panel:
             return self.dnstt_screen()
         if command == "banner":
             return self.banner_screen()
+        if command == "autoreboot":
+            return self.auto_reboot_screen()
         if command == "trial":
             if len(args) not in (1, 2, 3):
                 raise ValueError("usage: /trial <kind> [days] [quota GB]")
@@ -1730,6 +1808,17 @@ class Panel:
             if sub in ("resetyes", "disableyes", "enable"):
                 return self.do_banner(sub.replace("yes", "")), None, True
             return self.banner_screen(), None, False
+        if action == "autoreboot":
+            sub = parts[1] if len(parts) > 1 else None
+            if sub == "set" and len(parts) > 2:
+                return self.auto_reboot_confirm(parts[2]), None, False
+            if sub == "yes" and len(parts) > 2:
+                return self.do_auto_reboot(parts[2]), None, True
+            if sub == "off":
+                return self.auto_reboot_confirm(None), None, False
+            if sub == "offyes":
+                return self.do_auto_reboot(None), None, True
+            return self.auto_reboot_screen(), None, False
         if action == "ovpnfiles":
             return self.ovpn_files_screen(), None, False
         if action == "backup":

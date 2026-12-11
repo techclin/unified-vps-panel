@@ -824,120 +824,499 @@ def start_speedtest():
 
 
 CSS = """
-*{box-sizing:border-box}html{color-scheme:dark}
-body{margin:0;font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:#070a12;color:#e8ecf6}
-body:before{content:"";position:fixed;inset:0;pointer-events:none;background:radial-gradient(720px 420px at 12% -8%,rgba(0,229,255,.14),transparent 65%),radial-gradient(760px 460px at 92% 0,rgba(140,82,255,.15),transparent 65%),linear-gradient(180deg,#090d18,#06080f)}
-a{color:#54e3ff;text-decoration:none}a:hover{text-decoration:underline}
-.shell{position:relative;display:grid;grid-template-columns:238px minmax(0,1fr);min-height:100vh}
-.side{position:sticky;top:0;height:100vh;padding:22px 16px;border-right:1px solid rgba(148,170,220,.14);background:rgba(8,11,20,.82);backdrop-filter:blur(14px);overflow:auto}
-.brand{display:flex;gap:11px;align-items:center;padding:2px 6px 20px}
-.mark{width:38px;height:38px;border-radius:12px;display:grid;place-items:center;font-weight:900;color:#061018;background:linear-gradient(135deg,#00e5ff,#8c52ff);box-shadow:0 8px 26px rgba(0,190,255,.25)}
-.brand b{display:block;letter-spacing:.08em;font-size:13px}.brand small{color:#8d99b5}
-.navlabel{margin:18px 8px 7px;color:#66738f;font-size:11px;font-weight:800;letter-spacing:.16em;text-transform:uppercase}
-.nav{display:grid;gap:3px}.nav a{display:flex;align-items:center;gap:10px;padding:9px 10px;border-radius:11px;color:#b9c3d9;font-weight:600}
-.nav a:hover{background:rgba(120,150,220,.09);text-decoration:none;color:#fff}
-.nav a.on{background:linear-gradient(90deg,rgba(0,229,255,.16),rgba(140,82,255,.12));color:#fff;box-shadow:inset 0 0 0 1px rgba(84,227,255,.18)}
-.nav i{font-style:normal;width:20px;text-align:center;color:#54e3ff}.nav em{margin-left:auto;font-style:normal;color:#7d8aa7;font-size:12px}
-.main{min-width:0;padding:28px clamp(16px,3.4vw,42px) 54px;max-width:1320px;width:100%;margin:0 auto}
-.top{display:flex;justify-content:space-between;gap:18px;align-items:flex-start;margin-bottom:22px}
-.eyebrow{color:#54e3ff;font-size:11px;font-weight:900;letter-spacing:.18em;text-transform:uppercase}
-h1{font-size:clamp(27px,4vw,40px);line-height:1.08;margin:5px 0 7px;letter-spacing:-.035em}
-h2{font-size:18px;margin:0 0 5px;letter-spacing:-.015em}h3{font-size:15px;margin:0}
-.lede,.muted{color:#94a1bc}.lede{margin:0;max-width:760px}
-.userbox{display:flex;gap:9px;align-items:center;white-space:nowrap}.avatar{width:34px;height:34px;border-radius:50%;display:grid;place-items:center;background:#17213a;border:1px solid #2b3b61;font-weight:800}
-.grid{display:grid;gap:16px}.cols2{grid-template-columns:repeat(2,minmax(0,1fr))}.cols3{grid-template-columns:repeat(3,minmax(0,1fr))}.cols4{grid-template-columns:repeat(4,minmax(0,1fr))}
-.card{background:linear-gradient(180deg,rgba(20,28,48,.88),rgba(11,16,29,.92));border:1px solid rgba(148,170,220,.15);border-radius:19px;padding:19px;box-shadow:0 18px 45px rgba(0,0,0,.22)}
-.cardhead{display:flex;justify-content:space-between;gap:14px;align-items:flex-start;margin-bottom:15px}
-.stat{font-size:30px;font-weight:850;letter-spacing:-.04em;line-height:1.1}.stat small{font-size:13px;color:#8d99b5;letter-spacing:0}
-.label{color:#7d8aa7;font-size:11px;font-weight:850;letter-spacing:.14em;text-transform:uppercase;margin-bottom:8px}
-.bar{height:9px;border-radius:99px;background:#1a243c;overflow:hidden;margin-top:11px}
-.bar span{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,#00c9a7,#00e5ff)}
-.bar.warn span{background:linear-gradient(90deg,#ffb300,#ffd600)}.bar.bad span{background:linear-gradient(90deg,#ff416c,#ff6b35)}
-.bar.unlimited span{width:100%;background:repeating-linear-gradient(115deg,rgba(84,227,255,.42) 0 8px,rgba(140,82,255,.18) 8px 16px)}
-.quota-top{display:flex;justify-content:space-between;gap:12px;align-items:baseline}.quota-top span{color:#94a1bc;font-size:12.5px;text-align:right}
-.quota .bar{margin-top:7px}.quota.compact strong{font-size:13.5px}.quota.compact .bar{height:7px}
-.services{display:grid;grid-template-columns:repeat(auto-fit,minmax(138px,1fr));gap:9px}
-.service{display:flex;gap:9px;align-items:center;padding:10px 11px;border-radius:12px;background:rgba(7,11,20,.55);border:1px solid rgba(148,170,220,.1);font-weight:650}
-.dot{width:9px;height:9px;border-radius:50%;background:#5c6882;flex:none}.dot.green{background:#00e676;box-shadow:0 0 12px rgba(0,230,118,.65)}.dot.amber{background:#ffd600;box-shadow:0 0 12px rgba(255,214,0,.5)}.dot.red{background:#ff5252;box-shadow:0 0 12px rgba(255,82,82,.55)}
-.proto{display:block;color:inherit;transition:.16s}.proto:hover{transform:translateY(-2px);text-decoration:none;border-color:rgba(84,227,255,.42)}
-.proto .glyph{font-size:22px;color:#54e3ff}.proto p{color:#8d99b5;margin:4px 0 16px;font-size:13px}
-.btn,button.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;border:1px solid rgba(148,170,220,.22);background:#16203a;color:#e8ecf6;border-radius:11px;padding:9px 14px;font:inherit;font-weight:750;cursor:pointer}
-.btn:hover{border-color:rgba(84,227,255,.55);text-decoration:none}.btn.primary{background:linear-gradient(135deg,#00b8d9,#7047e8);border:0;color:white}.btn.danger{background:rgba(255,65,108,.13);border-color:rgba(255,82,82,.38);color:#ff9db1}.btn.ghost{background:transparent}
-.mini{border:1px solid rgba(148,170,220,.2);background:#131d33;color:#b9c3d9;border-radius:8px;padding:3px 9px;font:inherit;font-size:12px;font-weight:750;cursor:pointer}
-.actions{display:flex;flex-wrap:wrap;gap:9px;align-items:center}.actions form{display:inline}
-.field{display:grid;gap:6px;margin-bottom:13px}.field>span{font-size:12.5px;font-weight:800;color:#b9c3d9}.field small{color:#74819e}
-input,textarea,select{width:100%;border:1px solid #263554;background:#080d18;color:#f2f5ff;border-radius:11px;padding:10px 12px;font:inherit;outline:none}
-input:focus,textarea:focus,select:focus{border-color:#00b8d9;box-shadow:0 0 0 3px rgba(0,229,255,.13)}
-textarea{min-height:300px;resize:vertical;font:13px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-.formgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 13px}.check{display:flex;gap:9px;align-items:center;color:#b9c3d9;margin:4px 0 14px}.check input{width:auto}
-.flash{border-radius:14px;padding:12px 15px;margin-bottom:14px;border:1px solid}.flash.ok{background:rgba(0,230,118,.09);border-color:rgba(0,230,118,.32)}.flash.warn{background:rgba(255,214,0,.09);border-color:rgba(255,214,0,.34)}.flash.error{background:rgba(255,65,108,.1);border-color:rgba(255,82,82,.4)}
-.tablewrap{overflow:auto;border:1px solid rgba(148,170,220,.13);border-radius:16px}
-table{width:100%;border-collapse:collapse;min-width:760px}th{text-align:left;color:#74819e;font-size:11px;letter-spacing:.12em;text-transform:uppercase;padding:12px 14px;background:rgba(7,11,20,.7)}
-td{padding:13px 14px;border-top:1px solid rgba(148,170,220,.09);vertical-align:middle}tr:hover td{background:rgba(84,227,255,.025)}
-td .quota{min-width:190px}.name{font-weight:850;color:#fff}.sub{color:#7d8aa7;font-size:12.5px}
-.pill{display:inline-block;border-radius:99px;padding:3px 9px;font-size:11px;font-weight:900;letter-spacing:.04em}.pill.good{background:rgba(0,230,118,.12);color:#62f0a4}.pill.bad{background:rgba(255,82,82,.13);color:#ff9d9d}.pill.dim{background:#1a243c;color:#94a1bc}
-.kv{display:grid;grid-template-columns:minmax(120px,.75fr) minmax(0,1.5fr);gap:16px;padding:9px 0;border-bottom:1px solid rgba(148,170,220,.09)}
-.kv span{color:#7d8aa7}.kv strong{overflow-wrap:anywhere}
-.copy{background:#070b14;border:1px solid rgba(148,170,220,.14);border-radius:13px;padding:11px 12px;margin-top:10px}
-.copy-head{display:flex;justify-content:space-between;gap:10px;color:#94a1bc;font-size:12px;font-weight:800;margin-bottom:7px}.copy-actions{display:flex;gap:6px}
-code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.copy code{display:block;overflow-wrap:anywhere;color:#9cecff;font-size:12.5px}
-pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#070b14;border:1px solid rgba(148,170,220,.13);border-radius:13px;padding:14px;color:#c5d0e8;font-size:12.5px}
-.search{display:flex;gap:9px;min-width:min(360px,100%)}.empty{padding:34px;text-align:center;color:#8d99b5}
-.login{position:relative;min-height:100vh;display:grid;place-items:center;padding:20px}.loginbox{width:min(430px,100%)}
-.loginbox .card{padding:28px}.loginbox .brand{padding:0 0 22px}.loginbox .btn{width:100%;padding:12px}
-.once{border-color:rgba(255,214,0,.42);background:linear-gradient(180deg,rgba(54,43,8,.72),rgba(20,18,10,.9))}
-.section{margin-top:16px}.split{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(300px,.75fr);gap:16px;align-items:start}
-.foot{color:#5f6c88;font-size:12px;margin-top:28px}
-.credit{text-align:center;color:#7d8aa7;font-size:12.5px;line-height:1.8;margin-top:14px;overflow-wrap:anywhere}
-.credit a{color:#9cecff;font-weight:700;text-decoration:none}.credit a:hover{text-decoration:underline}
-@property --p{syntax:"<number>";inherits:false;initial-value:0}
-.gauges{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;justify-items:center;padding:8px 0 2px}
-.gauge-wrap{text-align:center}.gauge-wrap .label{margin:13px 0 0}
-.gauge{--p:0;position:relative;width:198px;height:198px;border-radius:50%;display:grid;place-items:center;background:conic-gradient(from -90deg,var(--c1) 0,var(--c2) calc(var(--p)*1%),#1a243c calc(var(--p)*1%));box-shadow:0 14px 38px rgba(0,0,0,.35),inset 0 0 0 1px rgba(148,170,220,.14);transition:--p .45s ease}
-.gauge:before{content:"";position:absolute;inset:14px;border-radius:50%;background:linear-gradient(180deg,#0d1426,#080c16);border:1px solid rgba(148,170,220,.12)}
-.gauge.down{--c1:#00c9a7;--c2:#00e5ff}.gauge.up{--c1:#7047e8;--c2:#c084fc}
-.gauge-inner{position:relative;text-align:center;padding:0 12px}
-.gauge-inner b{display:block;font-size:37px;font-weight:880;letter-spacing:-.045em;line-height:1.05}
-.gauge-inner span{color:#8d99b5;font-size:12px;font-weight:800;letter-spacing:.12em;text-transform:uppercase}
-.speedrun{display:flex;gap:14px;align-items:center}
-.spinner{width:20px;height:20px;flex:none;border-radius:50%;border:3px solid rgba(84,227,255,.2);border-top-color:#54e3ff;animation:spin .8s linear infinite}
+*{box-sizing:border-box}html{color-scheme:dark;scroll-behavior:smooth}
+:root{--bg:#05070d;--ink:#eef2ff;--mut:#98a5c2;--dim:#6d7a99;--line:rgba(159,178,230,.14);
+--glass:linear-gradient(155deg,rgba(30,40,72,.72),rgba(12,17,34,.78) 55%,rgba(9,12,24,.86));
+--cyan:#22d3ee;--violet:#8b5cf6;--mint:#2ee6a8;--rose:#fb5e7e;--amber:#fbbf24;
+--r:20px;--shadow:0 22px 55px rgba(0,0,0,.42),inset 0 1px 0 rgba(255,255,255,.07)}
+body{margin:0;font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Inter,Helvetica,Arial,sans-serif;background:var(--bg);color:var(--ink);-webkit-font-smoothing:antialiased;overflow-x:hidden}
+body:before{content:"";position:fixed;inset:-22vmax;z-index:-2;pointer-events:none;background:
+ radial-gradient(46vmax 34vmax at 12% 4%,rgba(0,199,255,.24),transparent 64%),
+ radial-gradient(42vmax 36vmax at 90% 0%,rgba(124,58,237,.28),transparent 65%),
+ radial-gradient(36vmax 30vmax at 72% 96%,rgba(0,201,167,.13),transparent 66%),
+ radial-gradient(28vmax 24vmax at 4% 92%,rgba(219,39,119,.11),transparent 66%),
+ linear-gradient(180deg,#080c18,#05070d 60%);animation:aurora 26s ease-in-out infinite alternate}
+body:after{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;opacity:.5;background:
+ linear-gradient(rgba(148,178,255,.028) 1px,transparent 1px),
+ linear-gradient(90deg,rgba(148,178,255,.028) 1px,transparent 1px);background-size:44px 44px;
+ -webkit-mask-image:radial-gradient(90% 70% at 50% 0%,#000,transparent);mask-image:radial-gradient(90% 70% at 50% 0%,#000,transparent)}
+@keyframes aurora{from{transform:translate3d(-2%,-1%,0) rotate(0)}to{transform:translate3d(2%,2%,0) rotate(4deg)}}
+@keyframes rise{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
+@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(46,230,168,.55)}70%{box-shadow:0 0 0 8px rgba(46,230,168,0)}100%{box-shadow:0 0 0 0 rgba(46,230,168,0)}}
 @keyframes spin{to{transform:rotate(360deg)}}
-@media(prefers-reduced-motion:reduce){.spinner{animation:none}.gauge,.speedprogress .bar span{transition:none}}
+a{color:#67e8f9;text-decoration:none}a:hover{text-decoration:underline}
+::selection{background:rgba(34,211,238,.35)}
+:focus-visible{outline:2px solid var(--cyan);outline-offset:2px;border-radius:8px}
+.ic{width:19px;height:19px;flex:none;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.shell{position:relative;display:grid;grid-template-columns:264px minmax(0,1fr);min-height:100vh}
+/* ---- sidebar / drawer ---- */
+.side{position:sticky;top:0;height:100vh;height:100dvh;padding:24px 16px 20px;overflow-y:auto;scrollbar-width:none;
+ background:linear-gradient(180deg,rgba(13,18,36,.78),rgba(7,10,20,.86));border-right:1px solid var(--line);
+ backdrop-filter:blur(22px) saturate(150%);-webkit-backdrop-filter:blur(22px) saturate(150%);z-index:40}
+.side::-webkit-scrollbar{display:none}
+.brand{display:flex;gap:12px;align-items:center;padding:2px 6px 22px}
+.mark{position:relative;width:44px;height:44px;flex:none;border-radius:14px;display:grid;place-items:center;color:#fff;
+ background:linear-gradient(135deg,#06b6d4,#6366f1 55%,#a855f7);box-shadow:0 12px 30px rgba(80,90,255,.45),inset 0 1px 0 rgba(255,255,255,.45)}
+.mark .ic{width:24px;height:24px;stroke-width:2.1}
+.brand b{display:block;letter-spacing:.09em;font-size:13px;background:linear-gradient(90deg,#fff,#a5f3fc);-webkit-background-clip:text;background-clip:text;color:transparent}
+.brand small{color:var(--dim);font-size:11.5px;letter-spacing:.04em}
+.navlabel{margin:20px 10px 7px;color:#5b688a;font-size:10.5px;font-weight:850;letter-spacing:.2em;text-transform:uppercase}
+.nav{display:grid;gap:3px}
+.nav a{position:relative;display:flex;align-items:center;gap:11px;padding:10px 12px;border-radius:13px;color:#aebad6;font-weight:650;font-size:14.5px;transition:background .18s,color .18s,transform .18s}
+.nav a .ic{color:#71809f;transition:color .18s}
+.nav a:hover{background:rgba(130,160,235,.09);text-decoration:none;color:#fff;transform:translateX(2px)}
+.nav a:hover .ic{color:var(--cyan)}
+.nav a.on{color:#fff;background:linear-gradient(92deg,rgba(34,211,238,.18),rgba(139,92,246,.16));box-shadow:inset 0 0 0 1px rgba(103,232,249,.24),0 8px 22px rgba(20,60,140,.25)}
+.nav a.on:before{content:"";position:absolute;left:-16px;top:22%;bottom:22%;width:3px;border-radius:3px;background:linear-gradient(180deg,var(--cyan),var(--violet));box-shadow:0 0 12px var(--cyan)}
+.nav a.on .ic{color:#67e8f9}
+.nav em{margin-left:auto;font-style:normal;font-size:11.5px;font-weight:800;color:#93a3c4;background:rgba(130,160,235,.13);border:1px solid rgba(159,178,230,.14);border-radius:99px;padding:1px 8px}
+.sidefoot{margin:24px 6px 0;padding:14px;border-radius:16px;font-size:12px;color:var(--mut);
+ background:linear-gradient(150deg,rgba(34,211,238,.1),rgba(139,92,246,.1));border:1px solid rgba(103,232,249,.16)}
+.sidefoot b{color:#e0f7ff;display:flex;gap:8px;align-items:center;margin-bottom:3px}
+.scrim{display:none}.topbar{display:none}.tabbar{display:none}
+/* ---- layout / header ---- */
+.main{min-width:0;padding:32px clamp(16px,3.4vw,44px) 60px;max-width:1360px;width:100%;margin:0 auto}
+.main>*{animation:rise .5s cubic-bezier(.2,.8,.2,1) both}
+.main>*:nth-child(2){animation-delay:.05s}.main>*:nth-child(3){animation-delay:.1s}
+.main>*:nth-child(4){animation-delay:.15s}.main>*:nth-child(n+5){animation-delay:.2s}
+.top{display:flex;justify-content:space-between;gap:18px;align-items:flex-start;margin-bottom:24px}
+.eyebrow{display:inline-flex;align-items:center;gap:8px;color:#67e8f9;font-size:10.5px;font-weight:900;letter-spacing:.22em;text-transform:uppercase}
+.eyebrow:before{content:"";width:22px;height:2px;border-radius:2px;background:linear-gradient(90deg,var(--cyan),transparent)}
+h1{font-size:clamp(28px,4.4vw,42px);line-height:1.05;margin:7px 0 7px;letter-spacing:-.038em;font-weight:850;
+ background:linear-gradient(95deg,#fff 30%,#b9c8ee);-webkit-background-clip:text;background-clip:text;color:transparent}
+h2{font-size:17.5px;margin:0 0 5px;letter-spacing:-.018em}h3{font-size:15px;margin:0}
+.lede,.muted{color:var(--mut)}.lede{margin:0;max-width:780px}
+.userbox{display:flex;gap:11px;align-items:center;white-space:nowrap;padding:7px 8px 7px 7px;border-radius:99px;
+ background:rgba(16,22,42,.62);border:1px solid var(--line);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
+.avatar{width:36px;height:36px;border-radius:50%;display:grid;place-items:center;font-weight:850;color:#fff;
+ background:linear-gradient(135deg,#0ea5b7,#7c3aed);box-shadow:0 6px 16px rgba(80,90,255,.4),inset 0 1px 0 rgba(255,255,255,.4)}
+.userbox .btn{border-radius:99px;padding:7px 13px}
+.grid{display:grid;gap:16px}.cols2{grid-template-columns:repeat(2,minmax(0,1fr))}.cols3{grid-template-columns:repeat(3,minmax(0,1fr))}.cols4{grid-template-columns:repeat(4,minmax(0,1fr))}
+.card{position:relative;background:var(--glass);border:1px solid var(--line);border-radius:var(--r);padding:20px;
+ box-shadow:var(--shadow);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%)}
+.cardhead{display:flex;justify-content:space-between;gap:14px;align-items:flex-start;margin-bottom:15px;flex-wrap:wrap}
+.stat{font-size:31px;font-weight:860;letter-spacing:-.042em;line-height:1.08;font-variant-numeric:tabular-nums}
+.stat small{font-size:13px;color:var(--dim);letter-spacing:0;font-weight:650}
+.label{color:var(--dim);font-size:10.5px;font-weight:880;letter-spacing:.17em;text-transform:uppercase;margin-bottom:9px}
+.section{margin-top:16px}.split{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(300px,.75fr);gap:16px;align-items:start}
+.foot{color:#525f7e;font-size:12px;margin-top:30px;text-align:center}
+.credit{text-align:center;color:var(--dim);font-size:12.5px;line-height:1.85;margin-top:10px;overflow-wrap:anywhere}
+.credit a{color:#9cecff;font-weight:700}
+/* ---- dashboard hero, rings, charts ---- */
+.hero{overflow:hidden;padding:24px;background:
+ radial-gradient(560px 240px at 8% -30%,rgba(34,211,238,.3),transparent 65%),
+ radial-gradient(520px 260px at 96% 120%,rgba(168,85,247,.32),transparent 65%),
+ linear-gradient(150deg,rgba(28,38,74,.82),rgba(11,15,32,.88))}
+.hero-grid{display:flex;gap:20px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.hero-id{display:flex;gap:16px;align-items:center;min-width:0}
+.hero-id .mark{width:58px;height:58px;border-radius:18px}.hero-id .mark .ic{width:31px;height:31px}
+.hero-domain{font-size:clamp(19px,3vw,26px);font-weight:850;letter-spacing:-.03em;overflow-wrap:anywhere;line-height:1.15}
+.hero-sub{color:#a9b7d8;font-size:13px;margin-top:3px;overflow-wrap:anywhere}
+.livedot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--mint);animation:pulse 2s infinite;vertical-align:1px}
+.hero-stats{display:flex;gap:10px;flex-wrap:wrap}
+.hero-stat{min-width:118px;padding:13px 17px;border-radius:16px;background:rgba(6,9,20,.46);border:1px solid rgba(180,200,255,.15);backdrop-filter:blur(10px)}
+.hero-stat b{display:block;font-size:25px;letter-spacing:-.035em;line-height:1.1;font-variant-numeric:tabular-nums}
+.hero-stat span{color:var(--mut);font-size:10.5px;font-weight:850;letter-spacing:.14em;text-transform:uppercase}
+.hero-stat a{color:inherit}.hero-stat a:hover{text-decoration:none}
+@property --p{syntax:"<number>";inherits:false;initial-value:0}
+.rescard{overflow:hidden}
+.res-top{display:flex;gap:16px;align-items:center}
+.ring{--p:0;position:relative;width:112px;height:112px;flex:none;border-radius:50%;display:grid;place-items:center;
+ background:conic-gradient(from -90deg,var(--c1),var(--c2) calc(var(--p)*1%),rgba(130,155,220,.13) calc(var(--p)*1%));
+ box-shadow:0 12px 30px rgba(0,0,0,.35),inset 0 0 0 1px rgba(180,200,255,.1);transition:--p .7s cubic-bezier(.2,.8,.2,1)}
+.ring:before{content:"";position:absolute;inset:9px;border-radius:50%;background:linear-gradient(180deg,#101831,#0a0f20);border:1px solid rgba(180,200,255,.09)}
+.ring.cpu{--c1:#06b6d4;--c2:#67e8f9}.ring.ram{--c1:#7c3aed;--c2:#d8b4fe}.ring.disk{--c1:#059669;--c2:#6ee7b7}
+.ring-in{position:relative;text-align:center}
+.ring-in b{display:block;font-size:24px;font-weight:880;letter-spacing:-.04em;line-height:1;font-variant-numeric:tabular-nums}
+.ring-in span{color:var(--dim);font-size:9.5px;font-weight:880;letter-spacing:.16em;text-transform:uppercase}
+.res-meta{min-width:0}.res-meta .big{font-size:16px;font-weight:800;overflow-wrap:anywhere;line-height:1.35}
+.res-meta .muted{font-size:12.5px;margin-top:4px;overflow-wrap:anywhere}
+.spark{display:block;width:100%;height:48px;margin-top:14px}
+.netchart{display:block;width:100%;height:150px;margin-top:8px}
+.net-rates{display:flex;gap:22px;flex-wrap:wrap;align-items:baseline}
+.net-rates b{font-size:24px;letter-spacing:-.035em;font-variant-numeric:tabular-nums}
+.net-rates .down{color:#67e8f9}.net-rates .up{color:#d8b4fe}
+.net-rates small{color:var(--dim);font-size:11px;font-weight:850;letter-spacing:.12em;text-transform:uppercase;display:block}
+.legend{display:flex;gap:16px;color:var(--dim);font-size:12px}
+.legend i{display:inline-block;width:16px;height:3px;border-radius:3px;vertical-align:middle;margin-right:6px}
+/* ---- bars, pills, services, protocols ---- */
+.bar{height:9px;border-radius:99px;background:rgba(130,155,220,.14);overflow:hidden;margin-top:11px;box-shadow:inset 0 1px 3px rgba(0,0,0,.4)}
+.bar span{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,#00c9a7,#22d3ee);box-shadow:0 0 14px rgba(34,211,238,.5);transition:width .6s cubic-bezier(.2,.8,.2,1)}
+.bar.warn span{background:linear-gradient(90deg,#f59e0b,#fde047);box-shadow:0 0 14px rgba(251,191,36,.45)}
+.bar.bad span{background:linear-gradient(90deg,#f43f5e,#fb923c);box-shadow:0 0 14px rgba(244,63,94,.5)}
+.bar.unlimited span{width:100%;background:repeating-linear-gradient(115deg,rgba(103,232,249,.45) 0 8px,rgba(139,92,246,.2) 8px 16px)}
+.quota-top{display:flex;justify-content:space-between;gap:12px;align-items:baseline}.quota-top span{color:var(--mut);font-size:12.5px;text-align:right}
+.quota .bar{margin-top:7px}.quota.compact strong{font-size:13.5px}.quota.compact .bar{height:7px}
+.services{display:grid;grid-template-columns:repeat(auto-fit,minmax(148px,1fr));gap:9px}
+.service{display:flex;gap:10px;align-items:center;padding:11px 13px;border-radius:99px;font-weight:680;font-size:13.5px;
+ background:rgba(7,11,22,.52);border:1px solid rgba(159,178,230,.11);transition:border-color .18s,transform .18s}
+.service:hover{border-color:rgba(103,232,249,.3);transform:translateY(-1px)}
+.dot{width:9px;height:9px;border-radius:50%;background:#5c6882;flex:none}
+.dot.green{background:var(--mint);animation:pulse 2.4s infinite}
+.dot.amber{background:var(--amber);box-shadow:0 0 12px rgba(251,191,36,.6)}
+.dot.red{background:#fb7185;box-shadow:0 0 12px rgba(251,113,133,.65)}
+.proto{display:block;color:inherit;overflow:hidden;transition:transform .2s cubic-bezier(.2,.8,.2,1),border-color .2s,box-shadow .2s}
+.proto:before{content:"";position:absolute;inset:0 0 auto;height:1px;background:linear-gradient(90deg,transparent,var(--ac,#22d3ee),transparent);opacity:.75}
+.proto:after{content:"";position:absolute;width:170px;height:170px;right:-80px;top:-95px;border-radius:50%;background:radial-gradient(circle,var(--ac,#22d3ee),transparent 68%);opacity:.16;pointer-events:none}
+.proto:hover{transform:translateY(-4px);text-decoration:none;border-color:rgba(180,200,255,.32);box-shadow:0 26px 55px rgba(0,0,0,.5)}
+.proto .tile{position:relative;z-index:1;width:48px;height:48px;border-radius:15px;display:grid;place-items:center;color:#fff;margin-bottom:14px;
+ background:linear-gradient(135deg,var(--ac,#0891b2),var(--ac2,#6366f1));box-shadow:0 12px 26px rgba(0,0,0,.38),inset 0 1px 0 rgba(255,255,255,.42)}
+.proto .tile .ic{width:24px;height:24px}
+.proto .glyph{font-size:22px;color:#67e8f9}.proto p{color:var(--mut);margin:4px 0 16px;font-size:13px;position:relative;z-index:1}
+.proto .stat,.proto h2,.proto .sub{position:relative;z-index:1}
+.pill{display:inline-flex;align-items:center;gap:6px;border-radius:99px;padding:3.5px 11px;font-size:11px;font-weight:900;letter-spacing:.05em;border:1px solid transparent}
+.pill.good{background:rgba(46,230,168,.11);color:#6ee7b7;border-color:rgba(46,230,168,.28)}
+.pill.bad{background:rgba(251,94,126,.12);color:#fda4af;border-color:rgba(251,94,126,.3)}
+.pill.dim{background:rgba(130,155,220,.12);color:#a9b7d8;border-color:rgba(159,178,230,.16)}
+.pill.info{background:rgba(34,211,238,.11);color:#67e8f9;border-color:rgba(34,211,238,.3)}
+/* ---- controls ---- */
+.btn,button.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:42px;
+ border:1px solid rgba(159,178,230,.22);background:linear-gradient(180deg,rgba(38,50,88,.85),rgba(20,28,54,.9));
+ color:var(--ink);border-radius:13px;padding:9px 16px;font:inherit;font-weight:760;cursor:pointer;
+ box-shadow:inset 0 1px 0 rgba(255,255,255,.09),0 8px 20px rgba(0,0,0,.22);transition:transform .15s,border-color .15s,box-shadow .15s,filter .15s}
+.btn:hover{border-color:rgba(103,232,249,.55);text-decoration:none;transform:translateY(-1px)}
+.btn:active{transform:translateY(0) scale(.985)}
+.btn.primary{background:linear-gradient(135deg,#0891b2,#6366f1 58%,#9333ea);border:1px solid rgba(255,255,255,.18);color:#fff;box-shadow:0 12px 30px rgba(80,90,255,.42),inset 0 1px 0 rgba(255,255,255,.4)}
+.btn.primary:hover{filter:brightness(1.12)}
+.btn.danger{background:linear-gradient(180deg,rgba(244,63,94,.18),rgba(244,63,94,.09));border-color:rgba(251,113,133,.42);color:#fda4af}
+.btn.ghost{background:transparent;box-shadow:none}
+button.btn:disabled{opacity:.5;cursor:not-allowed;transform:none}
+.mini{border:1px solid rgba(159,178,230,.2);background:rgba(24,33,62,.85);color:#c3cfe9;border-radius:9px;padding:4px 11px;font:inherit;font-size:12px;font-weight:780;cursor:pointer;transition:.15s}
+.mini:hover{border-color:rgba(103,232,249,.5);color:#fff;text-decoration:none}
+.actions{display:flex;flex-wrap:wrap;gap:9px;align-items:center}.actions form{display:inline}
+.field{display:grid;gap:6px;margin-bottom:14px}.field>span{font-size:12.5px;font-weight:800;color:#c3cfe9}.field small{color:var(--dim)}
+input,textarea,select{width:100%;border:1px solid rgba(120,145,205,.24);background:rgba(5,8,17,.72);color:#f2f5ff;border-radius:13px;padding:12px 14px;font:inherit;outline:none;transition:border-color .16s,box-shadow .16s;box-shadow:inset 0 2px 6px rgba(0,0,0,.3)}
+input:hover,textarea:hover,select:hover{border-color:rgba(140,170,230,.4)}
+input:focus,textarea:focus,select:focus{border-color:var(--cyan);box-shadow:0 0 0 4px rgba(34,211,238,.14)}
+textarea{min-height:300px;resize:vertical;font:13px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.formgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 13px}
+.check{display:flex;gap:9px;align-items:center;color:#c3cfe9;margin:4px 0 14px}.check input{width:18px;height:18px;accent-color:#0891b2}
+.search{display:flex;gap:9px;min-width:min(360px,100%)}
+/* ---- toasts / flashes / modal ---- */
+.toasts{position:fixed;top:16px;right:16px;z-index:90;display:grid;gap:10px;width:min(390px,calc(100vw - 32px))}
+.flash{display:flex;gap:11px;align-items:flex-start;border-radius:16px;padding:14px 15px;margin-bottom:14px;border:1px solid;
+ backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);box-shadow:0 20px 45px rgba(0,0,0,.45);overflow-wrap:anywhere}
+.toasts .flash{margin:0;animation:rise .4s cubic-bezier(.2,.8,.2,1) both}
+.flash .ic{margin-top:1px}.flash .grow{flex:1;min-width:0}
+.flash button{border:0;background:transparent;color:inherit;opacity:.65;cursor:pointer;font-size:17px;line-height:1;padding:2px}
+.flash.ok{background:rgba(6,40,32,.86);border-color:rgba(46,230,168,.4);color:#bbf7e2}
+.flash.warn{background:rgba(46,34,4,.88);border-color:rgba(251,191,36,.42);color:#fde9b8}
+.flash.error{background:rgba(50,10,22,.9);border-color:rgba(251,113,133,.46);color:#fecdd3}
+.flash.gone{opacity:0;transform:translateY(-8px);transition:.3s}
+.modalwrap{position:fixed;inset:0;z-index:100;display:grid;place-items:center;padding:18px;background:rgba(3,5,11,.68);
+ backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);animation:rise .2s both}
+.modal{width:min(430px,100%);padding:26px;border-radius:24px;background:linear-gradient(160deg,rgba(34,45,82,.94),rgba(12,17,36,.97));
+ border:1px solid rgba(180,200,255,.2);box-shadow:0 40px 90px rgba(0,0,0,.65),inset 0 1px 0 rgba(255,255,255,.1)}
+.modal .tile{width:52px;height:52px;border-radius:16px;display:grid;place-items:center;color:#fda4af;margin-bottom:15px;
+ background:rgba(244,63,94,.14);border:1px solid rgba(251,113,133,.35)}
+.modal .tile .ic{width:26px;height:26px}
+.modal p{color:var(--mut);margin:6px 0 20px;overflow-wrap:anywhere}
+.modal .actions{display:grid;grid-template-columns:1fr 1fr}.modal .btn{width:100%}
+/* ---- tables / rows / code ---- */
+.tablewrap{overflow:auto;border:1px solid var(--line);border-radius:18px;background:rgba(8,12,25,.55)}
+table{width:100%;border-collapse:collapse;min-width:760px}
+th{text-align:left;color:var(--dim);font-size:10.5px;letter-spacing:.15em;text-transform:uppercase;padding:13px 15px;background:rgba(6,9,19,.75);border-bottom:1px solid var(--line)}
+td{padding:14px 15px;border-top:1px solid rgba(159,178,230,.07);vertical-align:middle}
+tbody tr{transition:background .15s}tbody tr:hover td{background:rgba(103,232,249,.04)}
+td .quota{min-width:190px}.name{font-weight:850;color:#fff}.sub{color:var(--dim);font-size:12.5px}
+.kv{display:grid;grid-template-columns:minmax(120px,.75fr) minmax(0,1.5fr);gap:16px;padding:10px 0;border-bottom:1px solid rgba(159,178,230,.08)}
+.kv:last-child{border-bottom:0}.kv span{color:var(--dim)}.kv strong{overflow-wrap:anywhere;font-weight:720}
+.copy{background:rgba(4,7,15,.78);border:1px solid rgba(159,178,230,.14);border-radius:15px;padding:12px 13px;margin-top:10px;box-shadow:inset 0 2px 8px rgba(0,0,0,.35)}
+.copy-head{display:flex;justify-content:space-between;gap:10px;color:var(--mut);font-size:12px;font-weight:820;margin-bottom:8px;align-items:center}
+.copy-actions{display:flex;gap:6px}
+code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.copy code{display:block;overflow-wrap:anywhere;color:#9cecff;font-size:12.5px;line-height:1.6}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:rgba(4,7,15,.78);border:1px solid rgba(159,178,230,.13);border-radius:15px;padding:15px;color:#c5d0e8;font-size:12.5px;line-height:1.65}
+.empty{padding:38px 20px;text-align:center;color:var(--mut)}
+.once{border-color:rgba(251,191,36,.45);background:linear-gradient(160deg,rgba(66,50,8,.72),rgba(24,20,10,.9))}
+/* ---- auto reboot ---- */
+.reboot-hero{overflow:hidden;background:
+ radial-gradient(520px 240px at 0% -20%,rgba(34,211,238,.26),transparent 65%),
+ radial-gradient(480px 260px at 102% 120%,rgba(168,85,247,.3),transparent 65%),
+ linear-gradient(150deg,rgba(28,38,74,.84),rgba(11,15,32,.9))}
+.countdown{font-size:clamp(34px,7vw,56px);font-weight:890;letter-spacing:-.05em;line-height:1.02;font-variant-numeric:tabular-nums;
+ background:linear-gradient(92deg,#fff,#67e8f9 55%,#c4b5fd);-webkit-background-clip:text;background-clip:text;color:transparent}
+.choicegrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+.choice{position:relative;display:block;cursor:pointer}
+.choice input{position:absolute;opacity:0;inset:0;width:100%;height:100%;cursor:pointer;margin:0}
+.choice .face{display:grid;gap:4px;height:100%;padding:19px 16px;border-radius:18px;text-align:center;justify-items:center;
+ background:rgba(8,12,26,.6);border:1px solid rgba(159,178,230,.16);transition:.18s}
+.choice .face .ic{width:24px;height:24px;color:#71809f;margin-bottom:5px}
+.choice b{font-size:23px;letter-spacing:-.035em}.choice span{color:var(--mut);font-size:12.5px}
+.choice:hover .face{border-color:rgba(103,232,249,.42);transform:translateY(-2px)}
+.choice input:checked+.face{border-color:rgba(103,232,249,.75);
+ background:linear-gradient(155deg,rgba(8,145,178,.28),rgba(124,58,237,.24));
+ box-shadow:0 16px 38px rgba(40,70,200,.35),inset 0 1px 0 rgba(255,255,255,.16)}
+.choice input:checked+.face .ic{color:#67e8f9}
+.choice input:focus-visible+.face{outline:2px solid var(--cyan);outline-offset:3px}
+.choice .now{font-size:10px;font-weight:900;letter-spacing:.14em;text-transform:uppercase;color:#6ee7b7}
+/* ---- login / setup hero ---- */
+.login{position:relative;min-height:100vh;min-height:100dvh;display:grid;place-items:center;padding:26px 18px}
+.loginbox{width:min(452px,100%);animation:rise .6s cubic-bezier(.2,.8,.2,1) both}
+.loginbox .card{padding:0;overflow:hidden;border-radius:28px}
+.login-hero{position:relative;padding:34px 30px 24px;text-align:center;overflow:hidden;background:
+ radial-gradient(360px 190px at 50% -30%,rgba(34,211,238,.42),transparent 68%),
+ radial-gradient(320px 190px at 100% 130%,rgba(168,85,247,.38),transparent 68%),
+ linear-gradient(160deg,rgba(30,40,82,.9),rgba(12,16,34,.92));border-bottom:1px solid var(--line)}
+.login-hero .mark{width:72px;height:72px;border-radius:22px;margin:0 auto 17px}
+.login-hero .mark .ic{width:39px;height:39px}
+.login-hero .word{letter-spacing:.24em;font-size:11px;font-weight:900;color:#9cecff;text-transform:uppercase}
+.login-hero h1{font-size:31px;margin:9px 0 6px}
+.login-hero p{color:#a9b7d8;margin:0;font-size:13.5px}
+.login-body{padding:26px 30px 30px}
+.login-body .btn.primary{width:100%;padding:13px;min-height:50px;font-size:15.5px;border-radius:15px;margin-top:4px}
+.login-feats{display:flex;gap:7px;justify-content:center;flex-wrap:wrap;margin-top:19px}
+.login-feats span{font-size:11px;font-weight:800;color:#93a3c4;border:1px solid rgba(159,178,230,.16);background:rgba(10,15,30,.55);border-radius:99px;padding:4px 11px}
+/* ---- speedtest ---- */
+.gauges{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;justify-items:center;padding:10px 0 2px}
+.gauge-wrap{text-align:center}.gauge-wrap .label{margin:14px 0 0}
+.gauge{--p:0;position:relative;width:204px;height:204px;max-width:72vw;aspect-ratio:1;border-radius:50%;display:grid;place-items:center;
+ background:conic-gradient(from -90deg,var(--c1) 0,var(--c2) calc(var(--p)*1%),rgba(130,155,220,.13) calc(var(--p)*1%));
+ box-shadow:0 20px 48px rgba(0,0,0,.45),inset 0 0 0 1px rgba(180,200,255,.12);transition:--p .45s ease}
+.gauge:before{content:"";position:absolute;inset:14px;border-radius:50%;background:linear-gradient(180deg,#111a36,#090e1f);border:1px solid rgba(180,200,255,.1)}
+.gauge.down{--c1:#00c9a7;--c2:#22d3ee}.gauge.up{--c1:#7c3aed;--c2:#d8b4fe}
+.gauge-inner{position:relative;text-align:center;padding:0 12px}
+.gauge-inner b{display:block;font-size:38px;font-weight:890;letter-spacing:-.05em;line-height:1.05;font-variant-numeric:tabular-nums}
+.gauge-inner span{color:var(--dim);font-size:11px;font-weight:880;letter-spacing:.16em;text-transform:uppercase}
+.speedrun{display:flex;gap:14px;align-items:center}
+.spinner{width:21px;height:21px;flex:none;border-radius:50%;border:3px solid rgba(103,232,249,.18);border-top-color:#67e8f9;animation:spin .8s linear infinite}
 .speedlive-head{display:flex;gap:14px;align-items:center}
 .speedmeta{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:16px 0 4px}
-.speedmeta>div{background:rgba(7,11,20,.55);border:1px solid rgba(148,170,220,.11);border-radius:13px;padding:11px 13px;min-width:0}
-.speedmeta .label{margin-bottom:4px}.speedmeta b{font-size:18px;letter-spacing:-.02em}.speedmeta small{color:#8d99b5}
-.speedprogress{margin-top:16px}.speedprogress-top{display:flex;justify-content:space-between;gap:12px;align-items:baseline;color:#94a1bc}
-.speedprogress-top b{color:#e8ecf6;font-size:18px}.speedprogress .bar{height:12px;margin-top:7px}.speedprogress .bar span{transition:width .45s ease}
-.gaugescale{text-align:center;color:#66738f;font-size:12px;margin-top:10px}
+.speedmeta>div{background:rgba(7,11,22,.55);border:1px solid rgba(159,178,230,.12);border-radius:15px;padding:12px 14px;min-width:0}
+.speedmeta .label{margin-bottom:4px}.speedmeta b{font-size:18px;letter-spacing:-.02em}.speedmeta small{color:var(--mut)}
+.speedprogress{margin-top:16px}.speedprogress-top{display:flex;justify-content:space-between;gap:12px;align-items:baseline;color:var(--mut)}
+.speedprogress-top b{color:var(--ink);font-size:18px}.speedprogress .bar{height:12px;margin-top:7px}.speedprogress .bar span{transition:width .45s ease}
+.gaugescale{text-align:center;color:#5b688a;font-size:12px;margin-top:10px}
 .speedstrip{display:flex;flex-wrap:wrap;gap:14px;align-items:center;justify-content:space-between}
 .speednums{display:flex;flex-wrap:wrap;gap:8px 26px;align-items:baseline}
-.speednums b{font-size:22px;letter-spacing:-.03em}.speednums span{color:#8d99b5;font-size:12.5px}
-button.btn:disabled{opacity:.55;cursor:not-allowed}
-.terms{color:#5f6c88;font-size:12px;margin-top:14px}
-@media(max-width:640px){.gauges{grid-template-columns:1fr}.speedmeta{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media(max-width:1050px){.cols4{grid-template-columns:repeat(2,1fr)}.cols3{grid-template-columns:repeat(2,1fr)}.split{grid-template-columns:1fr}}
-@media(max-width:780px){.shell{display:block}.side{position:relative;height:auto;padding:14px}.side .brand{padding-bottom:10px}.navlabel{display:none}.nav{display:flex;overflow:auto;padding-bottom:5px}.nav a{white-space:nowrap}.nav em{display:none}.main{padding-top:20px}.cols2,.cols3,.cols4,.formgrid{grid-template-columns:1fr}.top{display:block}.userbox{margin-top:14px}.search{min-width:0}}
+.speednums b{font-size:23px;letter-spacing:-.035em}.speednums span{color:var(--mut);font-size:12.5px}
+.terms{color:#525f7e;font-size:12px;margin-top:14px}
+/* ---- responsive ---- */
+@media(max-width:1120px){.cols4{grid-template-columns:repeat(2,1fr)}.cols3{grid-template-columns:repeat(2,1fr)}.split{grid-template-columns:1fr}.choicegrid{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:880px){
+ .shell{display:block}
+ .topbar{position:sticky;top:0;z-index:35;display:flex;align-items:center;gap:12px;padding:11px 16px;
+  background:rgba(8,11,22,.78);border-bottom:1px solid var(--line);backdrop-filter:blur(20px) saturate(150%);-webkit-backdrop-filter:blur(20px) saturate(150%)}
+ .topbar .mark{width:37px;height:37px;border-radius:12px}.topbar .mark .ic{width:20px;height:20px}
+ .topbar b{letter-spacing:.09em;font-size:12.5px;display:block;line-height:1.2}
+ .topbar small{color:var(--dim);font-size:11px}
+ .burger{margin-left:auto;width:42px;height:42px;display:grid;place-items:center;border-radius:13px;cursor:pointer;
+  border:1px solid rgba(159,178,230,.22);background:rgba(20,28,54,.8);color:var(--ink)}
+ .side{position:fixed;left:0;top:0;bottom:0;width:min(302px,86vw);transform:translateX(-105%);
+  transition:transform .32s cubic-bezier(.2,.8,.2,1);box-shadow:30px 0 70px rgba(0,0,0,.55);background:rgba(9,12,25,.94)}
+ body.menu-open .side{transform:none}
+ .scrim{display:block;position:fixed;inset:0;z-index:39;background:rgba(3,5,11,.62);backdrop-filter:blur(4px);
+  opacity:0;pointer-events:none;transition:opacity .3s}
+ body.menu-open .scrim{opacity:1;pointer-events:auto}
+ body.menu-open{overflow:hidden}
+ .tabbar{position:fixed;left:10px;right:10px;bottom:calc(10px + env(safe-area-inset-bottom));z-index:36;
+  display:grid;grid-template-columns:repeat(5,1fr);gap:2px;padding:7px;border-radius:22px;
+  background:rgba(10,14,29,.86);border:1px solid rgba(180,200,255,.17);box-shadow:0 24px 55px rgba(0,0,0,.6);
+  backdrop-filter:blur(22px) saturate(160%);-webkit-backdrop-filter:blur(22px) saturate(160%)}
+ .tabbar a,.tabbar button{display:grid;justify-items:center;gap:2px;padding:7px 2px 5px;border-radius:15px;border:0;background:transparent;
+  color:#8b99bb;font:inherit;font-size:10px;font-weight:800;letter-spacing:.02em;cursor:pointer}
+ .tabbar .ic{width:21px;height:21px}
+ .tabbar a:hover{text-decoration:none}
+ .tabbar a.on{color:#fff;background:linear-gradient(140deg,rgba(34,211,238,.24),rgba(139,92,246,.22));box-shadow:inset 0 0 0 1px rgba(103,232,249,.28)}
+ .tabbar a.on .ic{color:#67e8f9}
+ .main{padding:20px 14px calc(112px + env(safe-area-inset-bottom))}
+ .top{display:block;margin-bottom:18px}.userbox{margin-top:15px;width:fit-content;max-width:100%}
+ .toasts{top:calc(70px + env(safe-area-inset-top));right:12px;left:12px;width:auto}
+}
+@media(max-width:640px){
+ .cols2,.cols3,.formgrid{grid-template-columns:1fr}
+ .cols4{grid-template-columns:repeat(2,minmax(0,1fr));gap:11px}
+ .grid{gap:12px}.card{padding:17px;border-radius:18px}
+ .proto{padding:16px}.proto .tile{width:42px;height:42px;border-radius:13px;margin-bottom:11px}
+ .proto h2{font-size:15.5px}.proto p{font-size:11.5px;margin-bottom:11px}.proto .stat{font-size:24px}
+ .gauges{grid-template-columns:1fr}.speedmeta{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .search{min-width:0;width:100%}.hero{padding:19px}.hero-stats{width:100%}
+ .hero-stat{flex:1;min-width:96px;padding:11px 13px}.hero-stat b{font-size:21px}
+ .ring{width:102px;height:102px}.netchart{height:128px}
+ .login-body{padding:22px}.login-hero{padding:28px 22px 20px}
+ .kv{grid-template-columns:minmax(104px,.7fr) minmax(0,1.4fr);gap:12px}
+ /* tables become cards: JS copies each heading onto its cells */
+ .tablewrap{overflow:visible;border:0;background:transparent;border-radius:0}
+ table{min-width:0}thead{display:none}table,tbody,tr,td{display:block;width:100%}
+ tbody tr{margin-bottom:12px;padding:8px 15px;border-radius:18px;background:rgba(8,12,26,.66);
+  border:1px solid var(--line);box-shadow:0 14px 34px rgba(0,0,0,.3)}
+ td{padding:9px 0;border-top:1px solid rgba(159,178,230,.07)}
+ td:first-child{border-top:0}
+ td[data-label]:before{content:attr(data-label);display:block;color:var(--dim);font-size:9.5px;
+  font-weight:900;letter-spacing:.16em;text-transform:uppercase;margin-bottom:4px}
+ td .quota{min-width:0}
+}
+@media(prefers-reduced-motion:reduce){
+ *,*:before,*:after{animation-duration:.001s!important;animation-iteration-count:1!important;transition-duration:.001s!important}
+ html{scroll-behavior:auto}.dot.green,.livedot{animation:none}
+}
 """
 
 JS = """
+(function(){
+'use strict';
+function $(s,r){return (r||document).querySelector(s)}
+function $$(s,r){return Array.prototype.slice.call((r||document).querySelectorAll(s))}
+/* drawer (phone) */
+function menu(open){document.body.classList.toggle('menu-open',open);
+ $$('[data-menu]').forEach(function(b){b.setAttribute('aria-expanded',open?'true':'false')})}
 document.addEventListener('click',function(ev){
- var b=ev.target.closest('[data-copy]'); if(!b)return;
- var el=document.getElementById(b.getAttribute('data-copy')); if(!el)return;
+ if(ev.target.closest('[data-menu]')){menu(!document.body.classList.contains('menu-open'));return}
+ if(ev.target.closest('.scrim')||ev.target.closest('.side a'))menu(false);
+ var x=ev.target.closest('[data-dismiss]');
+ if(x){var f=x.closest('.flash');if(f){f.classList.add('gone');setTimeout(function(){f.remove()},320)}}
+});
+document.addEventListener('keydown',function(ev){
+ if(ev.key==='Escape'){menu(false);var m=$('.modalwrap');if(m)m.remove()}});
+/* toasts: good news leaves by itself, errors wait to be read */
+$$('.toasts .flash').forEach(function(f,i){
+ if(f.classList.contains('error'))return;
+ setTimeout(function(){f.classList.add('gone');setTimeout(function(){f.remove()},340)},6500+i*700)});
+function toast(text,kind){var box=$('.toasts');
+ if(!box){box=document.createElement('div');box.className='toasts';document.body.appendChild(box)}
+ var f=document.createElement('div');f.className='flash '+(kind||'ok');f.setAttribute('role','status');
+ var g=document.createElement('div');g.className='grow';g.textContent=text;f.appendChild(g);
+ box.appendChild(f);setTimeout(function(){f.classList.add('gone');
+  setTimeout(function(){f.remove()},340)},2600)}
+/* copy buttons */
+document.addEventListener('click',function(ev){
+ var b=ev.target.closest('[data-copy]');if(!b)return;
+ var el=document.getElementById(b.getAttribute('data-copy'));if(!el)return;
  var text=el.textContent;
- function done(){var old=b.textContent;b.textContent='Copied';setTimeout(function(){b.textContent=old},1400)}
- if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(text).then(done)}
- else{var t=document.createElement('textarea');t.value=text;t.style.position='fixed';t.style.opacity='0';
-  document.body.appendChild(t);t.select();try{document.execCommand('copy');done()}finally{t.remove()}}
-});
+ function done(){var old=b.textContent;b.textContent='Copied ✓';
+  toast('Copied to clipboard');setTimeout(function(){b.textContent=old},1500)}
+ function fallback(){var t=document.createElement('textarea');t.value=text;
+  t.style.position='fixed';t.style.opacity='0';document.body.appendChild(t);t.select();
+  try{document.execCommand('copy');done()}catch(e){toast('Copy failed — long-press the text','error')}
+  t.remove()}
+ if(navigator.clipboard&&window.isSecureContext)
+  navigator.clipboard.writeText(text).then(done,fallback);else fallback()});
+/* confirm modal instead of window.confirm; the form, its CSRF token and
+   the button that was pressed are all submitted exactly as they were */
 document.addEventListener('submit',function(ev){
- var m=ev.target.getAttribute('data-confirm');
- if(m&&!window.confirm(m))ev.preventDefault();
-});
-var s=document.querySelector('[data-live-search]');
-if(s){s.addEventListener('input',function(){var q=s.value.toLowerCase();
- document.querySelectorAll('[data-search]').forEach(function(r){
-  r.style.display=r.getAttribute('data-search').toLowerCase().includes(q)?'':'none'})})}
+ var form=ev.target,m=form.getAttribute&&form.getAttribute('data-confirm');
+ if(!m||form.dataset.confirmed==='1')return;
+ ev.preventDefault();
+ var wrap=document.createElement('div');wrap.className='modalwrap';
+ wrap.innerHTML='<div class="modal" role="alertdialog" aria-modal="true" aria-label="Confirm">'
+  +'<div class="tile"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true">'
+  +'<path d="M12 3 2.5 20h19L12 3z"/><path d="M12 10v4.5"/><path d="M12 17.4h.01"/></svg></div>'
+  +'<h2>Are you sure?</h2><p></p><div class="actions">'
+  +'<button type="button" class="btn" data-no>Cancel</button>'
+  +'<button type="button" class="btn primary" data-yes>Yes, do it</button></div></div>';
+ wrap.querySelector('p').textContent=m;
+ var submitter=ev.submitter||null;
+ function close(){wrap.remove()}
+ wrap.addEventListener('click',function(e2){
+  if(e2.target===wrap||e2.target.closest('[data-no]'))close();
+  else if(e2.target.closest('[data-yes]')){close();form.dataset.confirmed='1';
+   if(form.requestSubmit){try{form.requestSubmit(submitter||undefined)}catch(e3){form.requestSubmit()}}
+   else form.submit()}});
+ document.body.appendChild(wrap);
+ var no=wrap.querySelector('[data-no]');if(no)no.focus()});
+/* live account search */
+var s=$('[data-live-search]');
+if(s)s.addEventListener('input',function(){var q=s.value.toLowerCase();
+ $$('[data-search]').forEach(function(r){
+  r.style.display=r.getAttribute('data-search').toLowerCase().indexOf(q)>=0?'':'none'})});
+/* phone tables: each cell carries its own heading, so a row can be a card */
+$$('table').forEach(function(t){
+ var heads=$$('thead th',t).map(function(h){return h.textContent.trim()});
+ if(!heads.length)return;
+ $$('tbody tr',t).forEach(function(tr){$$('td',tr).forEach(function(td,i){
+  if(heads[i]&&!td.hasAttribute('colspan'))td.setAttribute('data-label',heads[i])})})});
+/* ---------- live dashboard: /api/stats every 2.5s, paused off-screen */
+function bytes(n){if(n==null||!isFinite(n))return '—';var u=['B','KB','MB','GB','TB'],i=0;
+ while(Math.abs(n)>=1024&&i<u.length-1){n/=1024;i++}
+ return (i===0?Math.round(n):n.toFixed(n>=100?0:n>=10?1:2))+' '+u[i]}
+function draw(cv,series,max){
+ if(!cv)return;var dpr=Math.min(2,window.devicePixelRatio||1),
+  w=cv.clientWidth,h=cv.clientHeight;if(!w||!h)return;
+ if(cv.width!==Math.round(w*dpr)){cv.width=Math.round(w*dpr);cv.height=Math.round(h*dpr)}
+ var c=cv.getContext('2d');c.setTransform(dpr,0,0,dpr,0,0);c.clearRect(0,0,w,h);
+ c.strokeStyle='rgba(159,178,230,.1)';c.lineWidth=1;
+ [0.25,0.5,0.75].forEach(function(f){c.beginPath();c.moveTo(0,h*f);c.lineTo(w,h*f);c.stroke()});
+ series.forEach(function(sr){
+  var pts=sr.data;if(pts.length<2)return;
+  var top=max||Math.max.apply(null,pts.concat([1]))*1.18;
+  function X(i){return (40-pts.length+i)/39*w}  /* 40-point window, newest at the right */
+  function Y(v){return h-3-Math.max(0,Math.min(1,v/top))*(h-8)}
+  var grad=c.createLinearGradient(0,0,0,h);
+  grad.addColorStop(0,sr.fill);grad.addColorStop(1,'rgba(0,0,0,0)');
+  c.beginPath();c.moveTo(X(0),Y(pts[0]));
+  for(var i=1;i<pts.length;i++){var xc=(X(i-1)+X(i))/2;
+   c.bezierCurveTo(xc,Y(pts[i-1]),xc,Y(pts[i]),X(i),Y(pts[i]))}
+  c.save();c.lineTo(X(pts.length-1),h);c.lineTo(X(0),h);c.closePath();
+  c.fillStyle=grad;c.fill();c.restore();
+  c.beginPath();c.moveTo(X(0),Y(pts[0]));
+  for(var j=1;j<pts.length;j++){var x2=(X(j-1)+X(j))/2;
+   c.bezierCurveTo(x2,Y(pts[j-1]),x2,Y(pts[j]),X(j),Y(pts[j]))}
+  c.strokeStyle=sr.color;c.lineWidth=2;c.lineJoin='round';
+  c.shadowColor=sr.color;c.shadowBlur=7;c.stroke();c.shadowBlur=0;
+  var lx=X(pts.length-1),ly=Y(pts[pts.length-1]);
+  c.beginPath();c.arc(Math.min(lx,w-3),ly,3,0,7);c.fillStyle=sr.color;c.fill()})}
+var live=$('[data-live-stats]');
+if(live){
+ var hist={cpu:[],ram:[],rx:[],tx:[]},misses=0;
+ function seed(key,attr){var v=parseFloat(live.getAttribute(attr));
+  if(isFinite(v))hist[key].push(v)}
+ seed('cpu','data-cpu');seed('ram','data-ram');
+ function push(key,v){if(v==null||!isFinite(v))return;
+  hist[key].push(v);if(hist[key].length>40)hist[key].shift()}
+ function text(id,v){var n=document.getElementById(id);if(n&&v!=null)n.textContent=v}
+ function ring(id,pct){var n=document.getElementById(id);
+  if(n&&pct!=null&&isFinite(pct))n.style.setProperty('--p',Math.max(0,Math.min(100,pct)).toFixed(1))}
+ function paint(){
+  draw(document.getElementById('spark-cpu'),
+   [{data:hist.cpu,color:'#22d3ee',fill:'rgba(34,211,238,.30)'}],100);
+  draw(document.getElementById('spark-ram'),
+   [{data:hist.ram,color:'#c4b5fd',fill:'rgba(167,139,250,.30)'}],100);
+  var peak=Math.max.apply(null,hist.rx.concat(hist.tx,[1024]));
+  draw(document.getElementById('net-chart'),[
+   {data:hist.rx,color:'#22d3ee',fill:'rgba(34,211,238,.26)'},
+   {data:hist.tx,color:'#c4b5fd',fill:'rgba(167,139,250,.18)'}],peak*1.18)}
+ function apply(d){
+  push('cpu',d.cpu);push('ram',d.ram_pct);push('rx',d.rx_bps);push('tx',d.tx_bps);
+  if(d.cpu!=null){ring('ring-cpu',d.cpu);text('live-cpu',Math.round(d.cpu)+'%')}
+  ring('ring-ram',d.ram_pct);ring('ring-disk',d.disk_pct);
+  if(d.ram_pct!=null)text('live-ram-pct',Math.round(d.ram_pct)+'%');
+  if(d.disk_pct!=null)text('live-disk-pct',Math.round(d.disk_pct)+'%');
+  text('live-ram',bytes(d.ram_used)+' / '+bytes(d.ram_total));
+  text('live-disk',bytes(d.disk_used)+' / '+bytes(d.disk_total));
+  text('live-disk-free',bytes(d.disk_free)+' free');
+  if(d.load)text('live-load','load '+d.load.map(function(n){return n.toFixed(2)}).join(' · '));
+  if(d.rx_bps!=null)text('live-rx',bytes(d.rx_bps)+'/s');
+  if(d.tx_bps!=null)text('live-tx',bytes(d.tx_bps)+'/s');
+  paint()}
+ function poll(){
+  if(document.hidden){setTimeout(poll,2500);return}
+  fetch('/api/stats',{headers:{'Accept':'application/json'},credentials:'same-origin'})
+  .then(function(r){if(!r.ok||(r.headers.get('content-type')||'').indexOf('application/json')<0)throw new Error('stats');return r.json()})
+  .then(function(d){misses=0;apply(d);setTimeout(poll,2500)})
+  .catch(function(){misses++;setTimeout(poll,misses>3?12000:4000)})}
+ paint();window.addEventListener('resize',paint);setTimeout(poll,900)}
+/* ---------- auto reboot: ticking countdown + server clock */
+var cd=$('[data-countdown]'),clockEl=$('[data-server-clock]');
+if(cd||clockEl){
+ var left=cd?parseInt(cd.getAttribute('data-countdown'),10):NaN,t0=Date.now();
+ var clock=clockEl,
+  epoch=clock?parseInt(clock.getAttribute('data-server-clock'),10):NaN,
+  tz=clock?clock.getAttribute('data-timezone'):'';
+ function fmt(sec){sec=Math.max(0,sec);
+  var d=Math.floor(sec/86400),h=Math.floor(sec%86400/3600),
+      m=Math.floor(sec%3600/60),s2=sec%60;
+  function p(n){return (n<10?'0':'')+n}
+  return d?d+'d '+p(h)+'h '+p(m)+'m':h?p(h)+'h '+p(m)+'m '+p(s2)+'s':p(m)+'m '+p(s2)+'s'}
+ function tick(){
+  var gone=Math.round((Date.now()-t0)/1000);
+  if(cd&&isFinite(left))cd.textContent=fmt(left-gone);
+  if(clock&&isFinite(epoch)){try{
+   clock.textContent=new Intl.DateTimeFormat('en-GB',{timeZone:tz||undefined,
+    weekday:'short',day:'2-digit',month:'short',year:'numeric',
+    hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false})
+    .format(new Date(epoch*1000+(Date.now()-t0)))}catch(e){}}}
+ tick();setInterval(tick,1000)}
+})();
 var sp=document.querySelector('[data-speedtest-running]');
 if(sp){var misses=0;
  var phases={starting:'🔎 Finding server',ping:'🏓 Ping',download:'⬇️ Download',
@@ -1008,11 +1387,93 @@ FOOTER_CREDIT = (
     'https://t.me/+KfbiD7eYYME5Y2Y0</a></div>')
 
 
+# Inline SVG icons, drawn here: no icon font, no CDN, nothing to fetch.
+# 24x24 stroke paths only, so one .ic rule styles every one of them.
+_ICONS = {
+    "logo": '<path d="M4 4l8 16L20 4"/><path d="M8.5 4 12 11.5 15.5 4"/>',
+    "dashboard": '<rect x="3.5" y="3.5" width="7" height="9" rx="2"/>'
+                 '<rect x="13.5" y="3.5" width="7" height="5.5" rx="2"/>'
+                 '<rect x="13.5" y="11.5" width="7" height="9" rx="2"/>'
+                 '<rect x="3.5" y="15.5" width="7" height="5" rx="2"/>',
+    "online": '<path d="M3 12h4l2.5-6.5 4 13L16 12h5"/>',
+    "expired": '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3.2 2"/>',
+    "reboot": '<path d="M20 12a8 8 0 1 1-2.3-5.6"/><path d="M20.5 3.5v4h-4"/>',
+    "ssh": '<rect x="3" y="4.5" width="18" height="15" rx="3"/>'
+           '<path d="m7 9 3.5 3L7 15"/><path d="M13 15.5h4"/>',
+    "vmess": '<path d="m12 3 8.5 4.7L12 12.4 3.5 7.7 12 3z"/>'
+             '<path d="m3.5 12.5 8.5 4.7 8.5-4.7"/><path d="m3.5 17 8.5 4.5L20.5 17"/>',
+    "vless": '<path d="M13 2.5 4.5 13.5H11l-1 8 8.5-11H12l1-8z"/>',
+    "trojan": '<path d="M12 3 5 5.6v5.6c0 4.6 3 7.8 7 9.8 4-2 7-5.2 7-9.8V5.6L12 3z"/>'
+              '<path d="m9 12 2.2 2.2L15.5 10"/>',
+    "shadowsocks": '<circle cx="12" cy="12" r="8.5"/>'
+                   '<path d="M12 3.5a8.5 8.5 0 0 1 0 17z"/>',
+    "hysteria": '<path d="M3 8.5h9.5a2.8 2.8 0 1 0-2.8-2.8"/>'
+                '<path d="M3 12.5h13.5a2.8 2.8 0 1 1-2.8 2.8"/>'
+                '<path d="M3 16.5h6"/>',
+    "dnstt": '<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17"/>'
+             '<path d="M12 3.5c2.4 2.4 3.6 5.2 3.6 8.5s-1.2 6.1-3.6 8.5'
+             'c-2.4-2.4-3.6-5.2-3.6-8.5s1.2-6.1 3.6-8.5z"/>',
+    "openvpn": '<rect x="5" y="10.5" width="14" height="10" rx="2.5"/>'
+               '<path d="M8 10.5V8a4 4 0 0 1 8 0v2.5"/><path d="M12 14.5v2.5"/>',
+    "banner": '<rect x="4" y="3.5" width="16" height="17" rx="3"/>'
+              '<path d="M8 8.5h8M8 12h8M8 15.5h5"/>',
+    "system": '<circle cx="12" cy="12" r="3.2"/>'
+              '<path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1'
+              'M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/>',
+    "speedtest": '<path d="M4 15a8.5 8.5 0 1 1 16 0"/><path d="m12 15 4.5-5.5"/>'
+                 '<path d="M3.5 19.5h17"/>',
+    "backup": '<path d="M12 3v11"/><path d="m7.5 10 4.5 4.5L16.5 10"/>'
+              '<path d="M4 17v1.5A2.5 2.5 0 0 0 6.5 21h11a2.5 2.5 0 0 0 2.5-2.5V17"/>',
+    "settings": '<path d="M5 7h6M15.5 7H19M5 12h2.5M12 12h7M5 17h9M18.5 17H19"/>'
+                '<circle cx="13.2" cy="7" r="2.2"/><circle cx="9.8" cy="12" r="2.2"/>'
+                '<circle cx="16.2" cy="17" r="2.2"/>',
+    "menu": '<path d="M4 7h16M4 12h16M4 17h10"/>',
+    "check": '<circle cx="12" cy="12" r="8.5"/><path d="m8.5 12.2 2.5 2.5 4.5-5.2"/>',
+    "warn": '<path d="M12 3 2.5 20h19L12 3z"/><path d="M12 10v4.5"/>'
+            '<path d="M12 17.4h.01"/>',
+    "server": '<rect x="3.5" y="4" width="17" height="7" rx="2.5"/>'
+              '<rect x="3.5" y="13.5" width="17" height="7" rx="2.5"/>'
+              '<path d="M7 7.5h.01M7 17h.01"/>',
+    "users": '<circle cx="9.5" cy="8.5" r="3.5"/>'
+             '<path d="M3.5 20c.6-3.4 3-5 6-5s5.4 1.6 6 5"/>'
+             '<path d="M16 5.4a3.5 3.5 0 0 1 0 6.4M17.8 15.3c1.6.7 2.5 2.2 2.8 4.7"/>',
+    "clock": '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3.2 2"/>',
+    "cert": '<path d="M12 3 5 5.6v5.6c0 4.6 3 7.8 7 9.8 4-2 7-5.2 7-9.8V5.6L12 3z"/>',
+}
+
+# Protocol tile gradients: one identity per tunnel, same in the sidebar
+# order the Telegram panel uses.
+_PROTO_COLOURS = {
+    "ssh": ("#0891b2", "#2563eb"), "vmess": ("#7c3aed", "#db2777"),
+    "vless": ("#d97706", "#f43f5e"), "trojan": ("#059669", "#0891b2"),
+    "shadowsocks": ("#475569", "#7c3aed"), "hysteria": ("#db2777", "#9333ea"),
+    "dnstt": ("#0284c7", "#059669"), "openvpn": ("#ea580c", "#d97706"),
+}
+
+
+def icon(name):
+    return ('<svg class="ic" viewBox="0 0 24 24" aria-hidden="true">'
+            + _ICONS.get(name, _ICONS["dashboard"]) + "</svg>")
+
+
+def _head(title):
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow">
+<meta name="theme-color" content="#080c18">
+<title>{e(title)} · vps-autoscript</title><style>{CSS}</style></head>"""
+
+
 def page(session, title, body, active="", state=None, eyebrow="VPS Autoscript",
          lede=""):
     flashes = session.pop("flash", []) if session else []
-    flash_html = "".join(f'<div class="flash {e(kind)}">{e(text)}</div>'
-                         for kind, text in flashes)
+    toasts = "".join(
+        f'<div class="flash {e(kind)}" role="{"alert" if kind == "error" else "status"}">'
+        f'{icon("check" if kind == "ok" else "warn")}'
+        f'<div class="grow">{e(text)}</div>'
+        '<button type="button" data-dismiss aria-label="Dismiss">×</button></div>'
+        for kind, text in flashes)
     counts = {}
     if state:
         try:
@@ -1020,34 +1481,54 @@ def page(session, title, body, active="", state=None, eyebrow="VPS Autoscript",
             counts = {p: raw[PROTOCOLS[p][1]] for p in PROTOCOLS}
         except Exception:
             counts = {}
-    def nav_link(href, glyph, label, key, count=None):
-        return (f'<a href="{e(href)}" class="{"on" if active == key else ""}">'
-                f'<i>{e(glyph)}</i>{e(label)}'
+
+    def nav_link(href, name, label, key, count=None):
+        current = ' aria-current="page"' if active == key else ""
+        return (f'<a href="{e(href)}" class="{"on" if active == key else ""}"'
+                f'{current}>{icon(name)}{e(label)}'
                 + (f'<em>{e(count)}</em>' if count is not None else "") + "</a>")
-    nav = [nav_link("/", "◉", "Dashboard", "dashboard"),
-           nav_link("/online", "●", "Online now", "online"),
-           nav_link("/expired", "◷", "Expired", "expired")]
-    protos = [nav_link(f"/protocols/{p}", spec[3], spec[0], p, counts.get(p))
+
+    # Auto Reboot sits in the MAIN nav, not buried under System: it is the
+    # one setting here that takes the whole box down on a schedule.
+    nav = [nav_link("/", "dashboard", "Dashboard", "dashboard"),
+           nav_link("/online", "online", "Online now", "online"),
+           nav_link("/expired", "expired", "Expired", "expired"),
+           nav_link("/auto-reboot", "reboot", "Auto Reboot", "auto-reboot")]
+    protos = [nav_link(f"/protocols/{p}", p, spec[0], p, counts.get(p))
               for p, spec in PROTOCOLS.items()]
-    tools = [nav_link("/dnstt", "≋", "DNSTT setup", "dnstt-setup"),
-             nav_link("/banner", "▤", "Banner", "banner"),
-             nav_link("/system", "⚙", "System", "system"),
-             nav_link("/speedtest", "⚡", "Speedtest", "speedtest"),
-             nav_link("/backup", "▣", "Backup", "backup"),
-             nav_link("/settings", "⚿", "Settings", "settings")]
+    tools = [nav_link("/dnstt", "dnstt", "DNSTT setup", "dnstt-setup"),
+             nav_link("/banner", "banner", "Banner", "banner"),
+             nav_link("/system", "system", "System", "system"),
+             nav_link("/speedtest", "speedtest", "Speedtest", "speedtest"),
+             nav_link("/backup", "backup", "Backup", "backup"),
+             nav_link("/settings", "settings", "Settings", "settings")]
+    tabs = [("/", "dashboard", "Home", "dashboard"),
+            ("/online", "online", "Online", "online"),
+            ("/auto-reboot", "reboot", "Reboot", "auto-reboot"),
+            ("/speedtest", "speedtest", "Speed", "speedtest")]
+    tabbar = "".join(
+        f'<a href="{e(href)}" class="{"on" if active == key else ""}">'
+        f'{icon(name)}{e(label)}</a>' for href, name, label, key in tabs)
     user = session.get("username") if session else ""
-    return f"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="robots" content="noindex,nofollow">
-<title>{e(title)} · vps-autoscript</title><style>{CSS}</style></head>
-<body><div class="shell">
+    domain = (state or {}).get("domain", "")
+    return f"""{_head(title)}
+<body>
+{f'<div class="toasts">{toasts}</div>' if toasts else ''}
+<header class="topbar"><div class="mark">{icon('logo')}</div>
+ <div><b>VPS AUTOSCRIPT</b><small>{e(domain or 'premium tunnel panel')}</small></div>
+ <button type="button" class="burger" data-menu aria-label="Menu"
+  aria-expanded="false">{icon('menu')}</button></header>
+<div class="scrim"></div>
+<div class="shell">
 <aside class="side">
- <div class="brand"><div class="mark">V</div><div><b>VPS AUTOSCRIPT</b>
- <small>premium tunnel panel</small></div></div>
+ <div class="brand"><div class="mark">{icon('logo')}</div>
+ <div><b>VPS AUTOSCRIPT</b><small>premium tunnel panel</small></div></div>
  <div class="navlabel">Overview</div><nav class="nav">{''.join(nav)}</nav>
  <div class="navlabel">Protocols</div><nav class="nav">{''.join(protos)}</nav>
  <div class="navlabel">Server</div><nav class="nav">{''.join(tools)}</nav>
+ <div class="sidefoot"><b><span class="livedot"></span>One source of truth</b>
+ Terminal, Telegram and this panel all run manage.py — the same accounts,
+ quotas and service logic, never three copies.</div>
 </aside>
 <main class="main">
  <div class="top"><div><div class="eyebrow">{e(eyebrow)}</div>
@@ -1056,20 +1537,37 @@ def page(session, title, body, active="", state=None, eyebrow="VPS Autoscript",
  <div><b>{e(user)}</b><div class="sub">administrator</div></div>
  <form method="post" action="/logout">{csrf_field(session)}
  <button class="btn ghost">Log out</button></form></div></div>
- {flash_html}{body}
+ {body}
  <div class="foot">manage.py is the source of truth — terminal, Telegram and
  web all use the same accounts, quotas and service logic.</div>
  {FOOTER_CREDIT}
-</main></div><script>{JS}</script></body></html>"""
+</main></div>
+<nav class="tabbar" aria-label="Quick navigation">{tabbar}
+ <button type="button" data-menu aria-label="All pages" aria-expanded="false">
+ {icon('menu')}More</button></nav>
+<script>{JS}</script></body></html>"""
+
+
+def _auth_shell(title, heading, sub, inner):
+    """The login/setup hero: same glass and aurora as the panel behind it,
+    and still not one external byte."""
+    return f"""{_head(title)}
+<body><div class="login"><div class="loginbox"><div class="card">
+<div class="login-hero"><div class="mark">{icon('logo')}</div>
+<div class="word">VPS Autoscript</div><h1>{e(heading)}</h1>
+<p>{e(sub)}</p></div>
+<div class="login-body">{inner}
+<div class="login-feats"><span>SSH · Xray · Hysteria2</span><span>DNSTT</span>
+<span>OpenVPN</span><span>No default password</span></div>
+</div></div>{FOOTER_CREDIT}</div></div></body></html>"""
 
 
 def setup_page(session, error=""):
-    inner = f"""<h1>Create admin account</h1>
-<p class="lede" style="margin-bottom:20px">First visit — there is no
-default password. Enter the one-time setup code shown at the end of the
+    inner = f"""<p class="muted" style="margin:0 0 19px">First visit — there is
+no default password. Enter the one-time setup code shown at the end of the
 install (or in <code>menu</code> → <b>14 Web Panel</b>), then choose your
 own login. The code stops working the moment this succeeds.</p>
-{f'<div class="flash error">{e(error)}</div>' if error else ''}
+{f'<div class="flash error">{icon("warn")}<div class="grow">{e(error)}</div></div>' if error else ''}
 <form method="post" action="/setup">{csrf_field(session)}
 {field('One-time setup code', 'setup_code', required=True, hint='XXXX-XXXX-XXXX · menu 14 shows it', attrs='autocomplete="one-time-code" autofocus autocapitalize="characters" spellcheck="false"')}
 {field('Username', 'username', required=True, attrs='autocomplete="username"')}
@@ -1078,39 +1576,22 @@ own login. The code stops working the moment this succeeds.</p>
 <button class="btn primary">Create admin account</button></form>
 <p class="muted">Prefer the terminal? <code>menu web-panel setup</code>
 does the same thing.</p>"""
-    return f"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="robots" content="noindex,nofollow">
-<title>Create admin account · vps-autoscript</title><style>{CSS}</style></head>
-<body><div class="login"><div class="loginbox"><div class="card">
-<div class="brand"><div class="mark">V</div><div><b>VPS AUTOSCRIPT</b>
-<small>premium tunnel panel</small></div></div>{inner}
-</div>{FOOTER_CREDIT}</div></div></body></html>"""
+    return _auth_shell("Create admin account", "Create admin account",
+                       "Claim this panel with your one-time setup code.",
+                       inner)
 
 
 def login_page(session, error=""):
-    configured = is_configured()
-    if configured:
-        inner = f"""<h1>Welcome back</h1>
-<p class="lede" style="margin-bottom:20px">Sign in to manage accounts,
-quotas and tunnels.</p>
-{f'<div class="flash error">{e(error)}</div>' if error else ''}
+    if not is_configured():
+        return setup_page(session, error)
+    inner = f"""{f'<div class="flash error">{icon("warn")}<div class="grow">{e(error)}</div></div>' if error else ''}
 <form method="post" action="/login">{csrf_field(session)}
 {field('Username', 'username', required=True, attrs='autocomplete="username" autofocus')}
 {field('Password', 'password', kind='password', required=True, attrs='autocomplete="current-password"')}
 <button class="btn primary">Sign in</button></form>"""
-    else:
-        return setup_page(session, error)
-    return f"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="robots" content="noindex,nofollow">
-<title>Sign in · vps-autoscript</title><style>{CSS}</style></head>
-<body><div class="login"><div class="loginbox"><div class="card">
-<div class="brand"><div class="mark">V</div><div><b>VPS AUTOSCRIPT</b>
-<small>premium tunnel panel</small></div></div>{inner}
-</div>{FOOTER_CREDIT}</div></div></body></html>"""
+    return _auth_shell("Sign in", "Welcome back",
+                       "Accounts, quotas and tunnels — live, from anywhere.",
+                       inner)
 
 
 def _proc_stat():
@@ -1161,19 +1642,81 @@ def _boot_traffic():
     return rx, tx
 
 
-def dashboard_page(session, state):
+# Live dashboard stats. One cheap read of /proc/stat, /proc/meminfo and
+# /proc/net/dev per poll, differenced against the previous read: no
+# subprocess, no state file, no service checks, so a phone polling every
+# 2.5 seconds costs a 1 vCPU box effectively nothing. CPU and network
+# rates need two reads, so the very first sample after a panel restart
+# reports them as None rather than inventing a number.
+_STATS_LOCK = threading.Lock()
+_STATS_LAST = {}
+
+
+def live_stats():
+    now = time.monotonic()
+    stat, net = _proc_stat(), _boot_traffic()
     ram_used, ram_total, disk = resources()
-    cpu = cpu_percent()
+    cpu = rx_bps = tx_bps = None
+    with _STATS_LOCK:
+        last = dict(_STATS_LAST)
+        if not last or now - last.get("at", 0) >= 0.05:
+            _STATS_LAST.update(at=now, stat=stat, net=net)
+    elapsed = now - last.get("at", now)
+    if elapsed >= 0.05:
+        before = last.get("stat")
+        if stat and before and stat[0] > before[0]:
+            total, idle = stat[0] - before[0], stat[1] - before[1]
+            cpu = round(max(0.0, min(1.0, 1 - idle / total)) * 100, 1)
+        was = last.get("net")
+        if net and was:
+            # max(0, ...): an interface reset must read as 0, not as a
+            # negative spike or a fake gigabit.
+            rx_bps = round(max(0, net[0] - was[0]) / elapsed)
+            tx_bps = round(max(0, net[1] - was[1]) / elapsed)
+    return {
+        "cpu": cpu,
+        "ram_used": ram_used, "ram_total": ram_total,
+        "ram_pct": round(ram_used / ram_total * 100, 1) if ram_total else None,
+        "disk_used": disk.used, "disk_total": disk.total,
+        "disk_free": disk.free,
+        "disk_pct": round(disk.used / disk.total * 100, 1) if disk.total else None,
+        "load": [round(n, 2) for n in os.getloadavg()],
+        "rx_bps": rx_bps, "tx_bps": tx_bps,
+        "rx_total": net[0] if net else None,
+        "tx_total": net[1] if net else None,
+    }
+
+
+def _ring(kind, ident, pct, label):
+    shown = "—" if pct is None else f"{pct:.0f}%"
+    return (f'<div class="ring {e(kind)}" id="ring-{e(ident)}" '
+            f'style="--p:{0 if pct is None else max(0.0, min(100.0, pct)):.1f}" '
+            f'role="img" aria-label="{e(label)} {e(shown)}">'
+            f'<div class="ring-in"><b id="live-{e(ident)}-pct">{e(shown)}</b>'
+            f'<span>{e(label)}</span></div></div>')
+
+
+def dashboard_page(session, state):
+    stats = live_stats()
+    cpu_pct = stats["cpu"]
+    if cpu_pct is None:
+        # First read since the panel started: take the short real sample
+        # so the ring is honest on arrival, then polling takes over.
+        sampled = cpu_percent()
+        cpu_pct = None if sampled is None else round(sampled * 100, 1)
+        live_stats()
+    ram_used, ram_total = stats["ram_used"], stats["ram_total"]
     cert = manage._cert_days()
     traffic = manage._vnstat_totals()
     counts = manage._account_counts(state)
     online = manage._online_count(state)
     states = manage._service_states(state)
     os_release = manage._read_kv_file("/etc/os-release", "=")
+    green = sum(1 for v in states.values() if v == "green")
     if traffic:
         traffic_html = (f'<div class="stat">{e(manage.format_bytes(traffic[0] + traffic[1]))}</div>'
                         f'<div class="muted">today · ↓ {e(manage.format_bytes(traffic[0]))} '
-                        f'↑ {e(manage.format_bytes(traffic[1]))}<br>month · '
+                        f'↑ {e(manage.format_bytes(traffic[1]))}<br>this month · '
                         f'↓ {e(manage.format_bytes(traffic[2]))} '
                         f'↑ {e(manage.format_bytes(traffic[3]))}</div>')
     else:
@@ -1185,50 +1728,82 @@ def dashboard_page(session, state):
                         + '<br>vnStat totals unavailable</div>')
     cert_text = ("—" if cert is None else "EXPIRED" if cert < 0
                  else f"{cert} days")
-    cards = f"""
-<div class="grid cols4">
- <div class="card"><div class="label">CPU</div>
-  <div class="stat">{'—' if cpu is None else f'{cpu * 100:.0f}<small>%</small>'}</div>
-  {bar_html(cpu or 0, 'CPU usage')}
-  <div class="muted" style="margin-top:9px">{e(manage._cpu_model())} ×{os.cpu_count() or 1}<br>
-  load {', '.join(f'{n:.2f}' for n in os.getloadavg())}</div></div>
- <div class="card"><div class="label">Memory</div>
-  <div class="stat">{e(manage._compact_bytes(ram_used))}<small> / {e(manage._compact_bytes(ram_total))}</small></div>
-  {bar_html(ram_used / ram_total if ram_total else 0, 'Memory usage')}
-  <div class="muted" style="margin-top:9px">{ram_used / ram_total * 100 if ram_total else 0:.0f}% used</div></div>
- <div class="card"><div class="label">Disk</div>
-  <div class="stat">{e(manage._compact_bytes(disk.used))}<small> / {e(manage._compact_bytes(disk.total))}</small></div>
-  {bar_html(disk.used / disk.total if disk.total else 0, 'Disk usage')}
-  <div class="muted" style="margin-top:9px">{e(manage.format_bytes(disk.free))} free</div></div>
- <div class="card"><div class="label">Traffic</div>{traffic_html}</div>
+    load = " · ".join(f"{n:.2f}" for n in os.getloadavg())
+    # The CPU ring keeps id live-cpu (not live-cpu-pct) for the poller.
+    cpu_ring = _ring("cpu", "cpu", cpu_pct, "CPU").replace(
+        'id="live-cpu-pct"', 'id="live-cpu"')
+    hero = f"""
+<div class="card hero" data-live-stats data-cpu="{'' if cpu_pct is None else cpu_pct}"
+ data-ram="{'' if stats['ram_pct'] is None else stats['ram_pct']}">
+ <div class="hero-grid">
+  <div class="hero-id"><div class="mark">{icon('server')}</div><div>
+   <div class="hero-domain">{e(state.get('domain') or 'this server')}</div>
+   <div class="hero-sub"><span class="livedot"></span> Live ·
+   {e(manage.server_ipv4() or 'IPv4 unknown')} ·
+   {e(os_release.get('PRETTY_NAME', 'unknown OS'))}<br>
+   up {e(manage._human_uptime())} · {e(datetime.datetime.now().strftime('%a %d %b %Y · %H:%M'))}</div>
+  </div></div>
+  <div class="hero-stats">
+   <div class="hero-stat"><a href="/online"><b>{online}</b>
+    <span>Online now</span></a></div>
+   <div class="hero-stat"><b>{green}<small style="color:#6d7a99">/{len(states)}</small></b>
+    <span>Services up</span></div>
+   <div class="hero-stat"><b>{e(cert_text)}</b><span>Certificate</span></div>
+  </div>
+ </div>
 </div>"""
-    green = sum(1 for v in states.values() if v == "green")
+    cards = f"""
+<div class="grid cols3 section">
+ <div class="card rescard"><div class="res-top">{cpu_ring}
+  <div class="res-meta"><div class="label">Processor</div>
+  <div class="big">{e(manage._cpu_model())} ×{os.cpu_count() or 1}</div>
+  <div class="muted" id="live-load">load {e(load)}</div></div></div>
+  <canvas class="spark" id="spark-cpu" aria-hidden="true"></canvas></div>
+ <div class="card rescard"><div class="res-top">
+  {_ring('ram', 'ram', stats['ram_pct'], 'RAM')}
+  <div class="res-meta"><div class="label">Memory</div>
+  <div class="big" id="live-ram">{e(manage._compact_bytes(ram_used))} / {e(manage._compact_bytes(ram_total))}</div>
+  <div class="muted">live, every 2.5 seconds</div></div></div>
+  <canvas class="spark" id="spark-ram" aria-hidden="true"></canvas></div>
+ <div class="card rescard"><div class="res-top">
+  {_ring('disk', 'disk', stats['disk_pct'], 'Disk')}
+  <div class="res-meta"><div class="label">Storage</div>
+  <div class="big" id="live-disk">{e(manage._compact_bytes(stats['disk_used']))} / {e(manage._compact_bytes(stats['disk_total']))}</div>
+  <div class="muted" id="live-disk-free">{e(manage.format_bytes(stats['disk_free']))} free</div>
+  </div></div>
+  {bar_html((stats['disk_pct'] or 0) / 100, 'Disk usage')}</div>
+</div>
+<div class="split section">
+ <div class="card"><div class="cardhead"><div><h2>Network</h2>
+  <div class="muted">Real interface traffic, right now.</div></div>
+  <div class="legend"><span><i style="background:#22d3ee"></i>down</span>
+  <span><i style="background:#c4b5fd"></i>up</span></div></div>
+  <div class="net-rates">
+   <div><small>↓ Download</small><b class="down" id="live-rx">—</b></div>
+   <div><small>↑ Upload</small><b class="up" id="live-tx">—</b></div>
+  </div>
+  <canvas class="netchart" id="net-chart" aria-hidden="true"></canvas></div>
+ <div class="grid">
+  <div class="card"><div class="label">Traffic</div>{traffic_html}</div>
+  <div class="card"><div class="label">Online now</div>
+   <div class="stat">{online}</div><p class="muted">SSH/OpenVPN sessions,
+   recent Xray users and Hysteria devices.</p>
+   <a class="btn" href="/online">{icon('online')}Check login</a></div>
+ </div>
+</div>"""
     services = "".join(
         f'<div class="service"><span class="dot {e(value or "")}"></span>'
         f'{e(label)}</div>' for label, value in states.items())
     proto_cards = []
-    for proto, (label, kind, note, glyph) in PROTOCOLS.items():
-        proto_cards.append(f"""<a class="card proto" href="/protocols/{e(proto)}">
-<div class="glyph">{e(glyph)}</div><h2>{e(label)}</h2><p>{e(note)}</p>
+    for proto, (label, kind, note, _glyph) in PROTOCOLS.items():
+        first, second = _PROTO_COLOURS[proto]
+        proto_cards.append(f"""<a class="card proto" href="/protocols/{e(proto)}"
+ style="--ac:{first};--ac2:{second}">
+<div class="tile">{icon(proto)}</div><h2>{e(label)}</h2><p>{e(note)}</p>
 <div class="stat">{counts[kind]}<small> account(s)</small></div>
 {'<div class="sub">shared SSH accounts</div>' if proto in ('dnstt', 'openvpn') else ''}
 </a>""")
-    body = cards + f"""
-<div class="grid cols3 section">
- <div class="card"><div class="label">Server</div>{kv_rows([
-    ('Domain', state.get('domain')), ('IPv4', manage.server_ipv4() or 'unknown'),
-    ('OS', os_release.get('PRETTY_NAME', 'unknown')),
-    ('Kernel', os.uname().release), ('Uptime', manage._human_uptime()),
-    ('Time', datetime.datetime.now().strftime('%a %d %b %Y · %H:%M'))])}</div>
- <div class="card"><div class="label">Online now</div>
-  <div class="stat">{online}</div><p class="muted">SSH/OpenVPN sessions,
-  recent Xray users and Hysteria devices.</p>
-  <a class="btn" href="/online">Check login</a></div>
- <div class="card"><div class="label">Certificate</div>
-  <div class="stat">{e(cert_text)}</div>
-  <p class="muted">{'TLS certificate expiry could not be read.' if cert is None else 'left on the TLS certificate this panel and the tunnels share.'}</p>
-  <a class="btn" href="/system">System status</a></div>
-</div>
+    body = hero + cards + f"""
 {_speedtest_strip()}
 <div class="card section"><div class="cardhead"><div><h2>Services</h2>
 <div class="muted">Green means running and its key ports listening — not
@@ -1237,7 +1812,19 @@ just a systemd word.</div></div><span class="pill {'good' if green == len(states
 <div class="services">{services}</div></div>
 <div class="cardhead section"><div><h2>Protocols</h2>
 <div class="muted">DNSTT and OpenVPN share the SSH accounts.</div></div></div>
-<div class="grid cols4">{''.join(proto_cards)}</div>"""
+<div class="grid cols4">{''.join(proto_cards)}</div>
+<div class="grid cols2 section">
+ <div class="card"><div class="label">Server</div>{kv_rows([
+    ('Domain', state.get('domain')), ('IPv4', manage.server_ipv4() or 'unknown'),
+    ('OS', os_release.get('PRETTY_NAME', 'unknown')),
+    ('Kernel', os.uname().release), ('Uptime', manage._human_uptime()),
+    ('Time', datetime.datetime.now().strftime('%a %d %b %Y · %H:%M'))])}</div>
+ <div class="card"><div class="label">Certificate</div>
+  <div class="stat">{e(cert_text)}</div>
+  <p class="muted">{'TLS certificate expiry could not be read.' if cert is None else 'left on the TLS certificate this panel and the tunnels share.'}</p>
+  <div class="actions"><a class="btn" href="/system">{icon('system')}System status</a>
+  <a class="btn" href="/auto-reboot">{icon('reboot')}Auto Reboot</a></div></div>
+</div>"""
     return page(session, "Dashboard", body, "dashboard", state,
                 lede=f"{state.get('domain', '')} · everything the terminal "
                      "menu can do, in the browser.")
@@ -1875,6 +2462,127 @@ this server, about 30 seconds, with live numbers.</div></div>
                 lede="Official Ookla Speedtest, measured on this server.")
 
 
+AUTO_REBOOT_VALUES = ("6h", "12h", "24h", "30d")
+AUTO_REBOOT_NOTE = ("Counted from when the timer starts, then from each "
+                    "boot — not a fixed clock time; a manual reboot "
+                    "resets it.")
+
+
+def auto_reboot_page(session, state):
+    """manage.auto_reboot_status(), shown whole. A page load only ever
+    READS it: auto_reboot_ensure() is the installer's, and calling it
+    here could re-apply a timer (restarting its countdown) because
+    somebody opened a page."""
+    try:
+        status = manage.auto_reboot_status()
+    except manage.ManageError as exc:
+        body = (f'<div class="flash error">{icon("warn")}'
+                f'<div class="grow">{e(exc)}</div></div>'
+                '<div class="card"><p class="muted">The auto-reboot timer '
+                'could not be read, so nothing is offered here rather than '
+                'guessing at it. Check it on the server with '
+                '<code>menu</code> → Auto Reboot, or '
+                '<code>systemctl list-timers</code>.</p></div>')
+        return page(session, "Auto Reboot", body, "auto-reboot", state)
+    enabled = bool(status.get("enabled"))
+    interval = status.get("interval")
+    remaining = status.get("seconds_remaining")
+    warning = status.get("warning")
+    try:
+        epoch = int(datetime.datetime.fromisoformat(
+            status["now"]).timestamp())
+    except (KeyError, TypeError, ValueError):
+        epoch = None
+    clock = (f'<span data-server-clock="{epoch}" '
+             f'data-timezone="{e(status.get("timezone") or "")}">'
+             f'{e(status.get("now_display"))}</span>' if epoch
+             else e(status.get("now_display")))
+    if enabled and status.get("next_reboot_display"):
+        headline = f"""
+<div class="label">Next reboot in</div>
+<div class="countdown" data-countdown="{'' if remaining is None else int(remaining)}">{e(status.get('countdown') or '—')}</div>
+<p class="muted" style="margin:9px 0 0">{e(status['next_reboot_display'])}
+· {e(status.get('timezone'))}</p>"""
+    elif enabled:
+        headline = """
+<div class="label">Next reboot</div>
+<div class="countdown">Not scheduled</div>
+<p class="muted" style="margin:9px 0 0">An interval is stored, but systemd
+has no run queued. Choose the interval again below to schedule it.</p>"""
+    else:
+        headline = """
+<div class="label">Auto reboot</div>
+<div class="countdown">Off</div>
+<p class="muted" style="margin:9px 0 0">This server only reboots when you
+tell it to. Pick an interval below to switch it on.</p>"""
+    timer = status.get("timer_active")
+    hero = f"""
+<div class="card reboot-hero">
+ <div class="cardhead"><span class="pill {'good' if enabled else 'dim'}">
+  {icon('reboot')}{e(status.get('interval_label') or 'Off')}</span>
+  <span class="pill {'info' if timer else 'dim'}">timer
+  {'active' if timer else 'inactive' if timer is False else 'unknown'}</span></div>
+ {headline}
+ <p class="muted" style="margin:16px 0 0">{e(AUTO_REBOOT_NOTE)}</p>
+</div>
+{f'<div class="flash warn section">{icon("warn")}<div class="grow">{e(warning)}</div></div>' if warning else ''}
+<div class="grid cols3 section">
+ <div class="card"><div class="label">Server time</div>
+  <div style="font-weight:800;font-size:16px">{clock}</div>
+  <div class="muted">the VPS clock, ticking</div></div>
+ <div class="card"><div class="label">Timezone</div>
+  <div style="font-weight:800;font-size:16px">{e(status.get('timezone'))}</div>
+  <div class="muted">the VPS default — every time here is in it</div></div>
+ <div class="card"><div class="label">Interval</div>
+  <div style="font-weight:800;font-size:16px">{e(status.get('interval_label') or 'Off')}</div>
+  <div class="muted">off by default; an update never changes your choice</div></div>
+</div>"""
+    options = [o for o in (status.get("options") or [])
+               if isinstance(o, dict) and o.get("value") in AUTO_REBOOT_VALUES]
+    if not options:      # an older manage.py: the four values are the API
+        options = [{"value": v, "label": v} for v in AUTO_REBOOT_VALUES]
+    pretty = {"6h": ("6h", "every 6 hours"), "12h": ("12h", "every 12 hours"),
+              "24h": ("24h", "once a day"), "30d": ("30d", "every 30 days")}
+    cards = []
+    for option in options:
+        value = option["value"]
+        big, small = pretty[value]
+        cards.append(f"""<label class="choice">
+<input type="radio" name="interval" value="{e(value)}" required
+ {'checked' if value == interval else ''}>
+<span class="face">{icon('clock')}<b>{e(big)}</b><span>{e(small)}</span>
+{'<span class="now">● current</span>' if value == interval else ''}
+</span></label>""")
+    confirm = ("Switch auto reboot to the interval you picked? The timer "
+               "restarts now, so the first reboot is one full interval "
+               "from this moment — and a reboot drops every live tunnel "
+               "for a minute or so.")
+    body = hero + f"""
+<div class="card section"><div class="cardhead"><div>
+<h2>{'Change the interval' if enabled else 'Switch it on'}</h2>
+<div class="muted">{e(AUTO_REBOOT_NOTE)} Switching it on, or changing it,
+restarts the timer — the first reboot is one full interval from now.</div>
+</div></div>
+<form method="post" action="/auto-reboot" data-confirm="{e(confirm)}">
+{csrf_field(session)}
+<div class="choicegrid">{''.join(cards)}</div>
+<div class="actions" style="margin-top:17px">
+<button class="btn primary">{icon('reboot')}{'Save interval' if enabled else 'Enable auto reboot'}</button>
+</div></form></div>"""
+    if enabled:
+        body += f"""
+<div class="card section"><h2>Switch it off</h2>
+<p class="muted">Stops and disables the timer and removes its units. The
+server then only reboots when you say so.</p>
+<form method="post" action="/auto-reboot"
+ data-confirm="Disable auto reboot? The scheduled reboot is cancelled.">
+{csrf_field(session)}<input type="hidden" name="interval" value="off">
+<button class="btn danger">Disable auto reboot</button></form></div>"""
+    return page(session, "Auto Reboot", body, "auto-reboot", state,
+                lede="Reboot this server on a schedule — or not at all. "
+                     "Off by default.")
+
+
 def backup_page(session, state):
     directory = manage.backup_dir()
     try:
@@ -1982,8 +2690,11 @@ class PanelHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         # Path only, never the query string: a search term is harmless
         # today, and logs should not have to care.
-        sys.stderr.write(f"{self.client_address[0]} {self.command} "
-                         f"{urllib.parse.urlsplit(self.path).path}\n")
+        # getattr: a connection that times out before its request line
+        # has neither, and logging that must not itself crash.
+        sys.stderr.write(
+            f"{self.client_address[0]} {getattr(self, 'command', '-')} "
+            f"{urllib.parse.urlsplit(getattr(self, 'path', '')).path}\n")
 
     @property
     def tls(self):
@@ -2113,6 +2824,10 @@ class PanelHandler(BaseHTTPRequestHandler):
                 # 500ms during a run and needs nothing from state. The
                 # session decides whose live numbers these are.
                 return self.send_json(speedtest_status(session))
+            if path == "/api/stats":
+                # Auth above, and no load_state(): polled every 2.5s by
+                # the dashboard, and /proc is all it reads.
+                return self.send_json(live_stats())
             state = manage.load_state()          # fresh, every request
             parts = [urllib.parse.unquote(p) for p in path.split("/") if p]
             if path == "/":
@@ -2122,6 +2837,8 @@ class PanelHandler(BaseHTTPRequestHandler):
                 return self.send_html(online_page(session, state, proto))
             if path == "/expired":
                 return self.send_html(expired_page(session, state))
+            if path == "/auto-reboot":
+                return self.send_html(auto_reboot_page(session, state))
             if path == "/banner":
                 return self.send_html(banner_page(session, state))
             if path == "/dnstt":
@@ -2356,6 +3073,32 @@ class PanelHandler(BaseHTTPRequestHandler):
                 raise ValueError("no such action")
             return self.redirect(back)
 
+        if path == "/auto-reboot":
+            # Auth and CSRF were checked in do_POST. Only the four
+            # intervals manage.py offers, or off, ever reach it.
+            choice = (form.get("interval") or "").strip()
+            if choice != "off" and choice not in AUTO_REBOOT_VALUES:
+                self.flash(session, "error",
+                           "Pick 6h, 12h, 24h or 30d — or disable it.")
+                return self.redirect("/auto-reboot")
+            try:
+                status = manage.auto_reboot_set(
+                    None if choice == "off" else choice)
+            except manage.ManageError as exc:
+                self.flash(session, "error", str(exc))
+                return self.redirect("/auto-reboot")
+            if choice == "off":
+                self.flash(session, "ok", "Auto reboot disabled. This "
+                           "server only reboots when you say so.")
+            else:
+                nxt = status.get("next_reboot_display")
+                self.flash(session, "ok",
+                           f"Auto reboot: {status.get('interval_label')}"
+                           + (f" · next {nxt} ({status.get('timezone')})"
+                              if nxt else ""))
+            if status.get("warning"):
+                self.flash(session, "warn", status["warning"])
+            return self.redirect("/auto-reboot")
         if path == "/expired/prune":
             _r, text = capture(manage.prune, manage.load_state())
             self.flash(session, "ok", " ".join(text.split())
