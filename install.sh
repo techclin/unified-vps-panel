@@ -1,206 +1,2065 @@
 #!/usr/bin/env bash
+# unified-vps-panel - original, readable VPS tunnel installer with a
+# web panel.
+#
+# This is the panel edition of techclin/vps-autoscript: the same tunnel
+# stack, terminal menu and Telegram panel, plus an HTTPS web panel on
+# port 2083. It deliberately keeps the vps-autoscript state, service
+# and environment names (/etc/vps-autoscript, /usr/local/lib/vps-autoscript,
+# vps-autoscript-* units), so the code and data stay compatible. For
+# exactly that reason, do NOT install both scripts on the same VPS:
+# they own the same ports, files and units. Pick one.
+# The web panel has no default password and stays off until the owner
+# sets one (the installer offers at the end, or: menu web-panel setup).
+#
+# No script password, no licence or IP check, no phone-home, no mystery
+# blobs. Ubuntu distro packages, the official XTLS Xray installer, the
+# official Hysteria2 release binary pinned by version and sha256, and
+# DNSTT built here from its pinned upstream commit. The pieces Ubuntu
+# does not package (a badvpn-udpgw compatible UDP gateway and the UDP 53
+# multiplexer) are small original Python programs, never a binary
+# downloaded from a stranger's repository.
+# Fail-fast throughout: if a stage breaks, the install stops there and
+# says so, instead of printing success over a dead stack.
+#
+# Stack: HAProxy in front in TCP mode (TLS 443/8443/2096/2087, HTTP
+# 80/8080/8880; the reserved paths are recognised from the first
+# request line and routed with PROXY protocol v2, and every other
+# HTTP-style payload, however malformed or pipelined, goes to an
+# original payload proxy that answers one 101 and bridges SSH), nginx
+# behind it (ACME webroot,
+# tokenised client downloads, gRPC over TLS on 2053), Xray (VMess,
+# VLESS, Trojan, Shadowsocks over WebSocket and gRPC, Shadowsocks
+# direct on 8388 TCP/UDP, stats API for quota/IP limits), Hysteria2
+# (QUIC) direct on UDP 443, port hopping over UDP 20000-30000, and on
+# UDP 53 through a multiplexer that also carries DNSTT DNS-tunnel TXT
+# queries for a delegated zone to Dropbear (all at once; DNSTT itself is set
+# up later from the menu, once its DNS records exist), OpenSSH,
+# Dropbear, SSH over SSL and over WebSocket, OpenVPN TCP/UDP and over
+# WebSocket, authenticated SOCKS5, UDP gateway on 7100/7200/7300,
+# vnstat, fail2ban, chrony, haveged, sysstat,
+# rclone for backups, UFW, BBR, swap, and systemd timers for limit
+# enforcement, expiry pruning, autobackup and optional daily reboot.
+#
+# Supported: Ubuntu 22.04 and 24.04, x86_64 (fresh VPS recommended; other
+# architectures are refused before anything is changed, because the
+# Hysteria2 binary is pinned for amd64 only). Run as root:
+#   ./install.sh
+# It asks for the domain. Automation may instead pass
+# --domain NAME [--email ADDRESS] [--skip-dns-check].
+
 set -Eeuo pipefail
 
-REPO="clintonpaul19/unified-vps-panel"
-BASE="/etc/unified-vps"
+REPO_RAW="${VPS_AUTOSCRIPT_RAW:-https://raw.githubusercontent.com/techclin/unified-vps-panel/main}"
+# sha256 of the component files in this repo; update these in the same
+# commit whenever manage.py, ssh_ws_proxy.py, ssh_payload_proxy.py,
+# telegram_bot.py, udp53_mux.py or web_panel.py changes.
+MANAGE_SHA256="406f46dd5cdbc850eb07a230fe312dfe71ceb2bf41a560047f56567188428f8f"
+WS_SHA256="a8163f8178a98b9fb6c966114fbb0c688e9651799e1b993e351aff82f372a9f7"
+TELEGRAM_SHA256="370c476efcce1a61c74f68b6c08e358160bcc12efb1ead3841d5ff096af39afd"
+UDP53_SHA256="cef5f7b6b66160de36517c90513b182b452503f9018b4f874161fce25b814680"
+PAYLOAD_SHA256="3a06758ebbd6e164ed4297f4284a792bb660cb12c78337d850a7e2c802b8aeec"
+# PLACEHOLDER, all zeros on purpose: fetch_component requires an exact
+# pin, so the install refuses web_panel.py until this is set to the real
+# sha256 of the web_panel.py in this repo. Update it in the same commit
+# as any web_panel.py change, like every other pin above.
+PANEL_SHA256="b10b1533c0ae23dc8cb5b25e8ba2b184ec38a47c5e0860e6fea5146340199d46"
 
-die(){ echo "ERROR: $*" >&2; exit 1; }
-[[ ${EUID:-99} -eq 0 ]] || die "Run as root."
+# Upstream tunnel daemons, pinned exactly. Hysteria2 v2.14.0 (MIT), the
+# plain linux-amd64 asset (not the AVX build, which older VPS CPUs cannot
+# run); the hash is checked before the binary is moved into place, and a
+# rerun whose installed binary already matches downloads nothing.
+HYSTERIA_VERSION="v2.14.0"
+HYSTERIA_URL="https://github.com/HyNetworks/hysteria/releases/download/app/v2.14.0/hysteria-linux-amd64"
+HYSTERIA_SHA256="fc25edff9948708cb00a4ff01f3bccde677660aca050133bb1ad46c6860362d2"
+# DNSTT by David Fifield (CC0 / public domain), built from source here:
+# the tag is what is cloned and the commit is what is verified, so a
+# moved tag cannot slip different code in.
+DNSTT_REPO="https://www.bamsoftware.com/git/dnstt.git"
+DNSTT_TAG="v1.20260501.0"
+DNSTT_COMMIT="0c5c52a57d899c05428c116898941761a2ed83c2"
 
-echo "=== Unified VPS Tunnels ==="
-read -r -p "Domain pointing to this VPS: " DOMAIN
-DOMAIN="$(printf '%s' "$DOMAIN" | sed -E 's#^https?://##; s#/.*$##')"
-[[ "$DOMAIN" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die "Invalid domain."
+DOMAIN="${DOMAIN:-}"
+EMAIL="${EMAIL:-}"
+SKIP_DNS_CHECK=0
+LOG_FILE="/var/log/vps-autoscript-install.log"
+STATE_DIR="/etc/vps-autoscript"
+LIB_DIR="/usr/local/lib/vps-autoscript"
+TLS_DIR="$STATE_DIR/tls"
+# Every port a client may reach from the internet. Loopback backends
+# (10001-10016, 10053, 10080, 10085, 7100/7200/7300) are deliberately
+# absent. The Hysteria2 hopping range 20000-30000/udp is opened with
+# the firewall below; it has no listening socket of its own. 2083 is
+# the HTTPS web panel: the firewall opens it here, but verification
+# only expects a listener once the owner has set a panel password, so
+# an unconfigured panel never fails an install.
+PANEL_PORT=2083
+PANEL_AUTH="$STATE_DIR/web-panel.json"
+PUBLIC_TCP=(22 80 109 143 443 445 777 1080 1194 2053 "$PANEL_PORT" 2087 2096
+            2222 2223 8080 8388 8443 8880)
+PUBLIC_UDP=(53 443 1194 8388)
 
-apt-get update
-apt-get install -y ca-certificates curl openssl iproute2 iptables iptables-persistent python3 openssh-server dnsutils lsof procps psmisc nginx haproxy cron fail2ban jq
+log()  { printf '\n==> %s\n' "$*"; }
+warn() { printf 'warning: %s\n' "$*" >&2; }
+die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
+on_error() {
+    printf '\nINSTALL FAILED at line %s: %s\n' "$1" "$2" >&2
+    printf 'Nothing after this point ran. Full log: %s\n' "$LOG_FILE" >&2
+}
+trap 'on_error "$LINENO" "$BASH_COMMAND"' ERR
 
-UVPS_SHA="$(curl -fsSL "https://api.github.com/repos/${REPO}/commits/main" | jq -r '.sha // empty')"
-[[ "$UVPS_SHA" =~ ^[0-9a-fA-F]{40}$ ]] || die "Could not resolve repository revision."
-RAW="https://raw.githubusercontent.com/${REPO}/${UVPS_SHA}"
-echo "Pinned repository revision: $UVPS_SHA"
-
-mkdir -p "$BASE" /opt/unified-vps /etc/hysteria /usr/local/etc/xray/certs
-chmod 700 "$BASE"
-printf 'DOMAIN=%s\n' "$DOMAIN" >"$BASE/config.env"
-chmod 600 "$BASE/config.env"
-
-# Remove the retired web panel completely.
-systemctl disable --now unified-vps-panel.service 2>/dev/null || true
-rm -f /etc/systemd/system/unified-vps-panel.service
-rm -f /usr/local/bin/menu /usr/local/bin/tunnel /usr/local/sbin/manage-user /usr/local/bin/vps-status
-rm -rf /opt/unified-vps/uvps_panel /opt/unified-vps/panel.py
-rm -f "$BASE/admin.json" "$BASE/panel.db" "$BASE/panel.env"
-for u in unified-vps-backup.service unified-vps-backup.timer unified-vps-watchdog.service unified-vps-watchdog.timer; do
-  systemctl disable --now "$u" 2>/dev/null || true
-  rm -f "/etc/systemd/system/$u"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --domain) DOMAIN="${2:?--domain needs a value}"; shift 2 ;;
+        --email)  EMAIL="${2:?--email needs a value}"; shift 2 ;;
+        --skip-dns-check) SKIP_DNS_CHECK=1; shift ;;
+        -h|--help) sed -n '2,49p' "$0"; exit 0 ;;
+        *) die "unknown argument: $1" ;;
+    esac
 done
-rm -f /etc/systemd/system/multi-user.target.wants/unified-vps-panel.service
-systemctl daemon-reload
 
-# Tunnel firewall only. TCP 6080 is removed.
-while iptables -D INPUT -p tcp --dport 6080 -j ACCEPT 2>/dev/null; do :; done
-while iptables -D INPUT -p tcp --dport 53 -j ACCEPT 2>/dev/null; do :; done
-for p in 22 80 143 443 8080 8443 8880; do
-  iptables -C INPUT -p tcp --dport "$p" -j ACCEPT 2>/dev/null || iptables -A INPUT -p tcp --dport "$p" -j ACCEPT
+[[ $EUID -eq 0 ]] || die "run as root"
+mkdir -p "$(dirname "$LOG_FILE")" "$STATE_DIR" "$LIB_DIR"
+# 0751: nginx workers may traverse to the downloads directory (which has
+# its own group), but nobody can list the state directory, and the state
+# file, token and keys inside keep their own tight modes.
+chmod 751 "$STATE_DIR"
+exec > >(tee -a "$LOG_FILE") 2>&1
+
+# --- One OS check, from ID + VERSION_ID (never the pretty name, so point
+# --- releases like 22.04.5 still match 22.04) ---------------------------
+# shellcheck disable=SC1091
+source /etc/os-release
+if [[ "${ID:-}" != "ubuntu" || ( "${VERSION_ID:-}" != "22.04" && "${VERSION_ID:-}" != "24.04" ) ]]; then
+    die "unsupported OS: ${PRETTY_NAME:-unknown}. This supports Ubuntu 22.04 and 24.04 only; refusing cleanly instead of half-installing."
+fi
+log "Ubuntu $VERSION_ID confirmed (${PRETTY_NAME})"
+
+# x86_64 only, said before the domain is even asked for and before any
+# package or config is touched. The Hysteria2 binary above is pinned by
+# hash for amd64; shipping an unverified arm64 hash, or silently
+# skipping Hysteria2/DNSTT while the menu, checks and summary still
+# expect them, would both be worse than refusing. An existing install
+# on another architecture is left running exactly as found.
+if [[ "$(uname -m)" != "x86_64" ]]; then
+    die "unsupported architecture: $(uname -m). This supports x86_64 only (the pinned Hysteria2 binary is amd64); nothing has been changed."
+fi
+
+# No editing the install command: with no arguments the domain is asked
+# for here, on the terminal even though installer output is being logged.
+valid_domain() {
+    [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]]
+}
+have_tty() { [[ -r /dev/tty && -w /dev/tty ]]; }
+prompt_domain() {
+    while true; do
+        printf '\nDomain pointed at this server (its A record must be this VPS): ' > /dev/tty
+        IFS= read -r DOMAIN < /dev/tty || die "no domain entered"
+        DOMAIN="${DOMAIN//[[:space:]]/}"
+        DOMAIN="${DOMAIN%.}"
+        if valid_domain "$DOMAIN"; then
+            return
+        fi
+        printf 'That does not look like a domain: %s\nTry again, for example vpn.example.com\n' "$DOMAIN" > /dev/tty
+    done
+}
+if [[ -z "$DOMAIN" ]]; then
+    have_tty || die "no domain given and no terminal to ask on; rerun interactively or pass --domain NAME"
+    prompt_domain
+elif ! valid_domain "$DOMAIN"; then
+    if have_tty; then
+        printf 'That does not look like a domain: %s\n' "$DOMAIN" > /dev/tty
+        prompt_domain
+    else
+        die "that does not look like a domain: $DOMAIN"
+    fi
+fi
+log "Domain: $DOMAIN"
+
+# --- Packages: non-interactive, correct Ubuntu names, no full upgrade,
+# --- no timezone change --------------------------------------------------
+# Notes on names other scripts get wrong: the time daemon is "chrony"
+# (not chronyd), Python is python3, stunnel is stunnel4, Dante is
+# dante-server, and there is no badvpn package in Ubuntu at all.
+# iodine (the old SlowDNS) installs disabled and stays that way: UDP 53
+# belongs to the Hysteria2/DNSTT multiplexer now, and slowdns-setup.sh
+# refuses while that unit exists. dante starts only once its real
+# config is written below. ssl-cert provides the ssl-cert group the TLS
+# keys are shared through.
+export DEBIAN_FRONTEND=noninteractive
+export NEEDRESTART_MODE=l
+log "Installing distro packages"
+apt-get -o DPkg::Lock::Timeout=600 update -y
+apt-get -o DPkg::Lock::Timeout=600 install -y \
+    ca-certificates curl wget unzip jq openssl python3 ssl-cert \
+    nginx certbot haproxy dropbear openvpn easy-rsa stunnel4 \
+    dante-server iodine rclone vnstat fail2ban chrony haveged sysstat \
+    iptables iproute2 dnsutils cron ufw logrotate rsyslog
+
+systemctl enable --now chrony haveged rsyslog
+# sysstat ships with collection switched off in its defaults file.
+if [[ -f /etc/default/sysstat ]]; then
+    sed -i 's/^ENABLED=.*/ENABLED="true"/' /etc/default/sysstat
+fi
+systemctl enable --now sysstat || warn "sysstat service would not start; sar history is optional, continuing"
+# iodine must not run just because its package arrived: UDP 53 is the
+# multiplexer, and the distro iodined unit is never used here. (Our own
+# legacy unit, if an older install left it running, is switched off in
+# the Hysteria2 section, once its replacement is ready.)
+systemctl disable --now iodined.service >/dev/null 2>&1 || true
+# The distro unit starts once on package install, fails for want of a
+# domain, and stays in "systemctl --failed" forever unless reset.
+systemctl reset-failed iodined.service >/dev/null 2>&1 || true
+
+# --- IPv4, forced (a dual-stack VPS must not end up configured for IPv6) --
+SERVER_IPV4="$(curl -4 -fsS --max-time 10 https://api.ipify.org || true)"
+if [[ ! "$SERVER_IPV4" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    SERVER_IPV4="$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}')"
+fi
+[[ "$SERVER_IPV4" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "could not detect the server IPv4"
+IFACE="$(ip -4 route show default | awk '{print $5; exit}')"
+[[ -n "$IFACE" ]] || die "could not detect the default network interface"
+log "Server IPv4: $SERVER_IPV4 on $IFACE"
+
+while [[ $SKIP_DNS_CHECK -eq 0 ]]; do
+    mapfile -t A_RECORDS < <(dig +short A "$DOMAIN" | grep -E '^[0-9.]+$' || true)
+    FOUND=0
+    for record in "${A_RECORDS[@]:-}"; do
+        [[ "$record" == "$SERVER_IPV4" ]] && FOUND=1
+    done
+    if [[ $FOUND -eq 1 ]]; then
+        log "DNS check passed: $DOMAIN -> $SERVER_IPV4"
+        break
+    fi
+    if ! have_tty; then
+        die "DNS A record for $DOMAIN is '${A_RECORDS[*]:-none}', not $SERVER_IPV4. Fix DNS and wait for it to propagate, or rerun with --skip-dns-check if you know better. TLS issuance will fail until DNS is right."
+    fi
+    printf '\nDNS A record for %s is %s, not this server (%s).\n' \
+        "$DOMAIN" "${A_RECORDS[*]:-none}" "$SERVER_IPV4" > /dev/tty
+    printf 'Fix the A record, then choose: [r] retry  [d] different domain  [s] skip DNS check  [q] quit: ' > /dev/tty
+    IFS= read -r DNS_CHOICE < /dev/tty || die "installation cancelled"
+    case "${DNS_CHOICE,,}" in
+        r|retry|"") ;;
+        d|different) prompt_domain ;;
+        s|skip) SKIP_DNS_CHECK=1; warn "DNS check skipped at the operator's request; TLS will fail if DNS is wrong" ;;
+        q|quit) die "installation cancelled; fix DNS and rerun ./install.sh" ;;
+        *) printf 'Please enter r, d, s or q.\n' > /dev/tty ;;
+    esac
 done
-iptables -C INPUT -p udp --dport 53 -j ACCEPT 2>/dev/null || iptables -A INPUT -p udp --dport 53 -j ACCEPT
-iptables -C INPUT -p udp --dport 443 -j ACCEPT 2>/dev/null || iptables -A INPUT -p udp --dport 443 -j ACCEPT
-iptables -C INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-iptables-save >/etc/iptables/rules.v4
-systemctl enable --now netfilter-persistent.service >/dev/null 2>&1 || true
 
-# SSH.
-mkdir -p /etc/ssh/sshd_config.d
-cat >/etc/ssh/sshd_config.d/99-unified-vps-tunnel.conf <<'EOF'
-AddressFamily inet
+# --- Firewall, before anything else listens. SSH is allowed first, the
+# --- rules are complete before UFW is switched on, and established
+# --- connections are kept by UFW's own base rules, so this cannot cut
+# --- off the session running the installer. Forwarding is allowed as a
+# --- policy because OpenVPN clients are NATed through this box; the
+# --- NAT rules and the hopping redirect live in nat.sh, reapplied on
+# --- boot by
+# --- vps-autoscript-nat.service after UFW, which is our netfilter
+# --- persistence (no separate netfilter-persistent to fight UFW). -----
+log "Configuring UFW (SSH first, then the tunnel ports)"
+ufw allow 22/tcp >/dev/null
+for port in "${PUBLIC_TCP[@]}"; do ufw allow "$port/tcp" >/dev/null; done
+for port in "${PUBLIC_UDP[@]}"; do ufw allow "$port/udp" >/dev/null; done
+# Hysteria2 port hopping. The NAT redirect in nat.sh rewrites these to
+# 443 in PREROUTING, before UFW's input chain, so 443/udp is the rule
+# that does the work; the range is opened too so the firewall listing
+# says plainly what this box accepts, and so hopping does not depend on
+# that ordering subtlety.
+ufw allow 20000:30000/udp >/dev/null
+ufw default deny incoming >/dev/null
+ufw default allow outgoing >/dev/null
+sed -i 's/^DEFAULT_FORWARD_POLICY=.*/DEFAULT_FORWARD_POLICY="ACCEPT"/' /etc/default/ufw
+ufw --force enable
+
+# --- Component files: local copies if present, else this repo, always
+# --- hash-verified (an empty or 404 download can never slip through) -----
+fetch_component() {
+    local name="$1" expected="$2" dest="$3"
+    local script_dir
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    if [[ -s "$script_dir/$name" ]]; then
+        cp "$script_dir/$name" "$dest"
+    else
+        curl -fsSL "$REPO_RAW/$name" -o "$dest"
+    fi
+    [[ -s "$dest" ]] || die "$name downloaded empty"
+    local actual
+    actual="$(sha256sum "$dest" | awk '{print $1}')"
+    [[ "$actual" == "$expected" ]] \
+        || die "$name hash mismatch (got $actual). If you edited the component, update its sha256 in install.sh in the same commit."
+    python3 -m py_compile "$dest"
+}
+log "Fetching and verifying components"
+fetch_component manage.py "$MANAGE_SHA256" "$LIB_DIR/manage.py"
+fetch_component ssh_ws_proxy.py "$WS_SHA256" "$LIB_DIR/ssh_ws_proxy.py"
+fetch_component telegram_bot.py "$TELEGRAM_SHA256" "$LIB_DIR/telegram_bot.py"
+fetch_component udp53_mux.py "$UDP53_SHA256" "$LIB_DIR/udp53_mux.py"
+fetch_component ssh_payload_proxy.py "$PAYLOAD_SHA256" "$LIB_DIR/ssh_payload_proxy.py"
+fetch_component web_panel.py "$PANEL_SHA256" "$LIB_DIR/web_panel.py"
+chmod 755 "$LIB_DIR/manage.py" "$LIB_DIR/ssh_ws_proxy.py" "$LIB_DIR/telegram_bot.py" "$LIB_DIR/udp53_mux.py" "$LIB_DIR/ssh_payload_proxy.py" "$LIB_DIR/web_panel.py"
+ln -sf "$LIB_DIR/manage.py" /usr/local/sbin/menu
+
+# Random path segment for client downloads, generated once and kept.
+# The file is 0600; the nginx site that names it is 0640 root, so local
+# tunnel accounts (nologin anyway) cannot read the token off disk.
+if [[ ! -s "$STATE_DIR/download-token" ]]; then
+    openssl rand -hex 16 > "$STATE_DIR/download-token"
+fi
+chmod 600 "$STATE_DIR/download-token"
+DOWNLOAD_TOKEN="$(tr -d '[:space:]' < "$STATE_DIR/download-token")"
+[[ "$DOWNLOAD_TOKEN" =~ ^[A-Za-z0-9_-]{16,}$ ]] || die "download token in $STATE_DIR/download-token is not usable"
+mkdir -p "$STATE_DIR/clients"
+chown root:www-data "$STATE_DIR/clients"
+chmod 750 "$STATE_DIR/clients"
+
+# --- Swap on small VPS, 0600 from the start --------------------------------
+RAM_KB="$(awk '/MemTotal/ {print $2}' /proc/meminfo)"
+if [[ "$RAM_KB" -lt 2097152 && -z "$(swapon --show --noheadings)" && ! -e /swapfile ]]; then
+    log "Adding 1G swapfile"
+    fallocate -l 1G /swapfile
+    chmod 600 /swapfile
+    mkswap /swapfile
+    swapon /swapfile
+    grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+fi
+
+# --- Kernel tuning: forwarding always, BBR only when the kernel really
+# --- offers it (a missing congestion module is a warning, not a reason
+# --- to abandon an otherwise good install) -------------------------------
+log "Applying sysctl settings"
+modprobe tcp_bbr 2>/dev/null || true
+{
+    echo 'net.ipv4.ip_forward=1'
+    echo 'net.ipv4.tcp_fastopen=3'
+    echo 'net.core.somaxconn=8192'
+    echo 'fs.file-max=1048576'
+    # QUIC (Hysteria2) and the UDP 53 multiplexer ask for large socket
+    # buffers; without these the kernel silently caps them far lower and
+    # bursty UDP is dropped in the socket instead of delivered.
+    echo 'net.core.rmem_max=16777216'
+    echo 'net.core.wmem_max=16777216'
+    if sysctl -n net.ipv4.tcp_available_congestion_control | grep -w bbr >/dev/null; then
+        echo 'net.core.default_qdisc=fq'
+        echo 'net.ipv4.tcp_congestion_control=bbr'
+    else
+        warn "kernel does not offer BBR; leaving the default congestion control"
+    fi
+} > /etc/sysctl.d/99-vps-autoscript.conf
+sysctl -p /etc/sysctl.d/99-vps-autoscript.conf
+
+cat > /etc/security/limits.d/99-vps-autoscript.conf <<'EOF'
+* soft nofile 65535
+* hard nofile 65535
+root soft nofile 65535
+root hard nofile 65535
+EOF
+mkdir -p /etc/systemd/system.conf.d
+cat > /etc/systemd/system.conf.d/99-vps-autoscript.conf <<'EOF'
+[Manager]
+DefaultLimitNOFILE=65535
+EOF
+
+# --- SSH accounts group, banner and OpenSSH --------------------------------
+# Root login is left exactly as found. Tunnel users get /bin/false.
+getent group vps-tunnel >/dev/null || groupadd vps-tunnel
+grep -qx '/bin/false' /etc/shells || echo '/bin/false' >> /etc/shells
+# Default premium connection banner, owned by manage.py so installer,
+# menu and Telegram can never disagree. Tunnel apps render the server
+# message as HTML (plain newlines collapse), so banner.txt is coloured
+# HTML with <br> per line for Dropbear, and banner.plain.txt is the same
+# text stripped for OpenSSH terminals. A rerun keeps a custom or disabled
+# banner; only a missing file or an exact old default is upgraded.
+python3 "$LIB_DIR/manage.py" banner ensure
+chmod 644 "$STATE_DIR/banner.txt" "$STATE_DIR/banner.plain.txt"
+cat > /etc/ssh/sshd_config.d/99-vps-autoscript.conf <<EOF
 Port 22
-ListenAddress 0.0.0.0:22
+Port 2222
+Port 2223
 PasswordAuthentication yes
-KbdInteractiveAuthentication yes
-UsePAM yes
-PermitEmptyPasswords no
+AllowTcpForwarding yes
+ClientAliveInterval 60
+ClientAliveCountMax 3
+Banner $STATE_DIR/banner.plain.txt
 EOF
 sshd -t
-systemctl enable --now ssh
-
-# Xray.
-getent passwd xray >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin xray
-if ! command -v xray >/dev/null 2>&1; then
-  bash -c "$(curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install -u xray
+# Ubuntu 24.04 socket-activates SSH: ssh.socket holds port 22 alone and
+# sshd ignores the Port lines above, so 2222/2223 would never listen and
+# ssh.service would sit inactive until the first login. Switch to the
+# traditional service when the socket is enabled (22.04 normally is not).
+# Existing sessions survive (KillMode=process); if the service will not
+# come up, put the socket back rather than leave the box without SSH.
+if systemctl is-enabled --quiet ssh.socket 2>/dev/null; then
+    log "SSH is socket-activated; switching to the ssh service for 22/2222/2223"
+    systemctl disable ssh.socket
+    systemctl stop ssh.socket
 fi
-mkdir -p /etc/systemd/system/xray.service.d
-cat >/etc/systemd/system/xray.service.d/20-unified-vps-user.conf <<'EOF'
-[Service]
-User=xray
-Group=xray
-EOF
-systemctl daemon-reload
-
-# Hysteria 2.
-if ! command -v hysteria >/dev/null 2>&1; then
-  bash <(curl -fsSL https://get.hy2.sh/) --version v2.13.0
+systemctl enable ssh >/dev/null 2>&1 || true
+# Stop, then clear any orphan listener: the socket-activated sshd on
+# 24.04 survives a service restart (KillMode=process, and it is no
+# longer the main pid) and keeps port 22 on the old config while the
+# new sshd takes 2222/2223 -- proven live. Session children are
+# "sshd: user@...", never "[listener]", so logged-in sessions survive.
+systemctl stop ssh || true
+pkill -f 'sshd.*\[listener\]' || true
+sleep 1
+if ! systemctl start ssh; then
+    warn "ssh service would not start; restoring ssh.socket"
+    systemctl enable --now ssh.socket || true
+    die "could not start SSH; socket restored, see: journalctl -u ssh"
 fi
-getent passwd hysteria >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin hysteria
 
-# SSH WebSocket transport.
-WSTUNNEL_VERSION="10.6.2"
-case "$(dpkg --print-architecture)" in
-  amd64) WSTUNNEL_ARCH="amd64" ;;
-  arm64) WSTUNNEL_ARCH="arm64" ;;
-  *) die "Unsupported architecture." ;;
-esac
-WSTUNNEL_FILE="wstunnel_${WSTUNNEL_VERSION}_linux_${WSTUNNEL_ARCH}.tar.gz"
-curl -fsSL "https://github.com/erebe/wstunnel/releases/download/v${WSTUNNEL_VERSION}/${WSTUNNEL_FILE}" -o "/tmp/${WSTUNNEL_FILE}"
-tar -xzf "/tmp/${WSTUNNEL_FILE}" -C /tmp
-install -m 0755 /tmp/wstunnel /usr/local/bin/wstunnel
-rm -f "/tmp/${WSTUNNEL_FILE}" /tmp/wstunnel
-curl -fsSL "${RAW}/scripts/ws-payload-ssh.py" -o /opt/unified-vps/ws-payload-ssh.py
-chmod 755 /opt/unified-vps/ws-payload-ssh.py
-curl -fsSL "${RAW}/systemd/unified-vps-wstunnel-ssh.service" -o /etc/systemd/system/unified-vps-wstunnel-ssh.service
-curl -fsSL "${RAW}/systemd/unified-vps-ws-payload-ssh.service" -o /etc/systemd/system/unified-vps-ws-payload-ssh.service
-
-# UDP/53 must belong to Hysteria.
-for legacy in udp-custom udp-mini; do
-  systemctl disable --now "$legacy.service" 2>/dev/null || true
+# --- Dropbear: distro package, not an old source build ---------------------
+log "Configuring Dropbear on 109/143"
+set_default() {  # file key value, whether or not the line exists yet
+    local file="$1" key="$2" value="$3"
+    if grep -q "^${key}=" "$file"; then
+        sed -i "s|^${key}=.*|${key}=${value}|" "$file"
+    else
+        echo "${key}=${value}" >> "$file"
+    fi
+}
+set_default /etc/default/dropbear NO_START 0
+set_default /etc/default/dropbear DROPBEAR_PORT 109
+# Tunnel daemon, not admin SSH: no root login at all (-w), few auth
+# tries, keepalives so dead phone tunnels are reaped. Password auth
+# and TCP forwarding stay on (no -s/-j/-k); accounts are /bin/false
+# in vps-tunnel. OpenSSH on 22/2222/2223 is untouched for admin.
+set_default /etc/default/dropbear DROPBEAR_EXTRA_ARGS "\"-p 143 -w -T 5 -K 60 -b $STATE_DIR/banner.txt\""
+set_default /etc/default/dropbear DROPBEAR_RECEIVE_WINDOW 262144
+for keytype in rsa ecdsa ed25519; do
+    key="/etc/dropbear/dropbear_${keytype}_host_key"
+    [[ -s "$key" ]] || dropbearkey -t "$keytype" -f "$key"
 done
-systemctl disable --now systemd-resolved.service 2>/dev/null || true
-if [[ -L /etc/resolv.conf ]] || grep -q '127\.0\.0\.53' /etc/resolv.conf 2>/dev/null; then
-  rm -f /etc/resolv.conf
-  printf '%s\n' 'nameserver 1.1.1.1' 'nameserver 8.8.8.8' >/etc/resolv.conf
-  chmod 644 /etc/resolv.conf
-fi
+systemctl enable --now dropbear
+systemctl restart dropbear
 
-# TLS certificate reload hook.
-cat >/usr/local/sbin/unified-vps-cert-reload <<'EOF'
+# --- Xray: official XTLS installer, verified download. Done before TLS
+# --- so the state file (which names the domain) already exists when the
+# --- certbot deploy hook first runs; every Xray inbound is plain
+# --- loopback or Shadowsocks, so none of them needs a certificate. ------
+log "Installing Xray (official XTLS installer)"
+XRAY_INSTALLER="$(mktemp)"
+curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh -o "$XRAY_INSTALLER"
+[[ -s "$XRAY_INSTALLER" ]] || die "Xray installer downloaded empty"
+bash "$XRAY_INSTALLER" install
+rm -f "$XRAY_INSTALLER"
+[[ -x /usr/local/bin/xray ]] || die "Xray binary missing after official install"
+/usr/local/bin/xray version | awk 'NR == 1'  # not head: pipefail+SIGPIPE
+
+# The access log the limit enforcer reads lives here, so the directory
+# must be writable by whoever the xray unit actually runs as.
+XRAY_USER="$(systemctl show xray -p User --value 2>/dev/null || true)"
+[[ -n "$XRAY_USER" ]] || XRAY_USER="nobody"
+id "$XRAY_USER" >/dev/null 2>&1 || XRAY_USER="nobody"
+install -d -m 750 -o "$XRAY_USER" -g root /var/log/vps-autoscript
+# Root-run "xray -test" would otherwise create this root-owned and the
+# service user could not open it (proven on a fresh VPS).
+touch /var/log/vps-autoscript/xray-access.log
+chown "$XRAY_USER:root" /var/log/vps-autoscript/xray-access.log
+chmod 640 /var/log/vps-autoscript/xray-access.log
+
+if [[ -s "$STATE_DIR/state.json" ]]; then
+    log "Existing state found; keeping accounts, updating domain"
+    DOMAIN="$DOMAIN" python3 - <<'PY'
+import json, os
+path = "/etc/vps-autoscript/state.json"
+with open(path, encoding="utf-8") as fh:
+    state = json.load(fh)
+state["domain"] = os.environ["DOMAIN"]
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump(state, fh, indent=2)
+PY
+    chmod 600 "$STATE_DIR/state.json"
+    "$LIB_DIR/manage.py" render --no-restart
+else
+    "$LIB_DIR/manage.py" init "$DOMAIN"
+fi
+systemctl enable --now xray
+systemctl restart xray
+sleep 2  # Type=simple: restart succeeds even if xray exits immediately
+systemctl is-active --quiet xray || die "xray died on start; see: journalctl -u xray"
+
+# --- Stable TLS files and the refresh script certbot calls on renewal ----
+# HAProxy and nginx masters start as root and read keys before dropping
+# privileges, but HAProxy reloads and stunnel restarts are not the place
+# to rely on that alone: keys are 0640 root:ssl-cert and the daemons that
+# need them are in ssl-cert, never world-readable.
+for tls_user in haproxy stunnel4; do
+    id "$tls_user" >/dev/null 2>&1 && usermod -aG ssl-cert "$tls_user"
+done
+cat > "$LIB_DIR/tls-refresh.sh" <<'EOF'
 #!/usr/bin/env bash
-set -u
-BASE=/etc/unified-vps
-install -d -m 755 /usr/local/etc/xray/certs
-install -o xray -g xray -m 0644 "$BASE/xray.crt" /usr/local/etc/xray/certs/xray.crt 2>/dev/null || true
-install -o xray -g xray -m 0640 "$BASE/xray.key" /usr/local/etc/xray/certs/xray.key 2>/dev/null || true
-install -o hysteria -g hysteria -m 0644 "$BASE/xray.crt" /etc/hysteria/server.crt 2>/dev/null || true
-install -o hysteria -g hysteria -m 0640 "$BASE/xray.key" /etc/hysteria/server.key 2>/dev/null || true
-systemctl try-restart xray.service 2>/dev/null || true
-systemctl try-restart hysteria-server.service 2>/dev/null || true
+# Rebuild the stable TLS files from the certbot lineage and reload the
+# daemons that serve them. Used by the installer and as certbot's deploy
+# hook, so a renewal can never leave HAProxy holding an expired bundle.
+set -Eeuo pipefail
+STATE_DIR="/etc/vps-autoscript"
+TLS_DIR="$STATE_DIR/tls"
+DOMAIN="${1:-}"
+if [ -z "$DOMAIN" ]; then
+    DOMAIN="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["domain"])' "$STATE_DIR/state.json")"
+fi
+SRC="/etc/letsencrypt/live/$DOMAIN"
+[ -s "$SRC/fullchain.pem" ] || { echo "missing $SRC/fullchain.pem" >&2; exit 1; }
+[ -s "$SRC/privkey.pem" ] || { echo "missing $SRC/privkey.pem" >&2; exit 1; }
+install -d -m 750 -o root -g ssl-cert "$TLS_DIR"
+install -m 644 -o root -g ssl-cert "$SRC/fullchain.pem" "$TLS_DIR/fullchain.pem"
+install -m 640 -o root -g ssl-cert "$SRC/privkey.pem" "$TLS_DIR/privkey.pem"
+TMP="$(mktemp "$TLS_DIR/.haproxy.pem.XXXXXX")"
+trap 'rm -f "$TMP"' EXIT
+cat "$TLS_DIR/fullchain.pem" "$TLS_DIR/privkey.pem" > "$TMP"
+chown root:ssl-cert "$TMP"
+chmod 640 "$TMP"
+[ -s "$TMP" ] || { echo "HAProxy TLS bundle came out empty" >&2; exit 1; }
+mv "$TMP" "$TLS_DIR/haproxy.pem"
+trap - EXIT
+if systemctl is-active --quiet haproxy; then systemctl reload haproxy; fi
+if systemctl is-active --quiet nginx; then systemctl reload nginx; fi
+# stunnel reads its certificate only at startup.
+if systemctl is-active --quiet vps-autoscript-stunnel; then
+    systemctl restart vps-autoscript-stunnel
+fi
+# The web panel reads its TLS certificate only at startup, like stunnel.
+# Only when it is actually running: an unconfigured or disabled panel
+# must not be switched on by a certificate renewal.
+if systemctl is-active --quiet vps-autoscript-web-panel; then
+    systemctl restart vps-autoscript-web-panel
+fi
+# Hysteria2 is deliberately not restarted here: it re-reads the
+# certificate files on each handshake, so a renewal reaches it by
+# itself and no live Hysteria2 connection has to drop for one.
 EOF
-chmod 755 /usr/local/sbin/unified-vps-cert-reload
+chmod 755 "$LIB_DIR/tls-refresh.sh"
+mkdir -p /etc/letsencrypt/renewal-hooks/deploy
+cat > /etc/letsencrypt/renewal-hooks/deploy/vps-autoscript.sh <<EOF
+#!/bin/sh
+exec $LIB_DIR/tls-refresh.sh
+EOF
+chmod 755 /etc/letsencrypt/renewal-hooks/deploy/vps-autoscript.sh
 
-if ! command -v acme.sh >/dev/null 2>&1; then
-  curl -fsSL https://get.acme.sh | sh -s email="acme-$(openssl rand -hex 8)@${DOMAIN}"
-fi
-ACME="${HOME}/.acme.sh/acme.sh"
-[[ -s "$ACME" ]] || die "acme.sh installation failed."
+# --- nginx: loopback backend always, gRPC TLS front once a certificate
+# --- exists ---------------------------------------------------------------
+write_nginx_config() {
+    mkdir -p /var/www/html
+    if [[ ! -s /var/www/html/index.html ]]; then
+        printf '<!doctype html><title>%s</title><p>OK</p>\n' "$DOMAIN" > /var/www/html/index.html
+    fi
+    cat > /etc/nginx/sites-available/vps-autoscript <<EOF
+# vps-autoscript: HAProxy is the public front; this server is loopback
+# only, for the ACME webroot, the plain site and client downloads.
+server {
+    listen 127.0.0.1:10080 default_server;
+    server_name $DOMAIN _;
+    root /var/www/html;
 
-if [[ ! -s "$BASE/xray.crt" ]] || ! openssl x509 -in "$BASE/xray.crt" -noout -checkend 2592000 >/dev/null 2>&1 || ! openssl x509 -in "$BASE/xray.crt" -noout -checkhost "$DOMAIN" >/dev/null 2>&1; then
-  "$ACME" --issue --standalone -d "$DOMAIN" --pre-hook "systemctl stop haproxy nginx" --post-hook "systemctl start nginx"
-fi
-"$ACME" --install-cert -d "$DOMAIN" --fullchain-file "$BASE/xray.crt" --key-file "$BASE/xray.key" --reloadcmd "/usr/local/sbin/unified-vps-cert-reload"
-/usr/local/sbin/unified-vps-cert-reload
+    location /.well-known/acme-challenge/ { try_files \$uri =404; }
+    location / { try_files \$uri \$uri/ =404; }
 
-# Local fallback site only; never a management interface.
-rm -f /etc/nginx/sites-enabled/* /etc/nginx/conf.d/* 2>/dev/null || true
-mkdir -p /var/www/html
-printf '%s\n' '<!doctype html><html><body><h1>Unified VPS</h1></body></html>' >/var/www/html/index.html
-cat >/etc/nginx/nginx.conf <<'EOF'
-user www-data;
-worker_processes auto;
-pid /run/nginx.pid;
-events { worker_connections 1024; }
-http {
-  include /etc/nginx/mime.types;
-  default_type application/octet-stream;
-  sendfile on;
-  server { listen 127.0.0.1:18080; server_name _; root /var/www/html; location / { try_files $uri /index.html; } }
+    # Unguessable token path. A generated index.html (not autoindex)
+    # makes the directory URL on account cards list the profiles;
+    # without it nginx answers 403 even though the files exist.
+    location /clients-$DOWNLOAD_TOKEN/ {
+        alias $STATE_DIR/clients/;
+        index index.html;
+        autoindex off;
+        add_header Cache-Control "no-store";
+    }
 }
 EOF
-nginx -t
+    if [[ -s "$TLS_DIR/fullchain.pem" && -s "$TLS_DIR/privkey.pem" ]]; then
+        cat >> /etc/nginx/sites-available/vps-autoscript <<EOF
 
-curl -fsSL "${RAW}/config/haproxy.cfg" -o /etc/haproxy/haproxy.cfg
-haproxy -c -f /etc/haproxy/haproxy.cfg
+# Xray gRPC inbounds are plain loopback; TLS and HTTP/2 end here.
+server {
+    listen 2053 ssl http2;
+    server_name $DOMAIN;
 
-# Terminal-only menu and status command.
-curl -fsSL "${RAW}/scripts/menu.sh" -o /usr/local/bin/menu
-curl -fsSL "${RAW}/scripts/vps-status.sh" -o /usr/local/bin/vps-status
-chmod 755 /usr/local/bin/menu /usr/local/bin/vps-status
-ln -sfn /usr/local/bin/menu /usr/local/bin/tunnel
-if [[ ! -f "$BASE/accounts.json" ]]; then printf '%s\n' '{"accounts":[]}' >"$BASE/accounts.json"; fi
-chmod 600 "$BASE/accounts.json"
+    ssl_certificate $TLS_DIR/fullchain.pem;
+    ssl_certificate_key $TLS_DIR/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
 
-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /usr/local/bin/menu --render
+    root /var/www/html;
+    client_max_body_size 0;
+    location / { return 404; }
+
+    location /vmess-grpc {
+        grpc_pass grpc://127.0.0.1:10005;
+        grpc_read_timeout 86400s;
+        grpc_send_timeout 86400s;
+        grpc_set_header X-Real-IP \$remote_addr;
+    }
+    location /vless-grpc {
+        grpc_pass grpc://127.0.0.1:10006;
+        grpc_read_timeout 86400s;
+        grpc_send_timeout 86400s;
+        grpc_set_header X-Real-IP \$remote_addr;
+    }
+    location /trojan-grpc {
+        grpc_pass grpc://127.0.0.1:10007;
+        grpc_read_timeout 86400s;
+        grpc_send_timeout 86400s;
+        grpc_set_header X-Real-IP \$remote_addr;
+    }
+}
+EOF
+    fi
+    chmod 640 /etc/nginx/sites-available/vps-autoscript
+    ln -sf /etc/nginx/sites-available/vps-autoscript /etc/nginx/sites-enabled/vps-autoscript
+    rm -f /etc/nginx/sites-enabled/default
+    nginx -t
+}
+
+# --- HAProxy: the public HTTP/TLS front, in TCP mode ----------------------
+# HTTP mode was the bug this replaces. It parsed injector payloads as
+# HTTP and answered each pipelined block in turn (200 from nginx, then
+# 405, then 400 -- since 2.4 HAProxy also rejects a bare
+# "Upgrade: websocket" with no Sec-WebSocket-Key, and no option turns
+# that off), so a DarkTunnel / HTTP Injector payload with any other
+# path, host or method, or more than one block, could never reach SSH.
+#
+# TCP mode parses nothing. Inspection ends as soon as the first line is
+# complete -- no added latency for Xray, whose request line arrives at
+# once, and a request line split across packets is still waited for --
+# or after 5s for a client that says nothing. The reserved paths are
+# then recognised from that first line alone, with a path boundary so
+# /vlessXYZ is a payload and not Xray (a query string is fine:
+# /vless?ed=2048), and routed exactly as before, PROXY protocol v2 and
+# all, so Xray and the WebSocket proxies still see the real client
+# address that IP limits are counted from. ACME and the client
+# downloads go to nginx; the download pattern is generic on purpose,
+# because this config is 0644 and the token must never be written into
+# it (nginx, whose site is 0640, is the only thing that knows it, and a
+# wrong token is its 404). Everything else -- any method, path, host,
+# version, headers or number of blocks, CONNECT, a bare SSH banner, or
+# silence -- is the SSH payload proxy's, never the web site.
+#
+# req.payload(0,0), not a length: a length longer than what has
+# arrived extracts nothing at all, which was tested the slow way.
+# Case-sensitive, like the paths themselves. What TCP mode gives up:
+# HAProxy no longer adds X-Real-IP / X-Forwarded-For, so nginx's own
+# log shows loopback for ACME and downloads (HAProxy's tcp log has the
+# real client), and there is no HTTP keep-alive to manage -- nginx
+# still speaks it end to end on the two paths that reach it.
+haproxy_routes() {
+    cat <<'EOF'
+    tcp-request inspect-delay 5s
+    tcp-request content accept if { req.payload(0,0) -m reg \n }
+    acl p_ssh_ws  req.payload(0,0) -m reg ^[^[:space:]]+[[:space:]]+/ssh-ws([/?]|[[:space:]]|$)
+    acl p_ovpn_ws req.payload(0,0) -m reg ^[^[:space:]]+[[:space:]]+/ovpn-ws([/?]|[[:space:]]|$)
+    acl p_vmess   req.payload(0,0) -m reg ^[^[:space:]]+[[:space:]]+/vmess([/?]|[[:space:]]|$)
+    acl p_vless   req.payload(0,0) -m reg ^[^[:space:]]+[[:space:]]+/vless([/?]|[[:space:]]|$)
+    acl p_trojan  req.payload(0,0) -m reg ^[^[:space:]]+[[:space:]]+/trojan([/?]|[[:space:]]|$)
+    acl p_ss      req.payload(0,0) -m reg ^[^[:space:]]+[[:space:]]+/ss([/?]|[[:space:]]|$)
+    acl p_web     req.payload(0,0) -m reg ^[^[:space:]]+[[:space:]]+/(clients-[A-Za-z0-9_-]+/|\.well-known/acme-challenge/)
+    # /ssh-ws before /ss, reserved paths before the payload proxy.
+    use_backend ssh_ws  if p_ssh_ws
+    use_backend ovpn_ws if p_ovpn_ws
+    use_backend vmess   if p_vmess
+    use_backend vless   if p_vless
+    use_backend trojan  if p_trojan
+    use_backend ss      if p_ss
+    use_backend web     if p_web
+    default_backend ssh_payload
+EOF
+}
+
+write_haproxy_config() {
+    local mode="$1"   # http (before a certificate exists) or full
+    {
+        cat <<'EOF'
+# vps-autoscript HAProxy front. Regenerated by install.sh.
+global
+    log /dev/log local0
+    log /dev/log local1 notice
+    user haproxy
+    group haproxy
+    maxconn 8192
+    ssl-default-bind-options ssl-min-ver TLSv1.2 no-tls-tickets
+
+defaults
+    log global
+    mode tcp
+    option tcplog
+    option dontlognull
+    option tcpka
+    retries 3
+    timeout connect 10s
+    timeout queue 1m
+    timeout client 86400s
+    timeout server 86400s
+
+frontend http_in
+    bind :80
+    bind :8080
+    bind :8880
+EOF
+        haproxy_routes
+        if [[ "$mode" == "full" ]]; then
+            cat <<EOF
+
+frontend https_in
+    bind :443 ssl crt $TLS_DIR/haproxy.pem alpn http/1.1
+    bind :8443 ssl crt $TLS_DIR/haproxy.pem alpn http/1.1
+    bind :2096 ssl crt $TLS_DIR/haproxy.pem alpn http/1.1
+    bind :2087 ssl crt $TLS_DIR/haproxy.pem alpn http/1.1
+EOF
+            haproxy_routes
+        fi
+        cat <<'EOF'
+
+backend vmess
+    server xray 127.0.0.1:10001 send-proxy-v2
+
+backend vless
+    server xray 127.0.0.1:10002 send-proxy-v2
+
+backend trojan
+    server xray 127.0.0.1:10003 send-proxy-v2
+
+backend ss
+    server xray 127.0.0.1:10004 send-proxy-v2
+
+backend ssh_ws
+    server ws 127.0.0.1:10015 send-proxy-v2
+
+backend ovpn_ws
+    server ws 127.0.0.1:10012 send-proxy-v2
+
+backend web
+    server nginx 127.0.0.1:10080
+
+backend ssh_payload
+    server payload 127.0.0.1:10016 send-proxy-v2
+EOF
+    } > /etc/haproxy/haproxy.cfg
+    chmod 644 /etc/haproxy/haproxy.cfg
+    haproxy -c -f /etc/haproxy/haproxy.cfg
+}
+
+# maxconn 8192 needs the file descriptors to go with it, whatever the
+# manager default on this box happens to be.
+mkdir -p /etc/systemd/system/haproxy.service.d
+cat > /etc/systemd/system/haproxy.service.d/99-vps-autoscript.conf <<'EOF'
+[Service]
+LimitNOFILE=65535
+EOF
 systemctl daemon-reload
-systemctl enable --now nginx haproxy unified-vps-wstunnel-ssh unified-vps-ws-payload-ssh hysteria-server
-systemctl enable xray >/dev/null 2>&1 || true
-systemctl restart xray hysteria-server
 
-curl -fsSL "${RAW}/config/fail2ban-unified-vps.local" -o /etc/fail2ban/jail.d/unified-vps.conf
+# --- TLS: nginx backend and HAProxy HTTP first, so webroot issuance and
+# --- every later renewal work through the real front door, then the full
+# --- configuration. ECDSA P-384, and the result is checked before any
+# --- daemon is pointed at it. ---------------------------------------------
+log "Starting nginx backend and HAProxy HTTP front for ACME"
+write_nginx_config
+systemctl enable --now nginx
+systemctl reload nginx
+write_haproxy_config http
+systemctl enable --now haproxy
+systemctl restart haproxy
+
+log "Requesting TLS certificate for $DOMAIN"
+CERTBOT_ARGS=(certonly --webroot -w /var/www/html -d "$DOMAIN"
+              --non-interactive --agree-tos --keep-until-expiring
+              --key-type ecdsa --elliptic-curve secp384r1)
+if [[ -n "$EMAIL" ]]; then
+    CERTBOT_ARGS+=(--email "$EMAIL")
+else
+    CERTBOT_ARGS+=(--register-unsafely-without-email)
+fi
+certbot "${CERTBOT_ARGS[@]}"
+[[ -s "/etc/letsencrypt/live/$DOMAIN/fullchain.pem" && -s "/etc/letsencrypt/live/$DOMAIN/privkey.pem" ]] \
+    || die "certbot finished but the certificate or its key is missing/empty; stopping here"
+"$LIB_DIR/tls-refresh.sh" "$DOMAIN"
+for tls_file in fullchain.pem privkey.pem haproxy.pem; do
+    [[ -s "$TLS_DIR/$tls_file" ]] || die "$TLS_DIR/$tls_file missing/empty after tls-refresh"
+done
+openssl x509 -in "$TLS_DIR/fullchain.pem" -noout -subject -enddate
+
+log "Switching HAProxy and nginx to the full TLS configuration"
+write_nginx_config
+systemctl reload nginx
+write_haproxy_config full
+systemctl reload haproxy
+
+# --- SSH over SSL: Ubuntu's stunnel4 binary under our own unit. The
+# --- legacy stunnel4 init script is left disabled and the package's
+# --- per-config template is not used, so exactly one thing owns these
+# --- ports and the manager knows its name. foreground=yes because the
+# --- unit is Type=simple. --------------------------------------------------
+log "Configuring stunnel SSH-SSL on 445/777"
+systemctl disable stunnel4.service >/dev/null 2>&1 || true
+mkdir -p /etc/stunnel
+cat > /etc/stunnel/vps-autoscript.conf <<EOF
+foreground = yes
+pid =
+setuid = stunnel4
+setgid = stunnel4
+cert = $TLS_DIR/fullchain.pem
+key = $TLS_DIR/privkey.pem
+sslVersionMin = TLSv1.2
+socket = a:SO_REUSEADDR=1
+socket = l:TCP_NODELAY=1
+socket = r:TCP_NODELAY=1
+
+[ssh-ssl-445]
+accept = 445
+connect = 127.0.0.1:109
+
+[ssh-ssl-777]
+accept = 777
+connect = 127.0.0.1:109
+EOF
+cat > /etc/systemd/system/vps-autoscript-stunnel.service <<'EOF'
+[Unit]
+Description=SSH over SSL (vps-autoscript stunnel)
+After=network.target dropbear.service
+Wants=dropbear.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/stunnel4 /etc/stunnel/vps-autoscript.conf
+Restart=on-failure
+RestartSec=3
+PrivateTmp=yes
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# --- WebSocket proxies: one program, two units -----------------------------
+write_ws_unit() {
+    local unit="$1" what="$2" port="$3" upstream="$4" after="$5"
+    cat > "/etc/systemd/system/${unit}.service" <<EOF
+[Unit]
+Description=$what over WebSocket proxy (vps-autoscript)
+After=network.target $after
+Wants=$after
+
+[Service]
+Environment=WS_LISTEN_HOST=127.0.0.1
+Environment=WS_LISTEN_PORT=$port
+Environment=WS_UPSTREAM_HOST=127.0.0.1
+Environment=WS_UPSTREAM_PORT=$upstream
+ExecStart=/usr/bin/python3 $LIB_DIR/ssh_ws_proxy.py
+Restart=on-failure
+RestartSec=3
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+write_ws_unit ssh-ws SSH 10015 143 dropbear.service
+write_ws_unit ovpn-ws OpenVPN 10012 1194 openvpn-server@server-tcp.service
+
+# --- SSH payload proxy: every non-reserved payload HAProxy sees ------------
+# Loopback only, fixed upstream (Dropbear 143), DynamicUser like the
+# WebSocket proxies. It absorbs however many header blocks the app
+# sent, answers one 101 and bridges raw SSH; see ssh_payload_proxy.py.
+cat > /etc/systemd/system/vps-autoscript-ssh-payload.service <<EOF
+[Unit]
+Description=Any-payload SSH injector proxy (vps-autoscript)
+After=network.target dropbear.service
+Wants=dropbear.service
+
+[Service]
+Environment=PAYLOAD_LISTEN_HOST=127.0.0.1
+Environment=PAYLOAD_LISTEN_PORT=10016
+Environment=PAYLOAD_UPSTREAM_HOST=127.0.0.1
+Environment=PAYLOAD_UPSTREAM_PORT=143
+ExecStart=/usr/bin/python3 $LIB_DIR/ssh_payload_proxy.py
+Restart=on-failure
+RestartSec=3
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# --- UDP gateway (7100/7200/7300) ------------------------------------------
+# Ubuntu has no badvpn package, and the usual alternative in these
+# scripts is an unlabelled binary pulled from somebody's GitHub. This is
+# an original implementation of the same wire protocol tunnel apps
+# speak (2-byte little-endian length, flags, little-endian connection
+# id, address in network order, payload), so clients need no changes.
+# Loopback only: it is reachable through an authenticated SSH tunnel,
+# and it refuses private destinations so it cannot be used to poke at
+# services on this box.
+log "Installing the UDP gateway on 127.0.0.1:7100/7200/7300"
+cat > "$LIB_DIR/udpgw.py" <<'PYEOF'
+#!/usr/bin/env python3
+"""UDP gateway for vps-autoscript: UDP datagrams over one TCP stream.
+
+Original code, standard library only, wire-compatible with the
+badvpn-udpgw protocol tunnel clients already speak:
+
+  uint16le length of everything after it
+  uint8    flags (1 keepalive, 2 rebind, 4 DNS, 8 IPv6)
+  uint16le connection id
+  address  4 or 16 bytes of IP plus a big-endian port (data only)
+  payload  the UDP datagram
+
+Usage: udpgw.py <port>   (always bound to 127.0.0.1)
+"""
+import ipaddress
+import socket
+import struct
+import sys
+import threading
+from collections import OrderedDict
+
+KEEPALIVE, REBIND, DNS, IPV6 = 0x01, 0x02, 0x04, 0x08
+DNS_V4 = ("1.1.1.1", 53)
+DNS_V6 = ("2606:4700:4700::1111", 53)
+MAX_CONNECTIONS = 256          # UDP flows per TCP client
+MAX_MESSAGE = 65535
+
+
+def read_exact(sock, count):
+    data = b""
+    while len(data) < count:
+        chunk = sock.recv(count - len(data))
+        if not chunk:
+            raise ConnectionError("client closed")
+        data += chunk
+    return data
+
+
+def message(flags, conid, host, port, payload):
+    if ":" in host:
+        address = socket.inet_pton(socket.AF_INET6, host)
+        flags |= IPV6
+    else:
+        address = socket.inet_aton(host)
+    body = (struct.pack("<BH", flags, conid) + address
+            + struct.pack("!H", port) + payload)
+    return struct.pack("<H", len(body)) + body
+
+
+class Flow:
+    """One UDP socket for one connection id, with its reply thread."""
+
+    def __init__(self, client, send_lock, conid, family):
+        self.client = client
+        self.send_lock = send_lock
+        self.conid = conid
+        self.sock = socket.socket(family, socket.SOCK_DGRAM)
+        self.requested = None      # (host, port) the client asked for
+        self.transparent_dns = False
+        self.closed = False
+        threading.Thread(target=self._replies, daemon=True).start()
+
+    def _replies(self):
+        while not self.closed:
+            try:
+                payload, sender = self.sock.recvfrom(65535)
+            except OSError:
+                return
+            # A DNS query redirected to our resolver must look as if the
+            # address the client named answered it.
+            host, port = (self.requested if self.transparent_dns
+                          and self.requested else (sender[0], sender[1]))
+            try:
+                with self.send_lock:
+                    self.client.sendall(
+                        message(0, self.conid, host, port, payload))
+            except OSError:
+                return
+
+    def close(self):
+        self.closed = True
+        self.sock.close()
+
+
+def handle(client):
+    flows = OrderedDict()
+    send_lock = threading.Lock()
+    try:
+        client.settimeout(300)
+        while True:
+            length = struct.unpack("<H", read_exact(client, 2))[0]
+            if length < 3 or length > MAX_MESSAGE:
+                return
+            body = read_exact(client, length)
+            flags, conid = struct.unpack("<BH", body[:3])
+            if flags & KEEPALIVE:
+                continue
+            ipv6 = bool(flags & IPV6)
+            addr_len = 16 if ipv6 else 4
+            if len(body) < 3 + addr_len + 2:
+                return
+            raw = body[3:3 + addr_len]
+            host = (socket.inet_ntop(socket.AF_INET6, raw) if ipv6
+                    else socket.inet_ntoa(raw))
+            port = struct.unpack("!H", body[3 + addr_len:5 + addr_len])[0]
+            payload = body[5 + addr_len:]
+            if flags & REBIND and conid in flows:
+                flows.pop(conid).close()
+            destination = (DNS_V6 if ipv6 else DNS_V4) if flags & DNS \
+                else (host, port)
+            if not ipaddress.ip_address(destination[0]).is_global:
+                continue           # never relay into this box or its LAN
+            flow = flows.get(conid)
+            if flow is None:
+                if len(flows) >= MAX_CONNECTIONS:
+                    flows.popitem(last=False)[1].close()
+                flow = Flow(client, send_lock, conid,
+                            socket.AF_INET6 if ipv6 else socket.AF_INET)
+                flows[conid] = flow
+            flows.move_to_end(conid)
+            flow.requested = (host, port)
+            flow.transparent_dns = bool(flags & DNS)
+            try:
+                flow.sock.sendto(payload, destination)
+            except OSError:
+                continue
+    except (ConnectionError, OSError, ValueError, struct.error):
+        pass
+    finally:
+        for flow in flows.values():
+            flow.close()
+        client.close()
+
+
+def main():
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else 7300
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(("127.0.0.1", port))
+    server.listen(128)
+    print(f"udpgw listening on 127.0.0.1:{port}", flush=True)
+    while True:
+        client, _ = server.accept()
+        threading.Thread(target=handle, args=(client,), daemon=True).start()
+
+
+if __name__ == "__main__":
+    main()
+PYEOF
+chmod 755 "$LIB_DIR/udpgw.py"
+python3 -m py_compile "$LIB_DIR/udpgw.py"
+cat > /etc/systemd/system/vps-autoscript-udpgw@.service <<EOF
+[Unit]
+Description=UDP gateway on 127.0.0.1:%i (vps-autoscript)
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 $LIB_DIR/udpgw.py %i
+Restart=on-failure
+RestartSec=3
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# --- OpenVPN: PKI generated locally, PAM username/password auth -----------
+log "Setting up OpenVPN TCP/UDP 1194 with a local PKI"
+if [[ ! -s "$STATE_DIR/pki/pki/ca.crt" || ! -s "$STATE_DIR/pki/pki/issued/server.crt" \
+        || ! -s "$STATE_DIR/pki/pki/private/server.key" || ! -s "$STATE_DIR/pki/ta.key" ]]; then
+    rm -rf "$STATE_DIR/pki"
+    make-cadir "$STATE_DIR/pki"
+    (
+        cd "$STATE_DIR/pki"
+        export EASYRSA_BATCH=1
+        ./easyrsa init-pki
+        # CN only for the CA: Easy-RSA 3.1 (24.04) refuses an external
+        # commonName on build-server-full, whose CN is the name given.
+        EASYRSA_REQ_CN="vps-autoscript" ./easyrsa build-ca nopass
+        ./easyrsa build-server-full server nopass
+    )
+    openvpn --genkey secret "$STATE_DIR/pki/ta.key"
+fi
+install -m 644 "$STATE_DIR/pki/pki/ca.crt" /etc/openvpn/server/ca.crt
+install -m 644 "$STATE_DIR/pki/pki/issued/server.crt" /etc/openvpn/server/server.crt
+install -m 600 "$STATE_DIR/pki/pki/private/server.key" /etc/openvpn/server/server.key
+install -m 600 "$STATE_DIR/pki/ta.key" /etc/openvpn/server/ta.key
+for f in ca.crt server.crt server.key ta.key; do
+    [[ -s "/etc/openvpn/server/$f" ]] || die "OpenVPN file $f missing/empty"
+done
+PAM_PLUGIN="$(dpkg -L openvpn | grep 'openvpn-plugin-auth-pam.so$' | awk 'NR == 1')"
+[[ -n "$PAM_PLUGIN" && -e "$PAM_PLUGIN" ]] || die "OpenVPN PAM plugin not found in the distro package"
+
+write_openvpn() {
+    local proto="$1" subnet="$2" mgmt=10020
+    [[ "$proto" == "udp" ]] && mgmt=10021
+    cat > "/etc/openvpn/server/server-${proto}.conf" <<EOF
+port 1194
+proto ${proto}
+dev tun-${proto}
+topology subnet
+server ${subnet} 255.255.255.0
+ca ca.crt
+cert server.crt
+key server.key
+dh none
+ecdh-curve prime256v1
+tls-crypt ta.key
+plugin $PAM_PLUGIN login
+verify-client-cert none
+username-as-common-name
+duplicate-cn
+push "redirect-gateway def1 bypass-dhcp"
+push "dhcp-option DNS 1.1.1.1"
+push "dhcp-option DNS 8.8.8.8"
+keepalive 10 60
+data-ciphers AES-256-GCM:AES-128-GCM
+auth SHA256
+persist-key
+persist-tun
+status /var/log/openvpn-${proto}-status.log 1
+status-version 2
+management 127.0.0.1 $mgmt
+script-security 2
+client-connect "$LIB_DIR/manage.py openvpn-client-connect"
+verb 3
+EOF
+}
+write_openvpn tcp 10.8.0.0
+write_openvpn udp 10.9.0.0
+
+# One generator, shared with account creation, writes client-tcp.ovpn,
+# client-udp.ovpn and the download index.html.
+"$LIB_DIR/manage.py" refresh-openvpn-clients
+for f in client-tcp.ovpn client-udp.ovpn index.html; do
+    [[ -s "$STATE_DIR/clients/$f" ]] || die "OpenVPN download $f missing/empty"
+done
+
+# NAT for OpenVPN, plus the Hysteria2 port-hopping redirect. Idempotent,
+# run on boot after UFW, and run again by the Hysteria2 section below
+# (a rerun's nat unit is already active, so enable --now alone would
+# never apply a rule this version added).
+cat > "$LIB_DIR/nat.sh" <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+IFACE="$(ip -4 route show default | awk '{print $5; exit}')"
+[ -n "$IFACE" ] || { echo "no default interface" >&2; exit 1; }
+for net in 10.8.0.0/24 10.9.0.0/24 10.10.0.0/24; do
+    iptables -t nat -C POSTROUTING -s "$net" -o "$IFACE" -j MASQUERADE 2>/dev/null \
+        || iptables -t nat -A POSTROUTING -s "$net" -o "$IFACE" -j MASQUERADE
+    iptables -C FORWARD -s "$net" -j ACCEPT 2>/dev/null \
+        || iptables -A FORWARD -s "$net" -j ACCEPT
+    iptables -C FORWARD -d "$net" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null \
+        || iptables -A FORWARD -d "$net" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+done
+# Hysteria2 port hopping: every incoming UDP port in 20000-30000 lands
+# on the one daemon on 443, so a client can hop ports without the server
+# holding ten thousand sockets. No -i interface match, on purpose: this
+# exact rule is the one the menu checks for and uninstall removes, and
+# PREROUTING only ever sees incoming packets, never locally generated
+# ones. The honest cost of no -i is that the range is reserved on every
+# interface, tunnels included: an OpenVPN client sending UDP to some
+# internet host on 20000-30000 is redirected here too.
+iptables -t nat -C PREROUTING -p udp --dport 20000:30000 -j REDIRECT --to-ports 443 2>/dev/null \
+    || iptables -t nat -A PREROUTING -p udp --dport 20000:30000 -j REDIRECT --to-ports 443
+EOF
+chmod 755 "$LIB_DIR/nat.sh"
+cat > /etc/systemd/system/vps-autoscript-nat.service <<EOF
+[Unit]
+Description=NAT and Hysteria2 hopping redirect for vps-autoscript
+After=network-online.target ufw.service
+Wants=network-online.target
+Before=openvpn-server@server-tcp.service openvpn-server@server-udp.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$LIB_DIR/nat.sh
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# --- SOCKS5 on 1080, authenticated -----------------------------------------
+# Ubuntu's dante-server is built with PAM, so the same tunnel accounts
+# work here, and only those: pam_succeed_if keeps root and any other
+# system account out. Private destinations are blocked before the pass
+# rule, so a SOCKS login cannot be turned into a route to the loopback
+# Xray API or the UDP gateway. No open proxy, ever.
+log "Configuring authenticated SOCKS5 (Dante) on 1080"
+cat > /etc/pam.d/danted <<'EOF'
+auth required pam_succeed_if.so user ingroup vps-tunnel
+auth include common-auth
+account include common-account
+EOF
+cat > /etc/danted.conf <<EOF
+# vps-autoscript SOCKS5. Regenerated by install.sh.
+logoutput: /var/log/vps-autoscript/danted.log
+internal: 0.0.0.0 port = 1080
+external: $IFACE
+socksmethod: pam.username
+clientmethod: none
+user.privileged: root
+user.unprivileged: nobody
+
+client pass {
+    from: 0.0.0.0/0 to: 0.0.0.0/0
+    log: error
+}
+
+socks block {
+    from: 0.0.0.0/0 to: 127.0.0.0/8
+    log: error
+}
+socks block {
+    from: 0.0.0.0/0 to: 10.0.0.0/8
+    log: error
+}
+socks block {
+    from: 0.0.0.0/0 to: 172.16.0.0/12
+    log: error
+}
+socks block {
+    from: 0.0.0.0/0 to: 192.168.0.0/16
+    log: error
+}
+socks block {
+    from: 0.0.0.0/0 to: 169.254.0.0/16
+    log: error
+}
+socks pass {
+    from: 0.0.0.0/0 to: 0.0.0.0/0
+    command: connect udpassociate
+    log: connect error
+}
+EOF
+install -d -m 750 -o "$XRAY_USER" -g root /var/log/vps-autoscript
+touch /var/log/vps-autoscript/danted.log
+chmod 640 /var/log/vps-autoscript/danted.log
+# Ubuntu's danted unit mounts /var read-only; the watcher needs its
+# connect log, so allow exactly that directory back.
+install -d /etc/systemd/system/danted.service.d
+cat > /etc/systemd/system/danted.service.d/vps-autoscript.conf <<'EOF2'
+[Service]
+ReadWritePaths=/var/log/vps-autoscript
+EOF2
+systemctl daemon-reload
+danted -V -f /etc/danted.conf
+
+# --- SlowDNS (iodine), legacy and off ---------------------------------------
+# UDP 53 belongs to the Hysteria2/DNSTT multiplexer below, and one port
+# cannot be bound twice, so iodine is no longer a thing this installer
+# offers: the unit and setup script stay only so an older install can be
+# switched off cleanly, and the setup script refuses to set iodine up
+# while the multiplexer unit exists -- the same refusal the menu makes.
+# The DNS tunnel here is DNSTT, set up with "menu dnstt setup".
+cat > /etc/systemd/system/vps-autoscript-slowdns.service <<EOF
+[Unit]
+Description=SlowDNS iodine tunnel (vps-autoscript, legacy)
+After=network-online.target vps-autoscript-nat.service
+Wants=network-online.target
+ConditionPathExists=$STATE_DIR/slowdns.env
+
+[Service]
+Type=simple
+EnvironmentFile=$STATE_DIR/slowdns.env
+RuntimeDirectory=iodine
+ExecStart=/usr/sbin/iodined -f -u iodine -t /run/iodine \$IODINED_ARGS -P \${IODINED_PASSWORD}
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+cat > "$LIB_DIR/slowdns-setup.sh" <<'EOF'
+#!/usr/bin/env bash
+# Legacy SlowDNS setup for vps-autoscript, using Ubuntu's iodine.
+# UDP 53 is the Hysteria2/DNSTT multiplexer on any current install, so
+# setup refuses while that unit exists; --disable still works, and the
+# DNS tunnel to use instead is DNSTT (menu dnstt setup).
+#
+# Before running this, delegate a subdomain to this server in DNS, e.g.
+#   ns.example.com.      A    <this server IPv4>
+#   t.example.com.       NS   ns.example.com.
+# then run, as root:
+#   slowdns-setup.sh --ns t.example.com
+# The password is prompted for (or read from $SLOWDNS_PASSWORD), never
+# taken on the command line. --disable stops and disables the tunnel.
+set -Eeuo pipefail
+STATE_DIR="/etc/vps-autoscript"
+NS_DOMAIN=""
+DISABLE=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --ns) NS_DOMAIN="${2:?--ns needs the delegated subdomain}"; shift 2 ;;
+        --disable) DISABLE=1; shift ;;
+        -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+        *) echo "unknown argument: $1" >&2; exit 1 ;;
+    esac
+done
+[ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
+if [ "$DISABLE" -eq 1 ]; then
+    systemctl disable --now vps-autoscript-slowdns
+    # 53/udp stays open on purpose: it is the Hysteria2/DNSTT
+    # multiplexer now, not iodine's rule to take away.
+    echo "SlowDNS disabled. $STATE_DIR/slowdns.env kept; delete it to forget the password."
+    exit 0
+fi
+if [ -e /etc/systemd/system/vps-autoscript-udp53.service ]; then
+    echo "UDP 53 is the Hysteria2/DNSTT multiplexer on this server, so iodine cannot have the port as well." >&2
+    echo "Use DNSTT for a DNS tunnel: menu dnstt setup" >&2
+    echo "(Removing the multiplexer on purpose first is the only way back to iodine.)" >&2
+    exit 1
+fi
+if [ -z "$NS_DOMAIN" ]; then
+    read -r -p "Delegated NS subdomain (e.g. t.example.com): " NS_DOMAIN
+fi
+case "$NS_DOMAIN" in
+    *[!A-Za-z0-9.-]*|.*|*..*|*.)
+        echo "that does not look like a domain: $NS_DOMAIN" >&2; exit 1 ;;
+esac
+case "$NS_DOMAIN" in *.*) ;; *) echo "give a full subdomain" >&2; exit 1 ;; esac
+PASSWORD="${SLOWDNS_PASSWORD:-}"
+if [ -z "$PASSWORD" ]; then
+    read -r -s -p "iodine password (max 32 chars): " PASSWORD; echo
+fi
+# iodine uses at most 32 characters, and the value lives in a systemd
+# environment file, so keep it to characters that need no quoting.
+case "$PASSWORD" in
+    ""|*[!A-Za-z0-9._-]*)
+        echo "password must be 1-32 characters of A-Za-z0-9._-" >&2; exit 1 ;;
+esac
+[ "${#PASSWORD}" -le 32 ] || { echo "password is longer than 32 characters" >&2; exit 1; }
+# Listen on the interface address only: systemd-resolved owns
+# 127.0.0.53:53, and 0.0.0.0:53 would collide with it.
+LISTEN_IP="$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}')"
+PUBLIC_IP="$(curl -4 -fsS --max-time 10 https://api.ipify.org || true)"
+case "$PUBLIC_IP" in *[!0-9.]*|"") PUBLIC_IP="$LISTEN_IP" ;; esac
+[ -n "$LISTEN_IP" ] || { echo "could not detect the interface IPv4" >&2; exit 1; }
+umask 077
+cat > "$STATE_DIR/slowdns.env" <<ENVEOF
+IODINED_ARGS=-c -d dns0 -l $LISTEN_IP -n $PUBLIC_IP 10.10.0.1/24 $NS_DOMAIN
+IODINED_PASSWORD=$PASSWORD
+ENVEOF
+chmod 600 "$STATE_DIR/slowdns.env"
+ufw allow 53/udp >/dev/null
+# UFW has just been reloaded; make sure the NAT rules are still there.
+if [ -x /usr/local/lib/vps-autoscript/nat.sh ]; then
+    /usr/local/lib/vps-autoscript/nat.sh
+fi
+systemctl daemon-reload
+systemctl enable --now vps-autoscript-slowdns
+sleep 2
+if ! ss -uln | awk '{print $4}' | grep -E '[:.]53$' >/dev/null; then
+    echo "iodined is not listening on 53/udp; see: journalctl -u vps-autoscript-slowdns" >&2
+    exit 1
+fi
+echo "SlowDNS up: iodine on $LISTEN_IP:53/udp for $NS_DOMAIN, tunnel 10.10.0.1/24."
+echo "Clients need an iodine client, that subdomain and the password."
+echo "Check the delegation from elsewhere with: dig +short NS $NS_DOMAIN"
+EOF
+chmod 755 "$LIB_DIR/slowdns-setup.sh"
+
+# --- Hysteria2, the UDP 53 multiplexer and DNSTT ---------------------------
+# Three Hysteria2 routes to the one daemon, all up at the same time:
+# UDP 443 direct, UDP 20000-30000 redirected to 443 for port hopping
+# (nat.sh above), and UDP 53 through udp53_mux.py. The multiplexer owns
+# 53 because DNSTT wants it too: strictly validated TXT queries for the
+# delegated DNSTT zone go to dnstt-server on 127.0.0.1:10053 (upstream
+# Dropbear on 127.0.0.1:143), every other DNS query is dropped, so this is
+# never an open resolver, and non-DNS traffic -- QUIC -- goes to
+# Hysteria2 on 127.0.0.1:443. That is why iodine cannot have the port
+# any more.
+#
+# No extra prompt here. Hysteria2 on 53 works before any delegation
+# exists, and DNSTT needs DNS records only the operator can create, so
+# the binary and unit are installed now and "menu dnstt setup" switches
+# it on later; the summary at the end prints the records it will need.
+# This section runs after TLS and the state file on purpose: the config
+# the menu renders names the certificate and the accounts.
+log "Installing Hysteria2 $HYSTERIA_VERSION, the UDP 53 multiplexer and DNSTT"
+
+sha256_of() { sha256sum "$1" | awk '{print $1}'; }
+
+if [[ -s "$LIB_DIR/hysteria" && "$(sha256_of "$LIB_DIR/hysteria")" == "$HYSTERIA_SHA256" ]]; then
+    log "Hysteria2 $HYSTERIA_VERSION already present and hash-verified; not downloading it again"
+else
+    HYSTERIA_TMP="$(mktemp "$LIB_DIR/.hysteria.XXXXXX")"
+    if ! curl -fsSL --retry 3 "$HYSTERIA_URL" -o "$HYSTERIA_TMP"; then
+        rm -f "$HYSTERIA_TMP"
+        die "Hysteria2 download failed: $HYSTERIA_URL"
+    fi
+    if [[ ! -s "$HYSTERIA_TMP" || "$(sha256_of "$HYSTERIA_TMP")" != "$HYSTERIA_SHA256" ]]; then
+        rm -f "$HYSTERIA_TMP"
+        die "Hysteria2 $HYSTERIA_VERSION hash mismatch against the pinned sha256; refusing the binary"
+    fi
+    chmod 755 "$HYSTERIA_TMP"
+    # Rename, never truncate in place: a rerun may be replacing the
+    # binary a running daemon is executing.
+    mv "$HYSTERIA_TMP" "$LIB_DIR/hysteria"
+fi
+chmod 755 "$LIB_DIR/hysteria"
+
+# DNSTT from source, and only when it is actually missing or the pin has
+# moved: git and a Go toolchain are a few hundred megabytes a 1 GB VPS
+# should not be given on every rerun for nothing. Ubuntu 22.04's default
+# golang is too old for DNSTT's go.mod (go 1.21); both 22.04 and 24.04
+# package golang-1.23 alongside it, so that is what is used on either. Both binaries are built -- the client costs
+# one more small build and is what an admin tests the tunnel with.
+DNSTT_MARKER="$LIB_DIR/dnstt.version"
+if [[ -x "$LIB_DIR/dnstt-server" && -x "$LIB_DIR/dnstt-client" ]] \
+        && [[ "$(cat "$DNSTT_MARKER" 2>/dev/null || true)" == "$DNSTT_TAG $DNSTT_COMMIT" ]]; then
+    log "DNSTT $DNSTT_TAG already built; not rebuilding it"
+else
+    log "Building DNSTT $DNSTT_TAG from its pinned commit (needs network for Go modules)"
+    apt-get -o DPkg::Lock::Timeout=600 install -y git golang-1.23
+    GO_BIN="/usr/lib/go-1.23/bin/go"
+    [[ -x "$GO_BIN" ]] || die "golang-1.23 installed but $GO_BIN is missing"
+    DNSTT_TMP="$(mktemp -d)"
+    trap 'rm -rf "$DNSTT_TMP"' EXIT
+    # Upstream is dumb HTTP git: no shallow clones. Full clone, then the tag.
+    git clone --quiet "$DNSTT_REPO" "$DNSTT_TMP/src"
+    git -C "$DNSTT_TMP/src" checkout --quiet "$DNSTT_TAG"
+    DNSTT_GOT="$(git -C "$DNSTT_TMP/src" rev-parse HEAD)"
+    [[ "$DNSTT_GOT" == "$DNSTT_COMMIT" ]] \
+        || die "DNSTT tag $DNSTT_TAG is commit $DNSTT_GOT, not the pinned $DNSTT_COMMIT; refusing to build it"
+    for dnstt_part in dnstt-server dnstt-client; do
+        [[ -d "$DNSTT_TMP/src/$dnstt_part" ]] \
+            || die "DNSTT source has no $dnstt_part directory; the upstream layout has changed"
+    done
+    # One CPU, one binary at a time, caches in the temp directory: this
+    # has to build on a 1 GB box (the swapfile above is the backstop),
+    # not be killed by parallel compilers. GOTOOLCHAIN=local so Go can
+    # never quietly download a different toolchain than the distro one.
+    (
+        export HOME="$DNSTT_TMP/home" GOPATH="$DNSTT_TMP/gopath" \
+            GOCACHE="$DNSTT_TMP/gocache" CGO_ENABLED=0 GOMAXPROCS=1 \
+            GOMEMLIMIT=512MiB GOTOOLCHAIN=local
+        mkdir -p "$HOME"
+        for dnstt_part in dnstt-server dnstt-client; do
+            (cd "$DNSTT_TMP/src/$dnstt_part" \
+                && "$GO_BIN" build -trimpath -o "$DNSTT_TMP/$dnstt_part" .)
+        done
+    )
+    for dnstt_part in dnstt-server dnstt-client; do
+        [[ -s "$DNSTT_TMP/$dnstt_part" ]] || die "DNSTT build produced no $dnstt_part"
+        install -m 755 "$DNSTT_TMP/$dnstt_part" "$LIB_DIR/.$dnstt_part.new"
+        mv "$LIB_DIR/.$dnstt_part.new" "$LIB_DIR/$dnstt_part"
+    done
+    printf '%s %s\n' "$DNSTT_TAG" "$DNSTT_COMMIT" > "$DNSTT_MARKER"
+    chmod 644 "$DNSTT_MARKER"
+    rm -rf "$DNSTT_TMP"
+    trap - EXIT
+fi
+
+# The menu owns hysteria.yaml (accounts, the stats secret, any-SNI TLS);
+# render it here, without restarting, so a fresh install and a rerun
+# both start the daemon on a config that matches the state file. It is
+# started with the rest of the stack below.
+"$LIB_DIR/manage.py" render-hysteria --no-restart
+[[ -s "$STATE_DIR/hysteria.yaml" ]] || die "hysteria.yaml missing/empty after render-hysteria"
+
+# The multiplexer binds the interface address, never the wildcard
+# (systemd-resolved holds 127.0.0.53:53) and never necessarily the public
+# address ipify reported, which on a NATed VPS is not an address this
+# box can bind at all.
+MUX_IPV4="$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}')"
+[[ "$MUX_IPV4" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ && "$MUX_IPV4" != "0.0.0.0" ]] \
+    || die "could not detect the interface IPv4 for the UDP 53 multiplexer"
+# A reinstall must not forget a delegation. An existing udp53.json keeps
+# its zone exactly (only the listen address is refreshed, and the two
+# loopback backends restated); with no config yet, the zone comes from
+# the state file if DNSTT was set up, and is empty otherwise -- empty is
+# a working state, not an error: DNS is dropped and Hysteria2 on 53
+# still works. A corrupt config is refused rather than overwritten,
+# because overwriting it is exactly how a zone would be lost.
+MUX_IPV4="$MUX_IPV4" STATE_DIR="$STATE_DIR" python3 - <<'PY'
+import json, os, sys
+state_dir = os.environ["STATE_DIR"]
+path = f"{state_dir}/udp53.json"
+zone = ""
+if os.path.exists(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            zone = json.load(fh).get("zone", "")
+    except (OSError, ValueError, AttributeError) as exc:
+        sys.exit(f"{path} cannot be read ({exc}); refusing to overwrite "
+                 "it and lose the DNSTT zone it may hold")
+    if not isinstance(zone, str):
+        sys.exit(f"{path} has a zone that is not text; refusing it")
+else:
+    with open(f"{state_dir}/state.json", encoding="utf-8") as fh:
+        info = json.load(fh).get("dnstt") or {}
+    if isinstance(info, dict) and info.get("enabled") \
+            and isinstance(info.get("domain"), str):
+        zone = info["domain"]
+config = {"listen_ip": os.environ["MUX_IPV4"], "listen_port": 53,
+          "zone": zone, "dnstt": "127.0.0.1:10053",
+          "hysteria": "127.0.0.1:443"}
+tmp = f"{path}.new"
+with open(tmp, "w", encoding="utf-8") as fh:
+    json.dump(config, fh, indent=2)
+    fh.write("\n")
+os.chmod(tmp, 0o644)   # no secret in here; the mux does not run as root
+os.replace(tmp, path)
+print(f"UDP 53 multiplexer on {config['listen_ip']}:53, "
+      f"DNSTT zone {zone or '(none yet)'}")
+PY
+
+# Root, because hysteria.yaml is 0600 (every account password is in it),
+# the TLS key is 0640 and 443 is a privileged port.
+cat > /etc/systemd/system/vps-autoscript-hysteria.service <<EOF
+[Unit]
+Description=Hysteria2 UDP 443 and port hopping (vps-autoscript)
+After=network-online.target vps-autoscript-nat.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=$LIB_DIR/hysteria server -c $STATE_DIR/hysteria.yaml
+Restart=on-failure
+RestartSec=3
+PrivateTmp=yes
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+EOF
+# The multiplexer parses whatever the internet sends to UDP 53, so it
+# gets a dynamic user and the one capability binding 53 needs, not root.
+# network-online, not network: it binds one specific interface address,
+# which has to have been assigned first.
+cat > /etc/systemd/system/vps-autoscript-udp53.service <<EOF
+[Unit]
+Description=UDP 53 multiplexer, Hysteria2 and DNSTT (vps-autoscript)
+After=network-online.target vps-autoscript-hysteria.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 $LIB_DIR/udp53_mux.py $STATE_DIR/udp53.json
+Restart=on-failure
+RestartSec=3
+DynamicUser=yes
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+EOF
+# Installed always, started only when the menu has set DNSTT up: the
+# condition is the env file "menu dnstt setup" writes (and "disable"
+# removes), so an enabled-but-unconfigured unit can never crash-loop.
+cat > /etc/systemd/system/vps-autoscript-dnstt.service <<EOF
+[Unit]
+Description=DNSTT DNS tunnel to Dropbear (vps-autoscript)
+After=network-online.target dropbear.service
+Wants=network-online.target dropbear.service
+ConditionPathExists=$STATE_DIR/dnstt.env
+
+[Service]
+Type=simple
+EnvironmentFile=$STATE_DIR/dnstt.env
+ExecStart=$LIB_DIR/dnstt-server -udp 127.0.0.1:10053 -privkey-file $STATE_DIR/dnstt/server.key \$DNSTT_DOMAIN 127.0.0.1:143
+Restart=on-failure
+RestartSec=5
+PrivateTmp=yes
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# Apply the hopping redirect now as well as on boot, and take UDP 53 off
+# iodine if an older install left it there: the multiplexer cannot bind
+# a port iodined is holding, and failing the whole install over a tunnel
+# this version replaces would help nobody. Its env file is kept.
+"$LIB_DIR/nat.sh"
+if systemctl is-active --quiet vps-autoscript-slowdns 2>/dev/null \
+        || systemctl is-enabled --quiet vps-autoscript-slowdns 2>/dev/null; then
+    warn "iodine SlowDNS held UDP 53; disabling it, because the Hysteria2/DNSTT multiplexer owns the port now (use: menu dnstt setup). $STATE_DIR/slowdns.env is kept."
+    systemctl disable --now vps-autoscript-slowdns
+fi
+
+# --- Timers and boot units (the cron jobs of other scripts, as systemd) ---
+log "Installing timers and service units"
+cat > /etc/systemd/system/vps-autoscript-enforce.service <<EOF
+[Unit]
+Description=Enforce vps-autoscript quotas and IP limits
+After=network.target xray.service
+
+[Service]
+Type=oneshot
+ExecStart=$LIB_DIR/manage.py enforce
+EOF
+cat > /etc/systemd/system/vps-autoscript-enforce.timer <<'EOF'
+[Unit]
+Description=Check vps-autoscript quotas and IP limits every 15 seconds
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=15s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+EOF
+cat > /etc/systemd/system/vps-autoscript-session-watch.service <<EOF
+[Unit]
+Description=Enforce SSH session limits within a second of login
+After=network.target dropbear.service
+
+[Service]
+Type=simple
+ExecStart=$LIB_DIR/manage.py watch-sessions
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat > /etc/systemd/system/vps-autoscript-prune.service <<EOF
+[Unit]
+Description=Remove expired vps-autoscript accounts
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=$LIB_DIR/manage.py prune
+EOF
+cat > /etc/systemd/system/vps-autoscript-prune.timer <<'EOF'
+[Unit]
+Description=Daily vps-autoscript expiry check
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+cat > /etc/systemd/system/vps-autoscript-autobackup.service <<EOF
+[Unit]
+Description=Daily vps-autoscript backup (local, plus rclone if configured)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$LIB_DIR/manage.py backup --auto
+EOF
+cat > /etc/systemd/system/vps-autoscript-autobackup.timer <<'EOF'
+[Unit]
+Description=Daily vps-autoscript autobackup
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+# Speed limit: tc state does not survive a reboot, the stored rate does.
+# "limit-speed apply" exits 0 when no limit is set.
+cat > /etc/systemd/system/vps-autoscript-tc.service <<EOF
+[Unit]
+Description=Reapply the vps-autoscript speed limit
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$LIB_DIR/manage.py limit-speed apply
+
+[Install]
+WantedBy=multi-user.target
+EOF
+# Web panel (HTTPS on $PANEL_PORT). Enabled, but ConditionPathExists
+# keeps it from ever starting -- or crash-looping under Restart= -- until
+# the owner sets a password and $PANEL_AUTH exists; web_panel.py serve
+# also refuses on its own when unconfigured. There is no default
+# password. An operator who disabled the panel keeps it disabled on a
+# rerun: that choice is read before the unit is rewritten, below.
+PANEL_DISABLED=0
+if [[ -f /etc/systemd/system/vps-autoscript-web-panel.service ]] \
+        && ! systemctl is-enabled --quiet vps-autoscript-web-panel 2>/dev/null; then
+    PANEL_DISABLED=1
+fi
+cat > /etc/systemd/system/vps-autoscript-web-panel.service <<EOF
+[Unit]
+Description=unified-vps-panel web panel (HTTPS $PANEL_PORT)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=$PANEL_AUTH
+
+[Service]
+Type=simple
+WorkingDirectory=$LIB_DIR
+ExecStart=/usr/bin/python3 $LIB_DIR/web_panel.py serve
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+# Telegram bot and daily reboot exist but are NOT enabled: the bot needs
+# a token the operator supplies, and rebooting a server daily is a
+# choice, not a default. The menu switches both on.
+cat > /etc/systemd/system/vps-autoscript-telegram.service <<EOF
+[Unit]
+Description=vps-autoscript Telegram bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-$STATE_DIR/telegram.env
+ExecStart=/usr/bin/python3 $LIB_DIR/telegram_bot.py
+Restart=on-failure
+RestartSec=5
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+cat > /etc/systemd/system/vps-autoscript-reboot.service <<'EOF'
+[Unit]
+Description=Daily reboot (vps-autoscript, optional)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl reboot
+EOF
+cat > /etc/systemd/system/vps-autoscript-reboot.timer <<'EOF'
+[Unit]
+Description=Daily reboot at 04:00 server time (vps-autoscript, optional)
+
+[Timer]
+OnCalendar=*-*-* 04:00:00
+Persistent=false
+
+[Install]
+WantedBy=timers.target
+EOF
+
+# Log cleaning, the logrotate way. copytruncate because Xray keeps the
+# access log open; su matches the directory owner logrotate insists on.
+cat > /etc/logrotate.d/vps-autoscript <<EOF
+/var/log/vps-autoscript/*.log {
+    daily
+    rotate 14
+    compress
+    missingok
+    notifempty
+    copytruncate
+    su $XRAY_USER root
+}
+/var/log/vps-autoscript-install.log {
+    monthly
+    rotate 6
+    compress
+    missingok
+    notifempty
+    copytruncate
+}
+EOF
+
+systemctl daemon-reload
+systemctl enable --now vps-autoscript-stunnel ssh-ws ovpn-ws \
+    vps-autoscript-ssh-payload \
+    vps-autoscript-udpgw@7100 vps-autoscript-udpgw@7200 \
+    vps-autoscript-udpgw@7300 vps-autoscript-nat \
+    openvpn-server@server-tcp openvpn-server@server-udp \
+    vps-autoscript-tc vps-autoscript-enforce.timer \
+    vps-autoscript-session-watch \
+    vps-autoscript-prune.timer vps-autoscript-autobackup.timer
+# Restarted as well as enabled, for the same rerun reason as Hysteria2
+# below: enable --now leaves a running Python proxy on the old code.
+systemctl restart ssh-ws ovpn-ws vps-autoscript-ssh-payload vps-autoscript-session-watch
+systemctl enable danted
+systemctl restart danted
+# Hysteria2 and the multiplexer always, now that the certificate, the
+# rendered config and udp53.json all exist. Restarted as well as enabled:
+# on a rerun enable --now leaves an already-running daemon on the old
+# binary and config. DNSTT only when the menu has configured it; with no
+# env file it is switched off rather than left enabled over a condition
+# that will never be met.
+systemctl enable --now vps-autoscript-hysteria vps-autoscript-udp53
+systemctl restart vps-autoscript-hysteria vps-autoscript-udp53
+if [[ -s "$STATE_DIR/dnstt.env" ]]; then
+    systemctl enable --now vps-autoscript-dnstt
+    systemctl restart vps-autoscript-dnstt
+else
+    systemctl disable --now vps-autoscript-dnstt >/dev/null 2>&1 || true
+fi
+sleep 2  # Type=simple again: a daemon that exits at once still returns 0
+for svc in vps-autoscript-hysteria vps-autoscript-udp53; do
+    systemctl is-active --quiet "$svc" \
+        || die "$svc died on start; see: journalctl -u $svc"
+done
+if [[ -s "$STATE_DIR/dnstt.env" ]]; then
+    systemctl is-active --quiet vps-autoscript-dnstt \
+        || die "vps-autoscript-dnstt died on start; see: journalctl -u vps-autoscript-dnstt"
+fi
+# Web panel: enabled for boot, but its condition skips it until a
+# password is set. Configured means restart it too, so a rerun picks up
+# the new code; disabled by the operator means leave it exactly alone.
+if [[ $PANEL_DISABLED -eq 0 ]]; then
+    systemctl enable vps-autoscript-web-panel >/dev/null
+    if [[ -s "$PANEL_AUTH" ]]; then
+        systemctl restart vps-autoscript-web-panel
+    fi
+fi
+
+# --- vnstat (distro package, current syntax) and fail2ban -------------------
+systemctl enable --now vnstat
+cat > /etc/fail2ban/jail.d/vps-autoscript.local <<'EOF'
+[sshd]
+enabled = true
+backend = systemd
+port = 22,2222,2223
+maxretry = 5
+bantime = 1h
+findtime = 10m
+EOF
 systemctl enable --now fail2ban
 systemctl restart fail2ban
 
-cat >/etc/cron.d/unified-vps-daily-reboot <<'EOF'
-SHELL=/bin/sh
-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-0 4 * * * root /usr/sbin/reboot >/dev/null 2>&1
+# --- Verify everything before claiming success ------------------------------
+log "Verifying configurations, services and ports"
+FAILED=0
+check_cmd() {
+    local what="$1"; shift
+    if "$@" >/dev/null 2>&1; then
+        printf '  ok      %s\n' "$what"
+    else
+        printf '  FAILED  %s\n' "$what"; FAILED=1
+    fi
+}
+check_cmd "haproxy config" haproxy -c -f /etc/haproxy/haproxy.cfg
+check_cmd "nginx config" nginx -t
+check_cmd "sshd config" sshd -t
+check_cmd "danted config" danted -V -f /etc/danted.conf
+if [[ -s /usr/local/etc/xray/config.json ]]; then
+    check_cmd "xray config" /usr/local/bin/xray run -test -config /usr/local/etc/xray/config.json
+else
+    printf '  FAILED  xray config missing\n'; FAILED=1
+fi
+for tls_file in fullchain.pem privkey.pem haproxy.pem; do
+    if [[ -s "$TLS_DIR/$tls_file" ]]; then
+        printf '  ok      TLS %s\n' "$tls_file"
+    else
+        printf '  FAILED  TLS %s missing/empty\n' "$tls_file"; FAILED=1
+    fi
+done
+
+for download in client-tcp.ovpn client-udp.ovpn index.html; do
+    if [[ -s "$STATE_DIR/clients/$download" ]]; then
+        printf '  ok      OpenVPN download %s\n' "$download"
+    else
+        printf '  FAILED  OpenVPN download %s missing/empty\n' "$download"; FAILED=1
+    fi
+done
+
+for svc in ssh dropbear haproxy nginx xray ssh-ws ovpn-ws \
+           vps-autoscript-ssh-payload \
+           vps-autoscript-stunnel vps-autoscript-udpgw@7100 \
+           vps-autoscript-udpgw@7200 vps-autoscript-udpgw@7300 \
+           vps-autoscript-nat vps-autoscript-tc \
+           openvpn-server@server-tcp openvpn-server@server-udp \
+           danted vnstat fail2ban chrony haveged cron \
+           vps-autoscript-hysteria vps-autoscript-udp53 \
+           vps-autoscript-enforce.timer vps-autoscript-session-watch \
+           vps-autoscript-prune.timer vps-autoscript-autobackup.timer; do
+    if systemctl is-active --quiet "$svc"; then
+        printf '  ok      %s\n' "$svc"
+    else
+        printf '  FAILED  %s\n' "$svc"; FAILED=1
+    fi
+done
+
+check_port() {   # proto port [loopback]
+    local proto="$1" port="$2" where="${3:-}" flags="-tln" pattern
+    [[ "$proto" == "udp" ]] && flags="-uln"
+    pattern="[:.]${port}$"
+    [[ "$where" == "loopback" ]] && pattern="^127\\.0\\.0\\.1:${port}$"
+    if ss "$flags" | awk '{print $4}' | grep -E "$pattern" >/dev/null; then
+        printf '  ok      %s/%s listening%s\n' "$port" "$proto" \
+            "${where:+ on loopback}"
+    else
+        printf '  FAILED  %s/%s not listening%s\n' "$port" "$proto" \
+            "${where:+ on loopback}"; FAILED=1
+    fi
+}
+for port in "${PUBLIC_TCP[@]}"; do
+    # 2083 is checked below, and only once the panel is configured.
+    [[ "$port" == "$PANEL_PORT" ]] || check_port tcp "$port"
+done
+for port in "${PUBLIC_UDP[@]}"; do
+    # 53 is checked by address below: systemd-resolved's 127.0.0.53:53
+    # would make a bare port check pass with the multiplexer dead.
+    [[ "$port" == "53" ]] || check_port udp "$port"
+done
+if ss -uln | awk '{print $4}' | grep -qFx "$MUX_IPV4:53"; then
+    printf '  ok      53/udp multiplexer on %s\n' "$MUX_IPV4"
+else
+    printf '  FAILED  53/udp multiplexer not listening on %s\n' "$MUX_IPV4"
+    FAILED=1
+fi
+for port in 7100 7200 7300 10001 10002 10003 10004 10005 10006 10007 \
+            10012 10014 10015 10016 10080 10085; do
+    check_port tcp "$port" loopback
+done
+# 10014 above is Hysteria2's traffic-stats API: loopback only, and the
+# quota/device-limit enforcer is blind without it. The hopping range has
+# no socket, so the NAT table is the only honest place to look for it.
+check_cmd "Hysteria2 hopping redirect 20000-30000 -> 443" \
+    iptables -t nat -C PREROUTING -p udp --dport 20000:30000 \
+        -j REDIRECT --to-ports 443
+if [[ -x "$LIB_DIR/hysteria" && "$(sha256_of "$LIB_DIR/hysteria")" == "$HYSTERIA_SHA256" ]]; then
+    printf '  ok      Hysteria2 %s binary, pinned hash\n' "$HYSTERIA_VERSION"
+else
+    printf '  FAILED  Hysteria2 binary missing or not the pinned %s\n' "$HYSTERIA_VERSION"
+    FAILED=1
+fi
+for dnstt_part in dnstt-server dnstt-client; do
+    if [[ -x "$LIB_DIR/$dnstt_part" ]]; then
+        printf '  ok      %s binary\n' "$dnstt_part"
+    else
+        printf '  FAILED  %s binary missing\n' "$dnstt_part"; FAILED=1
+    fi
+done
+# DNSTT is required only once it has been configured; unconfigured is a
+# normal fresh install, and claiming otherwise would fail every one.
+if [[ -s "$STATE_DIR/dnstt.env" ]]; then
+    if systemctl is-active --quiet vps-autoscript-dnstt; then
+        printf '  ok      vps-autoscript-dnstt\n'
+    else
+        printf '  FAILED  vps-autoscript-dnstt\n'; FAILED=1
+    fi
+    check_port udp 10053 loopback
+else
+    printf '  ok      DNSTT not set up yet (menu dnstt setup)\n'
+fi
+if [[ -x "$LIB_DIR/web_panel.py" ]]; then
+    printf '  ok      web_panel.py installed\n'
+else
+    printf '  FAILED  web_panel.py missing\n'; FAILED=1
+fi
+# Like DNSTT, the panel is required only once it has been configured:
+# no password set is a normal fresh install, not a failure, and a panel
+# the operator disabled is not switched back on to pass a check.
+if [[ -s "$PANEL_AUTH" && $PANEL_DISABLED -eq 0 ]]; then
+    if systemctl is-active --quiet vps-autoscript-web-panel; then
+        printf '  ok      vps-autoscript-web-panel\n'
+    else
+        printf '  FAILED  vps-autoscript-web-panel\n'; FAILED=1
+    fi
+    check_port tcp "$PANEL_PORT"
+elif [[ -s "$PANEL_AUTH" ]]; then
+    printf '  ok      web panel configured but disabled (menu web-panel start)\n'
+else
+    printf '  ok      web panel not set up yet (menu web-panel setup)\n'
+fi
+[[ $FAILED -eq 0 ]] || die "verification failed above; the install is NOT complete. See: systemctl --failed, and $LOG_FILE"
+
+# --- Web panel setup, offered once at the end and never forced. The
+# --- password is the owner's alone: no default exists, nothing here
+# --- generates or prints one, and the prompt runs on /dev/tty so it
+# --- cannot land in the install log. A panel problem here does not
+# --- un-verify the stack above; it is reported and the menu can retry.
+# --- Non-interactive installs skip this entirely and say how, below.
+if [[ ! -s "$PANEL_AUTH" ]] && have_tty; then
+    printf '\nSet up web panel now? [y/N] ' > /dev/tty
+    IFS= read -r PANEL_CHOICE < /dev/tty || PANEL_CHOICE=""
+    case "${PANEL_CHOICE,,}" in
+        y|yes)
+            if /usr/bin/python3 "$LIB_DIR/web_panel.py" set-password \
+                    < /dev/tty > /dev/tty 2>&1; then
+                PANEL_DISABLED=0
+                systemctl enable vps-autoscript-web-panel >/dev/null
+                systemctl restart vps-autoscript-web-panel || true
+                sleep 1  # Type=simple: an instant exit still returns 0
+                if systemctl is-active --quiet vps-autoscript-web-panel; then
+                    log "Web panel running: https://$DOMAIN:$PANEL_PORT"
+                else
+                    warn "panel password set, but the unit is not running; see: journalctl -u vps-autoscript-web-panel"
+                fi
+            else
+                warn "web panel setup did not finish; retry any time: menu web-panel setup"
+            fi
+            ;;
+        *) ;;
+    esac
+fi
+if [[ -s "$PANEL_AUTH" && $PANEL_DISABLED -eq 0 ]]; then
+    PANEL_SUMMARY="https://$DOMAIN:$PANEL_PORT  (menu web-panel status)"
+elif [[ -s "$PANEL_AUTH" ]]; then
+    PANEL_SUMMARY="configured but disabled; switch it on: menu web-panel start"
+else
+    PANEL_SUMMARY="off; no default password exists. Set yours (10+ characters)
+               with: menu web-panel setup   then open
+               https://$DOMAIN:$PANEL_PORT"
+fi
+
+log "Install complete and verified"
+if [[ -s "$STATE_DIR/dnstt.env" ]]; then
+    DNSTT_SUMMARY="configured; details and public key: menu dnstt status"
+else
+    DNSTT_SUMMARY="off; the binary is installed and Hysteria2 on UDP 53
+               already works without it. To add it, create
+                 A   tns.$DOMAIN  ->  $SERVER_IPV4
+                 NS  t.$DOMAIN    ->  tns.$DOMAIN
+               then run: menu dnstt setup"
+fi
+cat <<EOF
+Domain:        $DOMAIN  ($SERVER_IPV4)
+Xray WS TLS:   443, 8443, 2096, 2087   /vmess /vless /trojan /ss
+Xray WS plain: 80, 8080, 8880          same paths
+Xray gRPC TLS: 2053                    vmess-grpc vless-grpc trojan-grpc
+Shadowsocks:   8388 TCP/UDP direct, and /ss above
+SSH payload:   ANY payload on every HAProxy port -- any method, path,
+               Host/SNI, headers or number of pipelined blocks gets one
+               101 and Dropbear SSH. Only /vmess /vless /trojan /ss /ssh-ws
+               /ovpn-ws, ACME and the download path are reserved.
+SSH-WS:        /ssh-ws on every HAProxy port (real WebSocket framing)
+OpenVPN-WS:    /ovpn-ws on every HAProxy port
+OpenSSH:       22, 2222, 2223
+Dropbear:      109, 143
+SSH-SSL:       445, 777 (stunnel to Dropbear)
+SOCKS5:        1080, tunnel accounts only
+OpenVPN:       TCP/UDP 1194
+UDP gateway:   127.0.0.1:7100, 7200, 7300 (through the SSH tunnel)
+Hysteria2:     UDP 443 direct, UDP 20000-30000 port hopping, and
+               UDP 53 through the multiplexer -- all at once. Any SNI
+               is accepted; keep Allow Insecure ON in the client.
+               No account is seeded: menu add-hysteria NAME DAYS
+DNSTT:         $DNSTT_SUMMARY
+SlowDNS:       iodine is retired; UDP 53 is the multiplexer above
+Web panel:     $PANEL_SUMMARY
+Telegram bot:  off until a token is set in the menu
+Daily reboot:  off until switched on in the menu
+Downloads:     https://$DOMAIN/clients-$DOWNLOAD_TOKEN/client-tcp.ovpn
+               https://$DOMAIN/clients-$DOWNLOAD_TOKEN/client-udp.ovpn
+               (token kept in $STATE_DIR/download-token; treat the
+               URLs above as secrets, they are in $LOG_FILE)
+Manage:        menu
+Log:           $LOG_FILE
+
+Seeded Xray admin accounts (delete or replace them):
 EOF
-chmod 644 /etc/cron.d/unified-vps-daily-reboot
-
-# Final validation.
-sshd -t
-xray -test -config /usr/local/etc/xray/config.json
-nginx -t
-haproxy -c -f /etc/haproxy/haproxy.cfg
-for s in ssh nginx haproxy xray hysteria-server unified-vps-wstunnel-ssh unified-vps-ws-payload-ssh fail2ban; do
-  systemctl is-active --quiet "$s" || { echo "FAILED: $s"; systemctl status "$s" --no-pager -l || true; exit 1; }
-done
-for p in 22 80 143 443 8080 8443 8880; do
-  ss -lntH "sport = :$p" 2>/dev/null | grep -q ":$p" || die "Missing TCP $p"
-done
-ss -lunH "sport = :53" 2>/dev/null | grep -q ':53' || die "Missing UDP 53"
-
-echo
-echo "=============================================="
-echo " Unified VPS Tunnels installed"
-echo "=============================================="
-echo "Domain: $DOMAIN"
-echo "Run: menu"
-echo "No web panel is installed."
+"$LIB_DIR/manage.py" list --brief 2>/dev/null || "$LIB_DIR/manage.py" list

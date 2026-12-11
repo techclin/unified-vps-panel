@@ -1,134 +1,216 @@
-# Unified VPS Tunnels
+# unified-vps-panel
 
-A terminal-only VPS tunnel manager for Ubuntu and Debian.
+A full tunnel server for **Ubuntu 22.04 or 24.04 (x86_64)** — Xray, SSH, Hysteria2,
+DNSTT and OpenVPN, managed from a **web panel**, one simple terminal menu,
+or Telegram. Same server, same accounts, whichever you open.
 
-There is no web panel, browser login, administrator web account, or TCP 6080 service.
+This is the panel edition of
+[techclin/vps-autoscript](https://github.com/techclin/vps-autoscript).
+**Do not install both on the same VPS** — they use the same ports and
+files on purpose. Pick one.
 
-## What it installs
+No script password. No licence check. All the code is in this repo, so you
+can read it before you run it.
 
-- SSH
-- VLESS over WebSocket
-- VMess over WebSocket
-- Trojan over TLS
-- Hysteria 2 on UDP 53
-- SSH over WebSocket/WSS
-- HAProxy transport multiplexing
-- Local NGINX fallback
-- Let's Encrypt TLS certificates
-- Fail2Ban for SSH
+## The menu
 
-BadVPN/UDPGW is not included.
+Type `menu` after installing. It looks like this (in colour):
+
+```text
+╔════════════════════════════════════════════════════════════════════════════╗
+║   ██╗   ██╗██████╗ ███████╗                                                ║
+║   ██║   ██║██╔══██╗██╔════╝    U N I F I E D  P A N E L                    ║
+║   ██║   ██║██████╔╝███████╗    premium tunnel panel                        ║
+║   ╚██╗ ██╔╝██╔═══╝ ╚════██║    Xray · SSH · Hysteria2 · DNSTT              ║
+║    ╚████╔╝ ██║     ███████║    no script password                          ║
+║     ╚═══╝  ╚═╝     ╚══════╝                                                ║
+╚════════════════════════════════════════════════════════════════════════════╝
+╭─ SERVER ───────────────────────────────────────────────────────────────────╮
+│ Domain   vpn.example.com            │ CPU     1 core                       │
+│ IPv4     203.0.113.10               │ RAM     ███░░░░░ 344M/957M           │
+│ Location Amsterdam, Netherlands     │ Disk    █░░░░░░░ 3.3G/24G            │
+│ OS       Ubuntu 22.04 LTS           │ Uptime  12m · load 0.00              │
+│ Time     Fri 11 Dec 2026 · 08:30    │ Cert    89 day(s) left               │
+╰────────────────────────────────────────────────────────────────────────────╯
+╭─ SERVICES ─────────────────────────────────────────────────────────────────╮
+│ ● HAProxy         ● nginx           ● Xray            ● SSH                │
+│ ● Dropbear        ● WebSocket       ● Payload         ● OpenVPN            │
+│ ● UDP gw          ● SSH-SSL         ● SOCKS5          ● Fail2ban           │
+│ ● vnStat          ● Hysteria        ● UDP53            ● DNSTT             │
+╰────────────────────────────────────────────────────────────────────────────╯
+╭─ ACCOUNTS ─────────────────────────────────────────────────────────────────╮
+│ SSH 0  VMess 1  VLESS 1  Trojan 1  Shadowsocks 1  Hysteria2 0  Online 0    │
+╰────────────────────────────────────────────────────────────────────────────╯
+╭─ MAIN MENU ────────────────────────────────────────────────────────────────╮
+│  1  SSH  22 · WS · SSL              │  8  OpenVPN & UDP  1194 · udpgw      │
+│  2  VMess  WS · gRPC                │  9  All Accounts  online · quota     │
+│  3  VLESS  WS · gRPC                │ 10  System & Tools  ports · cert     │
+│  4  Trojan  WS · gRPC               │ 11  Backup & Restore  rclone         │
+│  5  Shadowsocks  WS · 8388          │ 12  Telegram Bot  panel              │
+│  6  Hysteria2  UDP 53/443 · hopping │ 13  Banner Message                   │
+│  7  DNSTT  DNS tunnel · UDP 53      │ 14  Web Panel  HTTPS 2083            │
+├────────────────────────────────────────────────────────────────────────────┤
+│  0  Exit                                                                   │
+╰────────────────────────────────────────────────────────────────────────────╯
+```
+
+Every protocol has its own submenu: create, trial, renew, delete, check
+login, member list, quota and limits, lock, kick, expired accounts.
+
+## Features
+
+- **Xray** — VMess, VLESS, Trojan and Shadowsocks. WebSocket (TLS and
+  non-TLS), gRPC, and Shadowsocks direct on 8388.
+- **SSH** — OpenSSH, Dropbear, SSH-WebSocket, SSH-SSL, and **any payload**:
+  any method, any path, any Host, one request or many pipelined together
+  (DarkTunnel, HTTP Injector, HTTP Custom style). One `101`, then SSH.
+- **Hysteria2** — UDP 443, UDP 53, and port hopping 20000–30000, all at the
+  same time. Any SNI works. Allow Insecure is ON in every link.
+- **DNSTT** — real DNS tunnel to SSH, sharing UDP 53 with Hysteria2.
+  Needs two DNS records (below).
+- **OpenVPN** — TCP and UDP 1194, with `.ovpn` download links.
+- **UDP gateway** (udpgw) and **SOCKS5**.
+- **Accounts** — you choose the username and password. Quota, IP/device
+  limits, expiry, trial accounts, online users. SSH GB quota is real:
+  per-session socket traffic, enforced within about a second. Raising a
+  maxed account's quota (or renewing an expired one) switches it back
+  on by itself; Telegram cards have Refresh, Unlock and Lock.
+- **Banner Message** — coloured SSH welcome/rules banner by default,
+  HTML so DarkTunnel / HTTP Injector show every rule on its own line
+  (plain text for terminal SSH). View, edit, reset, enable or disable
+  it in the menu or Telegram.
+- **Tools** — backup and restore, change domain, fix cert, speedtest,
+  bandwidth, ports, restart, update, uninstall.
+- **Web panel** — `https://your-domain:2083`, with your server's real
+  Let's Encrypt certificate. Dashboard and accounts from any browser or
+  phone. **No default password:** it stays off until you set yours.
+- **Telegram panel** (optional, admins only) — buttons, not commands:
+  dashboard, every protocol, create/trial/renew/delete accounts,
+  online users, status and backup from your phone.
+- Free Let's Encrypt certificate, renewed automatically. BBR, fail2ban,
+  vnStat and a firewall are set up for you.
+
+## What you need
+
+- A fresh VPS with **Ubuntu 22.04 or 24.04, x86_64**
+- Root access
+- A domain already pointed to the VPS IP (an `A` record)
 
 ## Install
 
-Run as `root`:
+Copy, paste, done. Nothing to edit — the installer asks for your domain:
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/clintonpaul19/unified-vps-panel/main/install.sh)
+apt-get update -y && apt-get install -y wget && wget -O install.sh https://raw.githubusercontent.com/techclin/unified-vps-panel/main/install.sh && chmod +x install.sh && ./install.sh
 ```
 
-Enter the domain or subdomain that points to the VPS.
-
-The installer removes the old web-panel files and state from previous Unified VPS installations, then installs only the tunnel stack.
-
-## Configure with `menu`
-
-After installation:
+When it finishes, type:
 
 ```bash
 menu
 ```
 
-The menu is terminal-only and is the only account-management interface.
+## Web panel
 
-```text
-[1] Configure domain
-[2] Create account
-[3] List accounts
-[4] Show connection details
-[5] Enable account
-[6] Disable account
-[7] Renew account
-[8] Delete account
-[9] Tunnel/service status
-[10] Restart tunnel services
-[11] Data usage
-[12] Exit
-```
-
-Supported account types: SSH, VLESS, VMess, Trojan, and Hysteria 2.
-
-## Endpoints
-
-```text
-SSH             TCP 22
-SSH WS          TCP 80, 8080, 8880
-SSH WSS         TCP 443, 8443
-VLESS           TCP 80 / 443, path /vless
-VMess           TCP 80 / 443, path /vmess
-Trojan          TCP 443
-Hysteria 2      UDP 53
-```
-
-## Account storage
-
-Account data is stored locally on the VPS:
-
-```text
-/etc/unified-vps/accounts.json
-```
-
-The file is root-only. Protocol credentials are not stored in GitHub.
-
-## TLS
-
-Let's Encrypt certificates are installed at:
-
-```text
-/etc/unified-vps/xray.crt
-/etc/unified-vps/xray.key
-```
-
-Xray and Hysteria use restricted service-local copies. Renewal is handled by `acme.sh`.
-
-## Useful commands
+The installer asks at the end if you want it now. Or set it up any time:
 
 ```bash
-menu
-vps-status
-xray -test -config /usr/local/etc/xray/config.json
-systemctl status xray
-systemctl status hysteria-server
-ss -lntup
+menu web-panel setup
 ```
 
-## Repository layout
+You choose the password (10+ characters) — there is no default, and the
+panel does not run at all until you set one. Then open:
 
 ```text
-install.sh
-README.md
-LICENSE
-
-config/
-  fail2ban-unified-vps.local
-  haproxy.cfg
-
-scripts/
-  menu.sh
-  vps-status.sh
-  unified-vps-cert-reload
-  ws-payload-ssh.py
-
-systemd/
-  hysteria-server.service
-  unified-vps-wstunnel-ssh.service
-  unified-vps-ws-payload-ssh.service
+https://your-domain:2083
 ```
 
-## Security
+`menu` → **Web Panel** (or `menu web-panel status|start|stop|restart|clear`)
+shows the URL, resets the password, or switches the panel off. Off means
+off: a reboot or an update does not bring it back.
 
-Keep the VPS firewall restricted to the ports you use. Keep the TLS private key and `/etc/unified-vps/accounts.json` private.
+## Ports
 
-## License
+| Service | Ports |
+|---|---|
+| TLS (Xray WS, SSH payload/WS) | 443, 8443, 2096, 2087 |
+| Non-TLS (Xray WS, SSH payload/WS) | 80, 8080, 8880 |
+| Xray gRPC | 2053 |
+| Shadowsocks direct | 8388 TCP/UDP |
+| OpenSSH | 22, 2222, 2223 |
+| Dropbear | 109, 143 |
+| SSH-SSL | 445, 777 |
+| OpenVPN | 1194 TCP/UDP |
+| UDP gateway | 7100, 7200, 7300 (in the tunnel) |
+| SOCKS5 | 1080 |
+| Hysteria2 | UDP 443, UDP 53, UDP 20000–30000 (hopping) |
+| DNSTT | UDP 53 (shared with Hysteria2) |
+| Web panel | 2083 HTTPS (off until you set a password) |
 
-MIT
+Xray paths: `/vmess`, `/vless`, `/trojan`, `/ss`. SSH-WS: `/ssh-ws`.
+OpenVPN-WS: `/ovpn-ws`. Any other payload goes to SSH.
+
+## DNSTT setup
+
+DNSTT is off until you add two DNS records. For `vpn.example.com`:
+
+```text
+A    tns.vpn.example.com  ->  your VPS IP
+NS   t.vpn.example.com    ->  tns.vpn.example.com
+```
+
+No AAAA record, and nothing else under `t.vpn.example.com`.
+Then open `menu` → **DNSTT** → Setup / reconfigure, or tap
+**Setup DNSTT** in the Telegram panel. That menu also
+creates DNSTT accounts (ordinary SSH accounts, with a DNSTT card),
+shows status and the DNS records, and can restart or disable it.
+
+Hysteria2 on UDP 53 works without these records.
+
+## Good to know
+
+- **Any payload, any SNI.** SSH payloads and Hysteria2 accept any SNI.
+- **Allow Insecure is ON** in Hysteria2 links, so the client does not
+  check the certificate. That is what makes any SNI work.
+- **You choose passwords.** SSH, OpenVPN and Hysteria2 creation asks for
+  the username and password. Only trial accounts are automatic.
+- **Green dot = working.** The service is running *and* its ports are
+  listening. Amber is partly up, red is down.
+- **Use strong passwords.** SSH is reachable on 443 and 80, so scanners
+  will find it — and the web panel on 2083 can manage every account, so
+  its password matters most. Delete or replace the seeded `admin` Xray
+  accounts.
+- **SSH quota scope.** It counts SSH traffic (Dropbear/OpenSSH, including
+  payload, WS, SSL and DNSTT). OpenVPN and SOCKS5 are not counted.
+- A carrier can still block UDP or check that port 53 is real DNS.
+  DNSTT is the route that is actually DNS. It is slow, like all DNS tunnels.
+
+## Contact
+
+Questions, test reports and help: [Telegram group](https://t.me/+KfbiD7eYYME5Y2Y0)
+
+## Support
+
+Free forever. If it saved you money, a tip helps keep it maintained:
+
+- **Binance ID:** `383887370`
+- **Plasma:** `@clin`
+
+A star ⭐ and a test report help just as much.
+
+## Licence
+
+Copyright (C) 2026 techclin
+
+GPLv3. See [LICENSE](LICENSE). Use it, change it, share it, but your
+version must stay open source under the same licence.
+
+Upstream tools keep their own licences: Hysteria2 is MIT, DNSTT is CC0,
+Xray and the Ubuntu packages are under their own licences.
+
+---
+
+`vps autoscript` · `xray` · `vmess` · `vless` · `trojan` · `shadowsocks` ·
+`hysteria2` · `dnstt` · `dns tunnel` · `slowdns` · `ssh websocket` ·
+`ssh payload` · `ssh tunnel` · `openvpn` · `udp gateway` · `port hopping` ·
+`web panel` · `telegram panel` · `ubuntu 22.04` · `ubuntu 24.04` · `free autoscript` · `no password`

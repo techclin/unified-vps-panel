@@ -1,0 +1,1824 @@
+#!/usr/bin/env python3
+"""Admin web panel for vps-autoscript, on HTTPS port 2083 by default.
+
+Original code, Python standard library only: no framework, no CDN, no
+external font or script, and no static directory to mis-serve. Every page
+is rendered here with embedded CSS/JS, and every account or service action
+goes through manage.py, imported from this file's own directory exactly as
+telegram_bot.py does it. That is the whole design point: the terminal menu,
+the Telegram panel and this panel cannot disagree about what an account is,
+what a quota means, or which daemon has to be restarted when one changes.
+
+There is deliberately no default login. Until an operator runs
+``web_panel.py set-password`` (or the menu item that calls it) there is no
+credential file and ``serve`` refuses to start. The credential file holds
+only a scrypt hash, mode 0600. Sessions live server-side in memory, so a
+restart logs everybody out; the cookie is HttpOnly, SameSite=Strict and
+Secure whenever TLS is on. Every POST carries a per-session CSRF token,
+login failures are rate-limited per source IP, and all state is reloaded
+per request so a change made in the terminal shows up on the next page.
+
+Environment:
+  VPS_AUTOSCRIPT_PANEL_PORT    port, default 2083
+  VPS_AUTOSCRIPT_PANEL_BIND    bind address, default 0.0.0.0
+  VPS_AUTOSCRIPT_PANEL_AUTH    credential file, default
+                               <manage.ETC_DIR>/web-panel.json
+  VPS_AUTOSCRIPT_PANEL_NO_TLS  1 serves plain HTTP, loopback binds only;
+                               for tests and local debugging, never a server
+  VPS_AUTOSCRIPT_MANAGE        manage.py path override (as the bot allows)
+
+TLS is the server's own certificate, manage.TLS_DIR/fullchain.pem plus
+privkey.pem, so the panel is the same name and the same trust as every
+tunnel on the box. A certificate renewal therefore wants a panel restart,
+the same as HAProxy and nginx.
+
+DNSTT and OpenVPN have no account list of their own: they are SSH accounts
+shown through their own cards, and the pages say so rather than pretending.
+"""
+import argparse
+import base64
+import contextlib
+import datetime
+import getpass
+import hashlib
+import hmac
+import html
+import http.cookies
+import importlib.util
+import io
+import json
+import math
+import os
+import re
+import secrets
+import shutil
+import ssl
+import string
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+def _manage_path():
+    candidates = [os.environ.get("VPS_AUTOSCRIPT_MANAGE"),
+                  os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "manage.py"),
+                  "/usr/local/lib/vps-autoscript/manage.py"]
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate):
+            return candidate
+    return "/usr/local/lib/vps-autoscript/manage.py"
+
+
+def _load_manage():
+    spec = importlib.util.spec_from_file_location("vps_manage",
+                                                  _manage_path())
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+manage = _load_manage()
+
+
+def _env_port():
+    try:
+        port = int(os.environ.get("VPS_AUTOSCRIPT_PANEL_PORT", "2083"))
+    except ValueError:
+        return 2083
+    return port if 0 < port < 65536 else 2083
+
+
+PANEL_PORT = _env_port()
+PANEL_BIND = os.environ.get("VPS_AUTOSCRIPT_PANEL_BIND", "0.0.0.0")
+AUTH_PATH = os.environ.get("VPS_AUTOSCRIPT_PANEL_AUTH",
+                           f"{manage.ETC_DIR}/web-panel.json")
+NO_TLS = os.environ.get("VPS_AUTOSCRIPT_PANEL_NO_TLS") == "1"
+COOKIE = "vps_panel_session"
+SESSION_IDLE = 2 * 3600          # two quiet hours and you log in again
+SESSION_ABSOLUTE = 12 * 3600     # and twelve hours however busy you are
+BODY_LIMIT = 64 * 1024           # the biggest honest form is a 4 KiB banner
+LOGIN_FAILURES = 8               # per source IP, per window below
+LOGIN_WINDOW = 15 * 60
+USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,31}$")
+_SCRYPT = {"n": 2 ** 14, "r": 8, "p": 1, "dklen": 32}
+
+# key -> (label, manage.py kind, one-line note, glyph). The same eight
+# doors as the Telegram panel, in the same order.
+PROTOCOLS = {
+    "ssh": ("SSH", "ssh", "Dropbear · WS · any payload", "⌁"),
+    "vmess": ("VMess", "vmess", "WS · gRPC", "◈"),
+    "vless": ("VLESS", "vless", "WS · gRPC", "◆"),
+    "trojan": ("Trojan", "trojan", "WS · gRPC", "▲"),
+    "shadowsocks": ("Shadowsocks", "shadowsocks", "WS · 8388", "●"),
+    "hysteria": ("Hysteria2", "hysteria", "UDP 53/443 · hopping", "»"),
+    "dnstt": ("DNSTT", "ssh", "DNS tunnel · UDP 53", "≋"),
+    "openvpn": ("OpenVPN", "ssh", "TCP/UDP 1194 · udpgw", "⬡"),
+}
+PASSWORD_PROTOS = ("ssh", "dnstt", "openvpn", "hysteria", "trojan",
+                   "shadowsocks")
+LIMIT_LABEL = {"ssh": "Session limit", "dnstt": "Session limit",
+               "openvpn": "Session limit", "hysteria": "Device limit"}
+
+# manage.py prints its cards. redirect_stdout is process-wide, so captured
+# calls are serialised: two admins creating accounts in the same second get
+# one at a time, which the state file wants anyway.
+_CAPTURE_LOCK = threading.RLock()
+
+
+def capture(fn, *args, **kwargs):
+    """(return value, printed text) for a manage.py function."""
+    buffer = io.StringIO()
+    with _CAPTURE_LOCK, contextlib.redirect_stdout(buffer):
+        result = fn(*args, **kwargs)
+    return result, buffer.getvalue()
+
+
+def quiet(fn, *args, **kwargs):
+    return capture(fn, *args, **kwargs)[0]
+
+
+def notices(text):
+    """manage.py lines the operator must not miss: an account brought back
+    by raising its quota, or why it is still disabled."""
+    keep = ("re-enabled ", "still disabled", "warning:")
+    return [("ok" if line.strip().startswith("re-enabled ") else "warn",
+             line.strip())
+            for line in (text or "").splitlines()
+            if line.strip().startswith(keep)]
+
+
+# --------------------------------------------------------------------------
+# Credentials: one operator, scrypt, no default, 0600
+# --------------------------------------------------------------------------
+
+def _read_auth():
+    try:
+        with open(AUTH_PATH, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if (data.get("algorithm") != "scrypt"
+            or not USERNAME_RE.match(str(data.get("username", "")))):
+        return None
+    try:
+        base64.b64decode(data["salt"], validate=True)
+        base64.b64decode(data["hash"], validate=True)
+        params = {k: int(data["params"][k]) for k in ("n", "r", "p", "dklen")}
+    except (KeyError, TypeError, ValueError):
+        return None
+    # A hand-edited file must not be able to ask scrypt for a gigabyte.
+    if not (2 ** 10 <= params["n"] <= 2 ** 20 and 1 <= params["r"] <= 32
+            and 1 <= params["p"] <= 16 and 16 <= params["dklen"] <= 64):
+        return None
+    return data
+
+
+def is_configured():
+    """True only when a usable credential file exists."""
+    return _read_auth() is not None
+
+
+def _auth_fingerprint():
+    """Sessions are tied to the exact credential file they logged in
+    against, so clearing or replacing it elsewhere logs this panel out."""
+    try:
+        with open(AUTH_PATH, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def set_credentials(username, password):
+    """Store the one panel login. Raises ValueError with a plain reason."""
+    username = (username or "").strip()
+    if not USERNAME_RE.match(username):
+        raise ValueError("username must be 3-32 letters, digits, dot, "
+                         "- or _, starting with a letter or digit")
+    if not password or len(password) < 10:
+        raise ValueError("password must be at least 10 characters")
+    if "\n" in password or "\r" in password:
+        raise ValueError("password must not contain a newline")
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(password.encode("utf-8"), salt=salt, **_SCRYPT)
+    payload = {
+        "format": "vps-autoscript-web-panel", "version": 1,
+        "username": username, "algorithm": "scrypt",
+        "params": dict(_SCRYPT),
+        "salt": base64.b64encode(salt).decode(),
+        "hash": base64.b64encode(digest).decode(),
+        "updated": datetime.datetime.now().isoformat(timespec="seconds"),
+    }
+    # manage.atomic_write chmods before the rename: 0600 from the first byte.
+    manage.atomic_write(AUTH_PATH, json.dumps(payload, indent=2) + "\n", 0o600)
+    return username
+
+
+def clear_credentials():
+    """Remove the panel login. True when there was one to remove."""
+    try:
+        os.unlink(AUTH_PATH)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def check_credentials(username, password):
+    """Constant-time answer, and the same scrypt work whether the username
+    was right or not, so timing does not give the username away."""
+    data = _read_auth()
+    if data is None:
+        return False
+    params = {k: int(data["params"][k]) for k in ("n", "r", "p", "dklen")}
+    digest = hashlib.scrypt((password or "").encode("utf-8"),
+                            salt=base64.b64decode(data["salt"]), **params)
+    user_ok = hmac.compare_digest((username or "").strip().encode(),
+                                  data["username"].encode())
+    pass_ok = hmac.compare_digest(digest, base64.b64decode(data["hash"]))
+    return bool(user_ok and pass_ok)
+
+
+def panel_url(domain):
+    host = (domain or "").strip()
+    host = re.sub(r"^[A-Za-z][A-Za-z0-9+.-]*://", "", host).split("/")[0]
+    return f"https://{host}:{PANEL_PORT}/"
+
+
+class RateLimiter:
+    """Login failures per source IP in a sliding window. Success clears
+    the IP; a locked-out IP is told to wait, never whether a guess was
+    close."""
+
+    def __init__(self, limit=LOGIN_FAILURES, window=LOGIN_WINDOW):
+        self.limit, self.window = limit, window
+        self._failures = {}
+        self._lock = threading.Lock()
+
+    def _fresh(self, ip, now):
+        kept = [t for t in self._failures.get(ip, ()) if now - t < self.window]
+        if kept:
+            self._failures[ip] = kept
+        else:
+            self._failures.pop(ip, None)
+        return kept
+
+    def blocked(self, ip, now=None):
+        with self._lock:
+            return len(self._fresh(ip, now or time.time())) >= self.limit
+
+    def fail(self, ip, now=None):
+        with self._lock:
+            now = now or time.time()
+            self._failures[ip] = self._fresh(ip, now) + [now]
+            return len(self._failures[ip]) >= self.limit
+
+    def succeed(self, ip):
+        with self._lock:
+            self._failures.pop(ip, None)
+
+
+class Sessions:
+    """Server-side sessions in memory. The cookie is only a random key;
+    the username, CSRF token, flashes and any shown-once password never
+    leave this process."""
+
+    def __init__(self):
+        self._data = {}
+        self._lock = threading.Lock()
+
+    def create(self, username=None):
+        token = secrets.token_urlsafe(32)
+        now = time.time()
+        session = {"username": username, "csrf": secrets.token_urlsafe(32),
+                   "created": now, "seen": now, "flash": [], "once": {},
+                   "auth": _auth_fingerprint() if username else None}
+        with self._lock:
+            self._prune(now)
+            self._data[token] = session
+        return token, session
+
+    def get(self, token):
+        if not token:
+            return None
+        now = time.time()
+        with self._lock:
+            session = self._data.get(token)
+            if session is None:
+                return None
+            if (now - session["seen"] > SESSION_IDLE
+                    or now - session["created"] > SESSION_ABSOLUTE
+                    or (session["username"]
+                        and session["auth"] != _auth_fingerprint())):
+                self._data.pop(token, None)
+                return None
+            session["seen"] = now
+            return session
+
+    def drop(self, token):
+        with self._lock:
+            self._data.pop(token, None)
+
+    def drop_others(self, keep):
+        with self._lock:
+            self._data = {t: s for t, s in self._data.items() if t == keep}
+
+    def _prune(self, now):
+        self._data = {t: s for t, s in self._data.items()
+                      if now - s["seen"] <= SESSION_IDLE
+                      and now - s["created"] <= SESSION_ABSOLUTE}
+
+
+SESSIONS = Sessions()
+LIMITER = RateLimiter()
+
+
+# --------------------------------------------------------------------------
+# Small rendering helpers. e() is applied to everything that came from
+# state, the request, the filesystem or manage.py -- no exceptions, because
+# an account name is validated today and a banner or domain may not be.
+# --------------------------------------------------------------------------
+
+def e(value):
+    return html.escape("" if value is None else str(value), quote=True)
+
+
+def q(value):
+    return urllib.parse.quote(str(value), safe="")
+
+
+def account_url(proto, name):
+    return f"/accounts/{q(proto)}/{q(name)}"
+
+
+def accounts_of(state, proto):
+    kind = PROTOCOLS[proto][1]
+    if kind == "ssh":
+        return list(state["ssh"])
+    if kind == "hysteria":
+        return list(state.get("hysteria", []))
+    return [a for a in state["xray"] if a["protocol"] == kind]
+
+
+def csrf_field(session):
+    return f'<input type="hidden" name="csrf" value="{e(session["csrf"])}">'
+
+
+def bar_html(fraction, label=""):
+    if fraction is None:
+        return ('<div class="bar unlimited" role="img" '
+                f'aria-label="{e(label or "unlimited")}"><span></span></div>')
+    fraction = max(0.0, float(fraction))
+    width = min(100.0, fraction * 100)
+    if 0 < width < 1.5:
+        width = 1.5          # real traffic is never drawn as nothing
+    tone = "bad" if fraction >= 0.9 else "warn" if fraction >= 0.75 else "good"
+    return (f'<div class="bar {tone}" role="progressbar" '
+            f'aria-valuenow="{fraction * 100:.1f}" aria-valuemin="0" '
+            f'aria-valuemax="100" aria-label="{e(label)}">'
+            f'<span style="width:{width:.2f}%"></span></div>')
+
+
+def quota_html(acct, compact=False):
+    """manage.py's own quota wording, so GB, percent and remaining match
+    the terminal and Telegram cards to the digit."""
+    headline, fraction, detail = manage._quota_display(acct)
+    return (f'<div class="quota{" compact" if compact else ""}">'
+            f'<div class="quota-top"><strong>{e(headline)}</strong>'
+            f'<span>{e(detail)}</span></div>'
+            f'{bar_html(fraction, headline)}</div>')
+
+
+def status_pill(acct):
+    status = manage._status_text(acct)
+    tone = "good" if status == "ACTIVE" else "bad"
+    return f'<span class="pill {tone}">{e(status)}</span>'
+
+
+def copy_block(label, value, ident, href=None):
+    link = (f'<a class="mini" href="{e(href)}">Open</a>' if href else "")
+    return (f'<div class="copy"><div class="copy-head"><span>{e(label)}</span>'
+            f'<span class="copy-actions">{link}'
+            f'<button type="button" class="mini" data-copy="{e(ident)}">'
+            f'Copy</button></span></div>'
+            f'<code id="{e(ident)}">{e(value)}</code></div>')
+
+
+def kv_rows(pairs):
+    rows = []
+    for label, value in pairs:
+        if value is None:
+            continue
+        rows.append(f'<div class="kv"><span>{e(label)}</span>'
+                    f'<strong>{e(value)}</strong></div>')
+    return "".join(rows)
+
+
+def field(label, name, value="", kind="text", hint="", required=False,
+          attrs=""):
+    return (f'<label class="field"><span>{e(label)}</span>'
+            f'<input type="{e(kind)}" name="{e(name)}" value="{e(value)}"'
+            f'{" required" if required else ""} {attrs}>'
+            + (f'<small>{e(hint)}</small>' if hint else "") + "</label>")
+
+
+def number(form, name, label, integer=True, low=0, high=None, default=None):
+    raw = (form.get(name) or "").strip()
+    if raw == "" and default is not None:
+        return default
+    try:
+        value = int(raw) if integer else float(raw)
+    except ValueError:
+        raise ValueError(f"{label} must be a number")
+    if not math.isfinite(value) or value < low or (high is not None
+                                                   and value > high):
+        raise ValueError(f"{label} must be between {low} and {high}"
+                         if high is not None else f"{label} must be {low} or more")
+    return value
+
+
+CSS = """
+*{box-sizing:border-box}html{color-scheme:dark}
+body{margin:0;font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:#070a12;color:#e8ecf6}
+body:before{content:"";position:fixed;inset:0;pointer-events:none;background:radial-gradient(720px 420px at 12% -8%,rgba(0,229,255,.14),transparent 65%),radial-gradient(760px 460px at 92% 0,rgba(140,82,255,.15),transparent 65%),linear-gradient(180deg,#090d18,#06080f)}
+a{color:#54e3ff;text-decoration:none}a:hover{text-decoration:underline}
+.shell{position:relative;display:grid;grid-template-columns:238px minmax(0,1fr);min-height:100vh}
+.side{position:sticky;top:0;height:100vh;padding:22px 16px;border-right:1px solid rgba(148,170,220,.14);background:rgba(8,11,20,.82);backdrop-filter:blur(14px);overflow:auto}
+.brand{display:flex;gap:11px;align-items:center;padding:2px 6px 20px}
+.mark{width:38px;height:38px;border-radius:12px;display:grid;place-items:center;font-weight:900;color:#061018;background:linear-gradient(135deg,#00e5ff,#8c52ff);box-shadow:0 8px 26px rgba(0,190,255,.25)}
+.brand b{display:block;letter-spacing:.08em;font-size:13px}.brand small{color:#8d99b5}
+.navlabel{margin:18px 8px 7px;color:#66738f;font-size:11px;font-weight:800;letter-spacing:.16em;text-transform:uppercase}
+.nav{display:grid;gap:3px}.nav a{display:flex;align-items:center;gap:10px;padding:9px 10px;border-radius:11px;color:#b9c3d9;font-weight:600}
+.nav a:hover{background:rgba(120,150,220,.09);text-decoration:none;color:#fff}
+.nav a.on{background:linear-gradient(90deg,rgba(0,229,255,.16),rgba(140,82,255,.12));color:#fff;box-shadow:inset 0 0 0 1px rgba(84,227,255,.18)}
+.nav i{font-style:normal;width:20px;text-align:center;color:#54e3ff}.nav em{margin-left:auto;font-style:normal;color:#7d8aa7;font-size:12px}
+.main{min-width:0;padding:28px clamp(16px,3.4vw,42px) 54px;max-width:1320px;width:100%;margin:0 auto}
+.top{display:flex;justify-content:space-between;gap:18px;align-items:flex-start;margin-bottom:22px}
+.eyebrow{color:#54e3ff;font-size:11px;font-weight:900;letter-spacing:.18em;text-transform:uppercase}
+h1{font-size:clamp(27px,4vw,40px);line-height:1.08;margin:5px 0 7px;letter-spacing:-.035em}
+h2{font-size:18px;margin:0 0 5px;letter-spacing:-.015em}h3{font-size:15px;margin:0}
+.lede,.muted{color:#94a1bc}.lede{margin:0;max-width:760px}
+.userbox{display:flex;gap:9px;align-items:center;white-space:nowrap}.avatar{width:34px;height:34px;border-radius:50%;display:grid;place-items:center;background:#17213a;border:1px solid #2b3b61;font-weight:800}
+.grid{display:grid;gap:16px}.cols2{grid-template-columns:repeat(2,minmax(0,1fr))}.cols3{grid-template-columns:repeat(3,minmax(0,1fr))}.cols4{grid-template-columns:repeat(4,minmax(0,1fr))}
+.card{background:linear-gradient(180deg,rgba(20,28,48,.88),rgba(11,16,29,.92));border:1px solid rgba(148,170,220,.15);border-radius:19px;padding:19px;box-shadow:0 18px 45px rgba(0,0,0,.22)}
+.cardhead{display:flex;justify-content:space-between;gap:14px;align-items:flex-start;margin-bottom:15px}
+.stat{font-size:30px;font-weight:850;letter-spacing:-.04em;line-height:1.1}.stat small{font-size:13px;color:#8d99b5;letter-spacing:0}
+.label{color:#7d8aa7;font-size:11px;font-weight:850;letter-spacing:.14em;text-transform:uppercase;margin-bottom:8px}
+.bar{height:9px;border-radius:99px;background:#1a243c;overflow:hidden;margin-top:11px}
+.bar span{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,#00c9a7,#00e5ff)}
+.bar.warn span{background:linear-gradient(90deg,#ffb300,#ffd600)}.bar.bad span{background:linear-gradient(90deg,#ff416c,#ff6b35)}
+.bar.unlimited span{width:100%;background:repeating-linear-gradient(115deg,rgba(84,227,255,.42) 0 8px,rgba(140,82,255,.18) 8px 16px)}
+.quota-top{display:flex;justify-content:space-between;gap:12px;align-items:baseline}.quota-top span{color:#94a1bc;font-size:12.5px;text-align:right}
+.quota .bar{margin-top:7px}.quota.compact strong{font-size:13.5px}.quota.compact .bar{height:7px}
+.services{display:grid;grid-template-columns:repeat(auto-fit,minmax(138px,1fr));gap:9px}
+.service{display:flex;gap:9px;align-items:center;padding:10px 11px;border-radius:12px;background:rgba(7,11,20,.55);border:1px solid rgba(148,170,220,.1);font-weight:650}
+.dot{width:9px;height:9px;border-radius:50%;background:#5c6882;flex:none}.dot.green{background:#00e676;box-shadow:0 0 12px rgba(0,230,118,.65)}.dot.amber{background:#ffd600;box-shadow:0 0 12px rgba(255,214,0,.5)}.dot.red{background:#ff5252;box-shadow:0 0 12px rgba(255,82,82,.55)}
+.proto{display:block;color:inherit;transition:.16s}.proto:hover{transform:translateY(-2px);text-decoration:none;border-color:rgba(84,227,255,.42)}
+.proto .glyph{font-size:22px;color:#54e3ff}.proto p{color:#8d99b5;margin:4px 0 16px;font-size:13px}
+.btn,button.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;border:1px solid rgba(148,170,220,.22);background:#16203a;color:#e8ecf6;border-radius:11px;padding:9px 14px;font:inherit;font-weight:750;cursor:pointer}
+.btn:hover{border-color:rgba(84,227,255,.55);text-decoration:none}.btn.primary{background:linear-gradient(135deg,#00b8d9,#7047e8);border:0;color:white}.btn.danger{background:rgba(255,65,108,.13);border-color:rgba(255,82,82,.38);color:#ff9db1}.btn.ghost{background:transparent}
+.mini{border:1px solid rgba(148,170,220,.2);background:#131d33;color:#b9c3d9;border-radius:8px;padding:3px 9px;font:inherit;font-size:12px;font-weight:750;cursor:pointer}
+.actions{display:flex;flex-wrap:wrap;gap:9px;align-items:center}.actions form{display:inline}
+.field{display:grid;gap:6px;margin-bottom:13px}.field>span{font-size:12.5px;font-weight:800;color:#b9c3d9}.field small{color:#74819e}
+input,textarea,select{width:100%;border:1px solid #263554;background:#080d18;color:#f2f5ff;border-radius:11px;padding:10px 12px;font:inherit;outline:none}
+input:focus,textarea:focus,select:focus{border-color:#00b8d9;box-shadow:0 0 0 3px rgba(0,229,255,.13)}
+textarea{min-height:300px;resize:vertical;font:13px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.formgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 13px}.check{display:flex;gap:9px;align-items:center;color:#b9c3d9;margin:4px 0 14px}.check input{width:auto}
+.flash{border-radius:14px;padding:12px 15px;margin-bottom:14px;border:1px solid}.flash.ok{background:rgba(0,230,118,.09);border-color:rgba(0,230,118,.32)}.flash.warn{background:rgba(255,214,0,.09);border-color:rgba(255,214,0,.34)}.flash.error{background:rgba(255,65,108,.1);border-color:rgba(255,82,82,.4)}
+.tablewrap{overflow:auto;border:1px solid rgba(148,170,220,.13);border-radius:16px}
+table{width:100%;border-collapse:collapse;min-width:760px}th{text-align:left;color:#74819e;font-size:11px;letter-spacing:.12em;text-transform:uppercase;padding:12px 14px;background:rgba(7,11,20,.7)}
+td{padding:13px 14px;border-top:1px solid rgba(148,170,220,.09);vertical-align:middle}tr:hover td{background:rgba(84,227,255,.025)}
+td .quota{min-width:190px}.name{font-weight:850;color:#fff}.sub{color:#7d8aa7;font-size:12.5px}
+.pill{display:inline-block;border-radius:99px;padding:3px 9px;font-size:11px;font-weight:900;letter-spacing:.04em}.pill.good{background:rgba(0,230,118,.12);color:#62f0a4}.pill.bad{background:rgba(255,82,82,.13);color:#ff9d9d}.pill.dim{background:#1a243c;color:#94a1bc}
+.kv{display:grid;grid-template-columns:minmax(120px,.75fr) minmax(0,1.5fr);gap:16px;padding:9px 0;border-bottom:1px solid rgba(148,170,220,.09)}
+.kv span{color:#7d8aa7}.kv strong{overflow-wrap:anywhere}
+.copy{background:#070b14;border:1px solid rgba(148,170,220,.14);border-radius:13px;padding:11px 12px;margin-top:10px}
+.copy-head{display:flex;justify-content:space-between;gap:10px;color:#94a1bc;font-size:12px;font-weight:800;margin-bottom:7px}.copy-actions{display:flex;gap:6px}
+code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.copy code{display:block;overflow-wrap:anywhere;color:#9cecff;font-size:12.5px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#070b14;border:1px solid rgba(148,170,220,.13);border-radius:13px;padding:14px;color:#c5d0e8;font-size:12.5px}
+.search{display:flex;gap:9px;min-width:min(360px,100%)}.empty{padding:34px;text-align:center;color:#8d99b5}
+.login{position:relative;min-height:100vh;display:grid;place-items:center;padding:20px}.loginbox{width:min(430px,100%)}
+.loginbox .card{padding:28px}.loginbox .brand{padding:0 0 22px}.loginbox .btn{width:100%;padding:12px}
+.once{border-color:rgba(255,214,0,.42);background:linear-gradient(180deg,rgba(54,43,8,.72),rgba(20,18,10,.9))}
+.section{margin-top:16px}.split{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(300px,.75fr);gap:16px;align-items:start}
+.foot{color:#5f6c88;font-size:12px;margin-top:28px}
+@media(max-width:1050px){.cols4{grid-template-columns:repeat(2,1fr)}.cols3{grid-template-columns:repeat(2,1fr)}.split{grid-template-columns:1fr}}
+@media(max-width:780px){.shell{display:block}.side{position:relative;height:auto;padding:14px}.side .brand{padding-bottom:10px}.navlabel{display:none}.nav{display:flex;overflow:auto;padding-bottom:5px}.nav a{white-space:nowrap}.nav em{display:none}.main{padding-top:20px}.cols2,.cols3,.cols4,.formgrid{grid-template-columns:1fr}.top{display:block}.userbox{margin-top:14px}.search{min-width:0}}
+"""
+
+JS = """
+document.addEventListener('click',function(ev){
+ var b=ev.target.closest('[data-copy]'); if(!b)return;
+ var el=document.getElementById(b.getAttribute('data-copy')); if(!el)return;
+ var text=el.textContent;
+ function done(){var old=b.textContent;b.textContent='Copied';setTimeout(function(){b.textContent=old},1400)}
+ if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(text).then(done)}
+ else{var t=document.createElement('textarea');t.value=text;t.style.position='fixed';t.style.opacity='0';
+  document.body.appendChild(t);t.select();try{document.execCommand('copy');done()}finally{t.remove()}}
+});
+document.addEventListener('submit',function(ev){
+ var m=ev.target.getAttribute('data-confirm');
+ if(m&&!window.confirm(m))ev.preventDefault();
+});
+var s=document.querySelector('[data-live-search]');
+if(s){s.addEventListener('input',function(){var q=s.value.toLowerCase();
+ document.querySelectorAll('[data-search]').forEach(function(r){
+  r.style.display=r.getAttribute('data-search').toLowerCase().includes(q)?'':'none'})})}
+"""
+
+
+def page(session, title, body, active="", state=None, eyebrow="VPS Autoscript",
+         lede=""):
+    flashes = session.pop("flash", []) if session else []
+    flash_html = "".join(f'<div class="flash {e(kind)}">{e(text)}</div>'
+                         for kind, text in flashes)
+    counts = {}
+    if state:
+        try:
+            raw = manage._account_counts(state)
+            counts = {p: raw[PROTOCOLS[p][1]] for p in PROTOCOLS}
+        except Exception:
+            counts = {}
+    def nav_link(href, glyph, label, key, count=None):
+        return (f'<a href="{e(href)}" class="{"on" if active == key else ""}">'
+                f'<i>{e(glyph)}</i>{e(label)}'
+                + (f'<em>{e(count)}</em>' if count is not None else "") + "</a>")
+    nav = [nav_link("/", "◉", "Dashboard", "dashboard"),
+           nav_link("/online", "●", "Online now", "online"),
+           nav_link("/expired", "◷", "Expired", "expired")]
+    protos = [nav_link(f"/protocols/{p}", spec[3], spec[0], p, counts.get(p))
+              for p, spec in PROTOCOLS.items()]
+    tools = [nav_link("/dnstt", "≋", "DNSTT setup", "dnstt-setup"),
+             nav_link("/banner", "▤", "Banner", "banner"),
+             nav_link("/system", "⚙", "System", "system"),
+             nav_link("/backup", "▣", "Backup", "backup"),
+             nav_link("/settings", "⚿", "Settings", "settings")]
+    user = session.get("username") if session else ""
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>{e(title)} · vps-autoscript</title><style>{CSS}</style></head>
+<body><div class="shell">
+<aside class="side">
+ <div class="brand"><div class="mark">V</div><div><b>VPS AUTOSCRIPT</b>
+ <small>premium tunnel panel</small></div></div>
+ <div class="navlabel">Overview</div><nav class="nav">{''.join(nav)}</nav>
+ <div class="navlabel">Protocols</div><nav class="nav">{''.join(protos)}</nav>
+ <div class="navlabel">Server</div><nav class="nav">{''.join(tools)}</nav>
+</aside>
+<main class="main">
+ <div class="top"><div><div class="eyebrow">{e(eyebrow)}</div>
+ <h1>{e(title)}</h1>{f'<p class="lede">{e(lede)}</p>' if lede else ''}</div>
+ <div class="userbox"><div class="avatar">{e((user or '?')[:1].upper())}</div>
+ <div><b>{e(user)}</b><div class="sub">administrator</div></div>
+ <form method="post" action="/logout">{csrf_field(session)}
+ <button class="btn ghost">Log out</button></form></div></div>
+ {flash_html}{body}
+ <div class="foot">manage.py is the source of truth — terminal, Telegram and
+ web all use the same accounts, quotas and service logic.</div>
+</main></div><script>{JS}</script></body></html>"""
+
+
+def login_page(session, error=""):
+    configured = is_configured()
+    if configured:
+        inner = f"""<h1>Welcome back</h1>
+<p class="lede" style="margin-bottom:20px">Sign in to manage accounts,
+quotas and tunnels.</p>
+{f'<div class="flash error">{e(error)}</div>' if error else ''}
+<form method="post" action="/login">{csrf_field(session)}
+{field('Username', 'username', required=True, attrs='autocomplete="username" autofocus')}
+{field('Password', 'password', kind='password', required=True, attrs='autocomplete="current-password"')}
+<button class="btn primary">Sign in</button></form>"""
+    else:
+        inner = """<h1>Panel not set up</h1>
+<p class="lede">There is no default password. On the server, run the web
+panel setup from the menu, or:</p>
+<pre>web_panel.py set-password</pre>
+<p class="muted">Then reload this page.</p>"""
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Sign in · vps-autoscript</title><style>{CSS}</style></head>
+<body><div class="login"><div class="loginbox"><div class="card">
+<div class="brand"><div class="mark">V</div><div><b>VPS AUTOSCRIPT</b>
+<small>premium tunnel panel</small></div></div>{inner}
+</div></div></div></body></html>"""
+
+
+def _proc_stat():
+    try:
+        with open("/proc/stat", encoding="utf-8") as fh:
+            values = [int(x) for x in fh.readline().split()[1:]]
+        return sum(values), values[3] + (values[4] if len(values) > 4 else 0)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def cpu_percent():
+    """A short real sample, not load average dressed up as a percentage."""
+    first = _proc_stat()
+    if not first:
+        return None
+    time.sleep(0.08)
+    second = _proc_stat()
+    if not second or second[0] <= first[0]:
+        return 0.0
+    total, idle = second[0] - first[0], second[1] - first[1]
+    return max(0.0, min(1.0, 1 - idle / total))
+
+
+def resources():
+    mem = {}
+    for key, value in manage._read_kv_file("/proc/meminfo").items():
+        try:
+            mem[key] = int(value.split()[0]) * 1024
+        except (ValueError, IndexError):
+            pass
+    total = mem.get("MemTotal", 0)
+    return total - mem.get("MemAvailable", 0), total, shutil.disk_usage("/")
+
+
+def _boot_traffic():
+    rx = tx = 0
+    try:
+        with open("/proc/net/dev", encoding="utf-8") as fh:
+            rows = fh.read().splitlines()[2:]
+    except OSError:
+        return None
+    for row in rows:
+        name, _, rest = row.partition(":")
+        fields = rest.split()
+        if len(fields) >= 9 and name.strip() != "lo":
+            rx += int(fields[0]); tx += int(fields[8])
+    return rx, tx
+
+
+def dashboard_page(session, state):
+    ram_used, ram_total, disk = resources()
+    cpu = cpu_percent()
+    cert = manage._cert_days()
+    traffic = manage._vnstat_totals()
+    counts = manage._account_counts(state)
+    online = manage._online_count(state)
+    states = manage._service_states(state)
+    os_release = manage._read_kv_file("/etc/os-release", "=")
+    if traffic:
+        traffic_html = (f'<div class="stat">{e(manage.format_bytes(traffic[0] + traffic[1]))}</div>'
+                        f'<div class="muted">today · ↓ {e(manage.format_bytes(traffic[0]))} '
+                        f'↑ {e(manage.format_bytes(traffic[1]))}<br>month · '
+                        f'↓ {e(manage.format_bytes(traffic[2]))} '
+                        f'↑ {e(manage.format_bytes(traffic[3]))}</div>')
+    else:
+        boot = _boot_traffic()
+        traffic_html = (f'<div class="stat">{e(manage.format_bytes(sum(boot)) if boot else "—")}</div>'
+                        f'<div class="muted">since boot'
+                        + (f' · ↓ {e(manage.format_bytes(boot[0]))} '
+                           f'↑ {e(manage.format_bytes(boot[1]))}' if boot else "")
+                        + '<br>vnStat totals unavailable</div>')
+    cert_text = ("—" if cert is None else "EXPIRED" if cert < 0
+                 else f"{cert} days")
+    cards = f"""
+<div class="grid cols4">
+ <div class="card"><div class="label">CPU</div>
+  <div class="stat">{'—' if cpu is None else f'{cpu * 100:.0f}<small>%</small>'}</div>
+  {bar_html(cpu or 0, 'CPU usage')}
+  <div class="muted" style="margin-top:9px">{e(manage._cpu_model())} ×{os.cpu_count() or 1}<br>
+  load {', '.join(f'{n:.2f}' for n in os.getloadavg())}</div></div>
+ <div class="card"><div class="label">Memory</div>
+  <div class="stat">{e(manage._compact_bytes(ram_used))}<small> / {e(manage._compact_bytes(ram_total))}</small></div>
+  {bar_html(ram_used / ram_total if ram_total else 0, 'Memory usage')}
+  <div class="muted" style="margin-top:9px">{ram_used / ram_total * 100 if ram_total else 0:.0f}% used</div></div>
+ <div class="card"><div class="label">Disk</div>
+  <div class="stat">{e(manage._compact_bytes(disk.used))}<small> / {e(manage._compact_bytes(disk.total))}</small></div>
+  {bar_html(disk.used / disk.total if disk.total else 0, 'Disk usage')}
+  <div class="muted" style="margin-top:9px">{e(manage.format_bytes(disk.free))} free</div></div>
+ <div class="card"><div class="label">Traffic</div>{traffic_html}</div>
+</div>"""
+    green = sum(1 for v in states.values() if v == "green")
+    services = "".join(
+        f'<div class="service"><span class="dot {e(value or "")}"></span>'
+        f'{e(label)}</div>' for label, value in states.items())
+    proto_cards = []
+    for proto, (label, kind, note, glyph) in PROTOCOLS.items():
+        proto_cards.append(f"""<a class="card proto" href="/protocols/{e(proto)}">
+<div class="glyph">{e(glyph)}</div><h2>{e(label)}</h2><p>{e(note)}</p>
+<div class="stat">{counts[kind]}<small> account(s)</small></div>
+{'<div class="sub">shared SSH accounts</div>' if proto in ('dnstt', 'openvpn') else ''}
+</a>""")
+    body = cards + f"""
+<div class="grid cols3 section">
+ <div class="card"><div class="label">Server</div>{kv_rows([
+    ('Domain', state.get('domain')), ('IPv4', manage.server_ipv4() or 'unknown'),
+    ('OS', os_release.get('PRETTY_NAME', 'unknown')),
+    ('Kernel', os.uname().release), ('Uptime', manage._human_uptime()),
+    ('Time', datetime.datetime.now().strftime('%a %d %b %Y · %H:%M'))])}</div>
+ <div class="card"><div class="label">Online now</div>
+  <div class="stat">{online}</div><p class="muted">SSH/OpenVPN sessions,
+  recent Xray users and Hysteria devices.</p>
+  <a class="btn" href="/online">Check login</a></div>
+ <div class="card"><div class="label">Certificate</div>
+  <div class="stat">{e(cert_text)}</div>
+  <p class="muted">{'TLS certificate expiry could not be read.' if cert is None else 'left on the TLS certificate this panel and the tunnels share.'}</p>
+  <a class="btn" href="/system">System status</a></div>
+</div>
+<div class="card section"><div class="cardhead"><div><h2>Services</h2>
+<div class="muted">Green means running and its key ports listening — not
+just a systemd word.</div></div><span class="pill {'good' if green == len(states) else 'dim'}">
+{green}/{len(states)} healthy</span></div>
+<div class="services">{services}</div></div>
+<div class="cardhead section"><div><h2>Protocols</h2>
+<div class="muted">DNSTT and OpenVPN share the SSH accounts.</div></div></div>
+<div class="grid cols4">{''.join(proto_cards)}</div>"""
+    return page(session, "Dashboard", body, "dashboard", state,
+                lede=f"{state.get('domain', '')} · everything the terminal "
+                     "menu can do, in the browser.")
+
+
+def protocol_page(session, state, proto, query=""):
+    label, kind, note, _glyph = PROTOCOLS[proto]
+    all_accounts = accounts_of(state, proto)
+    wanted = (query or "").strip().lower()
+    shown = [a for a in all_accounts
+             if not wanted or wanted in a["name"].lower()
+             or wanted in manage._status_text(a).lower()]
+    limit_name = LIMIT_LABEL.get(proto, "IP limit")
+    password_field = ""
+    if proto in PASSWORD_PROTOS:
+        password_field = field(
+            "Password of your choice", "password", kind="password",
+            required=True,
+            hint="Shown once on the new account card."
+                 + (" No colon." if kind == "ssh" else ""),
+            attrs='autocomplete="new-password"')
+    else:
+        password_field = ('<div class="field"><span>UUID</span>'
+                          '<div class="muted">Generated securely by '
+                          'manage.py.</div></div>')
+    create = f"""<div class="card"><h2>Create account</h2>
+<p class="muted">Chosen username{'' if proto not in PASSWORD_PROTOS else ' and password'}; 0 quota or limit means unlimited.</p>
+<form method="post" action="/protocols/{e(proto)}/create">{csrf_field(session)}
+<div class="formgrid">
+{field('Username', 'name', required=True, hint='Lowercase letters, digits, - or _ (2–31 chars)', attrs='autocomplete="off" spellcheck="false"')}
+{password_field}
+{field('Days', 'days', '30', 'number', required=True, attrs='min="1" max="3650" step="1"')}
+{field('Quota (GB)', 'quota', '0', 'number', '0 = unlimited', attrs='min="0" max="100000" step="any"')}
+{field(limit_name, 'limit', '0', 'number', '0 = unlimited', attrs='min="0" max="1000" step="1"')}
+</div><button class="btn primary">Create {e(label)} account</button></form></div>"""
+    trial = f"""<div class="card"><h2>Trial account</h2>
+<p class="muted">Automatic trial name{'' if proto not in PASSWORD_PROTOS else ' and password'}, shown on the card.</p>
+<form method="post" action="/protocols/{e(proto)}/trial">{csrf_field(session)}
+<div class="formgrid">
+{field('Days', 'days', '1', 'number', required=True, attrs='min="1" max="3650" step="1"')}
+{field('Quota (GB)', 'quota', '0', 'number', '0 = unlimited', attrs='min="0" max="100000" step="any"')}
+{field(limit_name, 'limit', '0', 'number', '0 = unlimited', attrs='min="0" max="1000" step="1"')}
+</div><button class="btn">Create trial</button></form>
+<hr style="border:0;border-top:1px solid rgba(148,170,220,.12);margin:18px 0">
+<div class="actions">
+<a class="btn" href="/online?proto={e(proto)}">Check login</a>
+<form method="post" action="/protocols/{e(proto)}/refresh">{csrf_field(session)}
+<button class="btn">Refresh usage</button></form>
+<a class="btn" href="/expired">Expired</a></div></div>"""
+    extra = ""
+    if proto == "dnstt":
+        info = state.get("dnstt", {})
+        extra = f"""<div class="flash {'ok' if info.get('enabled') else 'warn'}">
+{'DNSTT is enabled for ' + e(info.get('domain')) + '.' if info.get('enabled') else 'DNSTT is not enabled yet. SSH accounts can be prepared now, but the DNS tunnel needs setup and its A/NS records.'}
+ <a href="/dnstt">DNSTT status &amp; setup</a></div>"""
+    if proto == "openvpn":
+        url = manage.download_url(state)
+        links = (copy_block("OpenVPN UDP profile", url + "client-udp.ovpn",
+                            "ovpn-udp", url + "client-udp.ovpn")
+                 + copy_block("OpenVPN TCP profile", url + "client-tcp.ovpn",
+                              "ovpn-tcp", url + "client-tcp.ovpn")
+                 if url else '<p class="muted">No download token yet.</p>')
+        extra = f"""<div class="card section"><div class="cardhead"><div>
+<h2>Client files</h2><div class="muted">Shared profiles; each customer
+signs in with their own SSH username and password.</div></div>
+<form method="post" action="/protocols/openvpn/files">{csrf_field(session)}
+<button class="btn">Repair files</button></form></div>{links}</div>"""
+    rows = []
+    for acct in shown:
+        rows.append(f"""<tr data-search="{e(acct['name'] + ' ' + manage._status_text(acct))}">
+<td><a class="name" href="{e(account_url(proto, acct['name']))}">{e(acct['name'])}</a>
+<div class="sub">{e(limit_name)}: {e(acct.get('ip_limit') or 'unlimited')}</div></td>
+<td>{quota_html(acct, compact=True)}</td>
+<td>{e(acct.get('expiry'))}<div class="sub">{e(manage._expiry_text(acct).split('  ', 1)[-1])}</div></td>
+<td>{status_pill(acct)}</td>
+<td><a class="btn" href="{e(account_url(proto, acct['name']))}">Open</a></td></tr>""")
+    table = (f"""<div class="tablewrap"><table><thead><tr><th>Account</th>
+<th>Quota</th><th>Expires</th><th>Status</th><th></th></tr></thead>
+<tbody>{''.join(rows)}</tbody></table></div>""" if rows else
+             '<div class="card empty">No accounts match.</div>')
+    body = f"""{extra}<div class="grid cols2">{create}{trial}</div>
+<div class="cardhead section"><div><h2>{e(label)} accounts · {len(all_accounts)}</h2>
+<div class="muted">{'Shared SSH accounts, shown through the ' + e(label) + ' card.' if proto in ('dnstt', 'openvpn') else e(note)}</div></div>
+<form class="search" method="get" action="/protocols/{e(proto)}">
+<input name="q" value="{e(query)}" placeholder="Search accounts" data-live-search
+ aria-label="Search accounts"><button class="btn">Search</button></form></div>
+{table}"""
+    return page(session, label, body, proto, state, eyebrow="Protocol",
+                lede=note)
+
+
+def _detail_pairs_and_links(state, proto, acct, once_password):
+    domain = state.get("domain", "")
+    pairs = [("Username", acct["name"])]
+    links, notes = [], []
+    if proto in ("ssh", "openvpn", "dnstt"):
+        pairs.append(("Password", once_password
+                      or "not stored — shown once at creation"))
+    if proto == "dnstt":
+        info = state.get("dnstt", {})
+        pairs += [("Nameserver", info.get("domain") or "not set up yet"),
+                  ("Public key", manage._dnstt_pubkey() or "not set up yet"),
+                  ("Transport", "DNSTT · DNS TXT · UDP 53"),
+                  ("DNS resolver", "carrier DNS, or a public resolver"),
+                  ("Upstream", "Dropbear 127.0.0.1:143"),
+                  ("Account", "SSH — same login works on SSH/OpenVPN")]
+        if info.get("domain"):
+            links = [("Nameserver (for the app)", info["domain"], None),
+                     ("Public key", manage._dnstt_pubkey() or "", None)]
+        notes.append("Put the nameserver in the app, not the tns. record name.")
+        if not info.get("enabled"):
+            notes.append("DNSTT is not enabled on this server yet; use "
+                         "DNSTT setup. The SSH account itself already works.")
+    elif proto in ("ssh", "openvpn"):
+        pairs += [("Domain", domain),
+                  ("IPv4", manage.server_ipv4() or "—"),
+                  ("OpenSSH", "22 / 2222 / 2223"),
+                  ("Dropbear", "109 / 143"),
+                  ("SSH-SSL", "445 / 777 (stunnel)"),
+                  ("SSH-WS TLS", "443 / 8443 / 2096 / 2087"),
+                  ("SSH-WS plain", "80 / 8080 / 8880"),
+                  ("WS path", "/ssh-ws (real WebSocket framing)"),
+                  ("Any payload", "YES — any method/path/Host, any blocks"),
+                  ("Host / SNI", f"{domain} (or any value, payload mode)"),
+                  ("OpenVPN", "TCP + UDP 1194 · WS path /ovpn-ws"),
+                  ("UDP gateway", "127.0.0.1:7100 / 7200 / 7300 (in tunnel)"),
+                  ("SOCKS5", "1080 (same username/password)")]
+        url = manage.download_url(state)
+        if url:
+            links = [("OpenVPN client files", url, url),
+                     ("OpenVPN UDP profile", url + "client-udp.ovpn",
+                      url + "client-udp.ovpn"),
+                     ("OpenVPN TCP profile", url + "client-tcp.ovpn",
+                      url + "client-tcp.ovpn")]
+        notes += [f"Example payload: GET / HTTP/1.1[crlf]Host: {domain}"
+                  "[crlf]Upgrade: websocket[crlf][crlf]",
+                  "Reserved first paths: /vmess /vless /trojan /ss "
+                  "/ssh-ws /ovpn-ws.",
+                  "Quota counts SSH traffic only; OpenVPN/SOCKS5 excluded."]
+    elif proto == "hysteria":
+        pairs += [("Password", acct["secret"]),
+                  ("Auth (apps)", f"{acct['name']}:{acct['secret']}"),
+                  ("Domain", domain), ("IPv4", manage.server_ipv4() or "—"),
+                  ("UDP 53", "DNS port, through the multiplexer"),
+                  ("UDP 443", "direct"), ("Hopping", "443,20000-30000"),
+                  ("SNI", f"{domain} (default; any value accepted)"),
+                  ("Allow insecure", "ON (insecure=1)")]
+        links = [(label, link, None)
+                 for label, link in manage.links_for(state, acct)]
+        notes += ["Apps with one Authentication Password field need "
+                  "username:password, not the password alone.",
+                  "Insecure means no certificate verification, so a man in "
+                  "the middle could impersonate this server.",
+                  "The limit counts devices, not IPs. Account changes "
+                  "restart Hysteria briefly."]
+    else:
+        spec = manage.PROTOCOLS[proto]
+        pairs += [("Domain", domain),
+                  ("UUID" if proto in ("vmess", "vless") else "Password",
+                   acct["secret"])]
+        if proto == "vmess":
+            pairs.append(("AlterId", "0"))
+        if proto == "shadowsocks":
+            pairs += [("Method", manage.SS_METHOD),
+                      ("Direct", "8388 TCP + UDP")]
+        pairs += [("Network", "WebSocket"
+                   + (" + gRPC" if spec["grpc_service"] else "")),
+                  ("WS path", spec["path"])]
+        if spec["grpc_service"]:
+            pairs.append(("gRPC", f"2053 · service {spec['grpc_service']}"))
+        pairs += [("TLS ports", "443 / 8443 / 2096 / 2087"),
+                  ("Plain ports", "80 / 8080 / 8880"),
+                  ("Host / SNI", domain)]
+        links = [(label, link, None)
+                 for label, link in manage.links_for(state, acct)]
+        notes.append("WS links also answer on the other TLS/plain ports "
+                     "above — change only the port.")
+        if proto == "shadowsocks":
+            notes.append("WS links need a client that speaks Shadowsocks "
+                         "over WebSocket; 8388 works everywhere.")
+    return pairs, links, notes
+
+
+def account_page(session, state, proto, acct):
+    label, kind, _note, _glyph = PROTOCOLS[proto]
+    name = acct["name"]
+    # Shown once means once: popped from the in-memory session here, never
+    # written to state, a cookie or a log.
+    once = session.get("once", {}).pop(f"{proto}/{name}", None)
+    once_password = once.get("password") if once else None
+    pairs, links, notes = _detail_pairs_and_links(state, proto, acct,
+                                                  once_password)
+    limit_name = LIMIT_LABEL.get(proto, "IP limit")
+    pairs += [(limit_name, acct.get("ip_limit") or "unlimited"),
+              ("Expires", manage._expiry_text(acct)),
+              ("Status", manage._status_text(acct))]
+    created = ""
+    if once:
+        created = f"""<div class="card once" style="margin-bottom:16px">
+<h2>{'Trial account' if once.get('trial') else 'Account'} created</h2>
+<p class="muted">{'Copy the password now — SSH passwords are not stored and this is the only time the panel shows it.' if kind == 'ssh' else 'The full card and copyable links are below.'}</p>
+{copy_block('Username', name, 'once-user')}
+{copy_block('Password', once_password, 'once-password') if once_password else ''}
+</div>"""
+    copy_html = "".join(copy_block(text, value, f"link-{i}", href)
+                        for i, (text, value, href) in enumerate(links) if value)
+    base = account_url(proto, name)
+    if acct.get("disabled"):
+        lock_actions = f"""
+<form method="post" action="{e(base)}/unlock">{csrf_field(session)}
+<button class="btn primary">Unlock</button></form>
+<form method="post" action="{e(base)}/unlock-reset">{csrf_field(session)}
+<button class="btn">Unlock + reset usage</button></form>"""
+    else:
+        lock_actions = f"""
+<form method="post" action="{e(base)}/lock" data-confirm="Lock this account? Live sessions drop now.">
+{csrf_field(session)}<button class="btn">Lock</button></form>"""
+    kick_note = ("Xray has no per-user kick, so this restarts Xray and drops "
+                 "every Xray connection briefly."
+                 if kind in manage.PROTOCOLS else
+                 "Drops this account's live connections where the daemon "
+                 "allows it.")
+    body = f"""{created}<div class="split">
+<div>
+ <div class="card"><div class="cardhead"><div><div class="label">{e(label)} account</div>
+ <h2>{e(name)}</h2></div>{status_pill(acct)}</div>
+ {quota_html(acct)}<div style="margin-top:14px">{kv_rows(pairs)}</div>
+ {''.join(f'<p class="muted">{e(n)}</p>' for n in notes)}</div>
+ {f'<div class="card section"><h2>Copy links &amp; files</h2>{copy_html}</div>' if copy_html else ''}
+</div>
+<div class="grid">
+ <div class="card"><h2>Usage &amp; sessions</h2>
+ <p class="muted">Refresh samples the same locked accounting the timers
+ use, so nothing counts twice.</p><div class="actions">
+ <form method="post" action="{e(base)}/refresh">{csrf_field(session)}
+ <button class="btn primary">Refresh usage</button></form>
+ <a class="btn" href="/online?proto={e(proto)}">Check login</a></div></div>
+ <div class="card"><h2>Renew</h2>
+ <p class="muted">Renewing early keeps days already paid for.</p>
+ <form method="post" action="{e(base)}/renew">{csrf_field(session)}
+ {field('Add days', 'days', '30', 'number', required=True, attrs='min="1" max="3650" step="1"')}
+ <label class="check"><input type="checkbox" name="reset_usage" value="1">
+ Reset usage too</label><button class="btn primary">Renew</button></form></div>
+ <div class="card"><h2>Quota &amp; limit</h2>
+ <p class="muted">0 means unlimited. Raising a quota above usage brings a
+ quota-disabled account back by itself.</p>
+ <form method="post" action="{e(base)}/limits">{csrf_field(session)}
+ {field('Quota (GB)', 'quota', manage._gb_total(acct.get('quota_bytes', 0)), 'number', attrs='min="0" max="100000" step="any"')}
+ {field(limit_name, 'limit', acct.get('ip_limit', 0), 'number', attrs='min="0" max="1000" step="1"')}
+ <button class="btn primary">Save limits</button></form></div>
+ <div class="card"><h2>Account control</h2><p class="muted">{e(kick_note)}</p>
+ <div class="actions">{lock_actions}
+ <form method="post" action="{e(base)}/kick" data-confirm="Kick live connections now?">
+ {csrf_field(session)}<button class="btn">Kick</button></form>
+ <a class="btn danger" href="{e(base)}/delete">Delete</a></div></div>
+ <a class="btn ghost" href="/protocols/{e(proto)}">← All {e(label)} accounts</a>
+</div></div>"""
+    return page(session, name, body, proto, state, eyebrow=label)
+
+
+def delete_page(session, state, proto, acct):
+    label, kind, _n, _g = PROTOCOLS[proto]
+    shared = ("<p>This is an SSH account — SSH, DNSTT and OpenVPN all lose "
+              "it.</p>" if kind == "ssh" else "")
+    body = f"""<div class="card" style="max-width:620px">
+<h2>Delete {e(label)} account {e(acct['name'])}?</h2>{shared}
+<p class="muted">Expires {e(acct.get('expiry'))} · {e(manage._quota_compact(acct))}.
+This cannot be undone.</p><div class="actions">
+<form method="post" action="{e(account_url(proto, acct['name']))}/delete">
+{csrf_field(session)}<button class="btn danger">Yes, delete</button></form>
+<a class="btn" href="{e(account_url(proto, acct['name']))}">Cancel</a>
+</div></div>"""
+    return page(session, "Delete account", body, proto, state,
+                eyebrow=label)
+
+
+def online_page(session, state, proto=None):
+    kind = PROTOCOLS[proto][1] if proto in PROTOCOLS else None
+    _result, text = capture(manage.online, state, kind)
+    lines = [line for line in text.splitlines() if line.strip()]
+    tabs = "".join(
+        f'<a class="btn{" primary" if proto == key else ""}" '
+        f'href="/online?proto={e(key)}">{e(spec[0])}</a>'
+        for key, spec in PROTOCOLS.items())
+    rows = "".join(f'<div class="service"><span class="dot green"></span>'
+                   f'<span>{e(line)}</span></div>' for line in lines)
+    note = ("<p class=\"muted\">DNSTT lands on Dropbear, so these are the "
+            "SSH sessions it shares.</p>" if proto == "dnstt" else "")
+    body = f"""<div class="actions" style="margin-bottom:16px">
+<a class="btn{' primary' if not proto else ''}" href="/online">All</a>{tabs}</div>
+<div class="card"><div class="cardhead"><div><h2>Connected now</h2>
+<div class="muted">Xray IPs come from its stats/access log; Hysteria reports
+devices, not IPs.</div></div><a class="btn" href="/online{'?proto=' + e(proto) if proto else ''}">Refresh</a></div>
+{note}<div class="grid">{rows or '<div class="empty">Nobody online.</div>'}</div></div>"""
+    return page(session, "Online now", body, "online", state)
+
+
+def expired_page(session, state):
+    today = datetime.date.today()
+    pools = ([("ssh", a) for a in state["ssh"]]
+             + [(a["protocol"], a) for a in state["xray"]]
+             + [("hysteria", a) for a in state.get("hysteria", [])])
+    rows = []
+    for proto, acct in pools:
+        try:
+            days = (datetime.date.fromisoformat(acct["expiry"]) - today).days
+        except (KeyError, ValueError):
+            continue
+        if days > 3:
+            continue
+        rows.append(f"""<tr><td><span class="pill {'bad' if days < 0 else 'dim'}">
+{'EXPIRED' if days < 0 else 'SOON'}</span></td>
+<td>{e(PROTOCOLS[proto][0])}</td>
+<td><a class="name" href="{e(account_url(proto, acct['name']))}">{e(acct['name'])}</a></td>
+<td>{e(acct['expiry'])}<div class="sub">{e(manage._expiry_text(acct).split('  ', 1)[-1])}</div></td>
+<td>{quota_html(acct, compact=True)}</td></tr>""")
+    table = (f"""<div class="tablewrap"><table><thead><tr><th></th>
+<th>Protocol</th><th>Account</th><th>Expires</th><th>Quota</th></tr></thead>
+<tbody>{''.join(rows)}</tbody></table></div>""" if rows else
+             '<div class="card empty">Nothing expired, nothing expiring '
+             'within 3 days.</div>')
+    body = f"""{table}<div class="card section"><h2>Remove expired accounts</h2>
+<p class="muted">The same prune the timer runs: expired only, never accounts
+merely expiring soon.</p>
+<form method="post" action="/expired/prune"
+ data-confirm="Remove every expired account now?">{csrf_field(session)}
+<button class="btn danger">Prune expired</button></form></div>"""
+    return page(session, "Expired & expiring", body, "expired", state)
+
+
+def banner_page(session, state):
+    enabled, text = manage.read_banner()
+    body = f"""<div class="split"><div class="card">
+<div class="cardhead"><div><h2>SSH banner message</h2>
+<div class="muted">Shown by SSH apps when a user connects. HTML is the point:
+&lt;br&gt;, &lt;font color&gt;, &lt;b&gt; and &lt;i&gt; — manage.py refuses
+scripts, images and event handlers.</div></div>
+<span class="pill {'good' if enabled else 'dim'}">{'ENABLED' if enabled else 'DISABLED'}</span></div>
+<form method="post" action="/banner/set">{csrf_field(session)}
+<label class="field"><span>Banner HTML (4096 bytes max)</span>
+<textarea name="text" spellcheck="false">{e(text)}</textarea></label>
+<button class="btn primary">Save banner</button></form></div>
+<div class="grid"><div class="card"><h2>Plain preview</h2>
+<p class="muted">Colours show in tunnel apps; OpenSSH gets this text.</p>
+<pre>{e(manage.banner_plain(text).rstrip())}</pre></div>
+<div class="card"><h2>Banner control</h2><div class="actions">
+<form method="post" action="/banner/reset"
+ data-confirm="Reset to the vps-autoscript default banner?">{csrf_field(session)}
+<button class="btn">Reset to default</button></form>
+<form method="post" action="/banner/{'disable' if enabled else 'enable'}">
+{csrf_field(session)}<button class="btn">{'Disable' if enabled else 'Enable'}</button>
+</form></div><p class="muted">Disabling keeps the text; enabling restores it.</p>
+</div></div></div>"""
+    return page(session, "Banner", body, "banner", state)
+
+
+def dnstt_page(session, state):
+    info = state.get("dnstt", {})
+    enabled = bool(info.get("enabled"))
+    domain = info.get("domain") or f"t.{state['domain']}"
+    tns = info.get("tns") or f"tns.{state['domain']}"
+    ip = manage._mux_ipv4()
+    if not ip or ip == "0.0.0.0":
+        ip = manage.server_ipv4() or "this server IPv4"
+    _result, status = capture(manage.dnstt, state, "status")
+    controls = ""
+    if enabled:
+        controls = f"""<form method="post" action="/dnstt/restart">{csrf_field(session)}
+<button class="btn">Restart DNSTT + UDP53</button></form>
+<form method="post" action="/dnstt/disable"
+ data-confirm="Disable DNSTT? Hysteria on UDP 53 keeps working and the key is kept.">
+{csrf_field(session)}<button class="btn danger">Disable</button></form>"""
+    body = f"""<div class="split"><div class="grid">
+<div class="card"><div class="cardhead"><div><h2>DNSTT status</h2>
+<div class="muted">DNS TXT tunnel behind the UDP 53 multiplexer, upstream
+Dropbear 127.0.0.1:143.</div></div>
+<span class="pill {'good' if enabled else 'dim'}">{'ENABLED' if enabled else 'NOT ENABLED'}</span></div>
+{kv_rows([('Nameserver (for the app)', domain),
+          ('Nameserver name', tns),
+          ('Public key', manage._dnstt_pubkey() or 'not set up yet'),
+          ('Accounts', 'ordinary SSH accounts')])}
+{copy_block('Nameserver', domain, 'dnstt-ns')}
+{copy_block('Public key', manage._dnstt_pubkey(), 'dnstt-key') if manage._dnstt_pubkey() else ''}
+<div class="actions" style="margin-top:15px">{controls}
+<a class="btn" href="/protocols/dnstt">DNSTT accounts</a></div></div>
+<div class="card"><h2>manage.py status</h2><pre>{e(status.strip())}</pre></div>
+</div><div class="grid">
+<div class="card"><h2>{'Reconfigure' if enabled else 'Setup'} DNSTT</h2>
+<p class="muted">An existing key is kept, so the public key clients hold does
+not change.</p>
+<form method="post" action="/dnstt/setup">{csrf_field(session)}
+{field('Delegated domain', 'ns', domain, required=True, attrs='spellcheck="false"')}
+{field('Nameserver name', 'tns', tns, required=True, attrs='spellcheck="false"')}
+<button class="btn primary">{'Reconfigure' if enabled else 'Setup DNSTT'}</button>
+</form></div>
+<div class="card"><h2>DNS records to add</h2>
+{copy_block('A record', f'A  {tns}  ->  {ip}', 'dnstt-a')}
+{copy_block('NS record', f'NS  {domain}  ->  {tns}', 'dnstt-nsrec')}
+<p class="muted">Grey-cloud / DNS-only if your provider has a proxy toggle.
+No AAAA for either name, and nothing else under {e(domain)}. It answers
+nothing until these records exist and have propagated.</p></div>
+</div></div>"""
+    return page(session, "DNSTT setup", body, "dnstt-setup", state)
+
+
+def system_page(session, state):
+    states = manage._service_states(state)
+    _r, services_text = capture(manage.service_status)
+    _r, ports_text = capture(manage.ports_report)
+    _r, info_text = capture(manage.system_info, state)
+    services = "".join(
+        f'<div class="service"><span class="dot {e(v or "")}"></span>{e(k)}</div>'
+        for k, v in states.items())
+    body = f"""<div class="card"><div class="cardhead"><div><h2>Services</h2>
+<div class="muted">Functional checks: units active and key ports listening.</div>
+</div><form method="post" action="/system/restart"
+ data-confirm="Restart the tunnel services? Live connections drop briefly.">
+{csrf_field(session)}<button class="btn danger">Restart services</button>
+</form></div><div class="services">{services}</div></div>
+<div class="grid cols2 section">
+<div class="card"><h2>System information</h2><pre>{e(info_text.strip())}</pre></div>
+<div class="card"><h2>Units</h2><pre>{e(services_text.strip())}</pre></div></div>
+<div class="card section"><h2>Ports</h2><pre>{e(ports_text.strip())}</pre></div>"""
+    return page(session, "System", body, "system", state)
+
+
+def backup_page(session, state):
+    directory = manage.backup_dir()
+    try:
+        files = sorted((n for n in os.listdir(directory)
+                        if n.startswith("vps-autoscript-backup-")
+                        and n.endswith(".json")), reverse=True)
+    except OSError:
+        files = []
+    listing = "".join(f'<div class="kv"><span>{e(name)}</span><strong>'
+                      f'{e(manage.format_bytes(os.path.getsize(os.path.join(directory, name))))}'
+                      f'</strong></div>' for name in files[:10]
+                      if os.path.isfile(os.path.join(directory, name)))
+    body = f"""<div class="grid cols2">
+<div class="card"><h2>Download a backup</h2>
+<p class="muted">A fresh 0600 backup from manage.py, streamed to you and
+deleted from its temporary path. It holds every account secret, SSH password
+hashes, the download token and DNSTT keys — treat the file like the server
+itself. It does not hold the TLS certificate, OpenVPN PKI or this panel's
+login.</p>
+<form method="post" action="/backup/download">{csrf_field(session)}
+<button class="btn primary">Create &amp; download</button></form></div>
+<div class="card"><h2>Backup on the server</h2>
+<p class="muted">The dated, rotated backup the timer makes, in
+{e(directory)} (newest 7 kept, rclone copy when configured).</p>
+<form method="post" action="/backup/create">{csrf_field(session)}
+<button class="btn">Back up now</button></form>
+<div style="margin-top:14px">{listing or '<p class="muted">No server backups yet.</p>'}</div>
+</div></div>"""
+    return page(session, "Backup", body, "backup", state)
+
+
+def settings_page(session, state):
+    data = _read_auth() or {}
+    body = f"""<div class="grid cols2">
+<div class="card"><h2>Panel login</h2>
+<p class="muted">Your current password is required. Leave the new password
+blank to change only the username. Every other panel session is logged out.</p>
+<form method="post" action="/settings">{csrf_field(session)}
+{field('Username', 'username', data.get('username', ''), required=True, attrs='autocomplete="username"')}
+{field('Current password', 'current_password', kind='password', required=True, attrs='autocomplete="current-password"')}
+{field('New password', 'new_password', kind='password', hint='At least 10 characters; blank keeps the current one', attrs='autocomplete="new-password"')}
+{field('Repeat new password', 'confirm_password', kind='password', attrs='autocomplete="new-password"')}
+<button class="btn primary">Save login</button></form></div>
+<div class="card"><h2>This panel</h2>{kv_rows([
+    ('URL', panel_url(state.get('domain', ''))),
+    ('Port', PANEL_PORT), ('Credential file', AUTH_PATH),
+    ('Password storage', 'scrypt hash only, mode 0600'),
+    ('Sessions', 'server-side; 2h idle, 12h maximum'),
+    ('Login limit', f'{LOGIN_FAILURES} failures per IP / 15 minutes'),
+    ('TLS', 'off (loopback test mode)' if NO_TLS else f"{manage.TLS_DIR}/fullchain.pem")])}
+<p class="muted">There is no default password and no password recovery in
+the browser. Locked out? Run <code>web_panel.py set-password</code> on the
+server.</p></div></div>"""
+    return page(session, "Settings", body, "settings", state)
+
+
+# --------------------------------------------------------------------------
+# Mutations. Every one reloads state and calls manage.py; nothing here edits
+# state.json, a daemon config or a system user directly.
+# --------------------------------------------------------------------------
+
+def create_account(proto, name, days, quota, limit, password):
+    state = manage.load_state()
+    kind = PROTOCOLS[proto][1]
+    if kind == "ssh":
+        acct = quiet(manage.add_ssh, state, name, days, password, limit,
+                     presentation="dnstt" if proto == "dnstt" else "ssh",
+                     quota_gb=quota)
+    elif kind == "hysteria":
+        acct = quiet(manage.add_hysteria, state, name, days, quota, limit,
+                     password=password)
+    else:
+        acct = quiet(manage.add_xray, state, kind, name, days, quota, limit,
+                     password=password or None)
+    return acct
+
+
+def trial_account(proto, days, quota, limit):
+    """The Telegram panel's trial, for the same reason: manage.trial prints
+    a generated SSH password on a card and stores it nowhere, so a panel
+    that needs to show it once must generate it and hand it to manage.py's
+    own add function. Name shape and account logic are unchanged."""
+    state = manage.load_state()
+    existing = {a["name"] for a in accounts_of(state, proto)}
+    for _ in range(50):
+        name = "trial-" + secrets.token_hex(3)
+        if name not in existing:
+            break
+    else:
+        raise manage.ManageError("could not find a free trial name")
+    password = None
+    if proto in PASSWORD_PROTOS:
+        alphabet = string.ascii_letters + string.digits
+        password = "".join(secrets.choice(alphabet) for _ in range(12))
+    return create_account(proto, name, days, quota, limit, password), password
+
+
+class PanelHandler(BaseHTTPRequestHandler):
+    server_version = "vps-autoscript"
+    sys_version = ""
+    protocol_version = "HTTP/1.1"
+    timeout = 30
+
+    # -- plumbing ---------------------------------------------------------
+    def log_message(self, fmt, *args):
+        # Path only, never the query string: a search term is harmless
+        # today, and logs should not have to care.
+        sys.stderr.write(f"{self.client_address[0]} {self.command} "
+                         f"{urllib.parse.urlsplit(self.path).path}\n")
+
+    @property
+    def tls(self):
+        return bool(getattr(self.server, "tls", False))
+
+    def _headers(self, status, content_type="text/html; charset=utf-8",
+                 length=0, extra=()):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; style-src 'unsafe-inline'; "
+                         "script-src 'unsafe-inline'; img-src data:; "
+                         "base-uri 'none'; form-action 'self'; "
+                         "frame-ancestors 'none'")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("Permissions-Policy",
+                         "camera=(), microphone=(), geolocation=(), payment=()")
+        if self.tls:
+            self.send_header("Strict-Transport-Security",
+                             "max-age=31536000")
+        for key, value in extra:
+            self.send_header(key, value)
+        self.end_headers()
+
+    def send_html(self, text, status=200, extra=()):
+        body = text.encode("utf-8")
+        self._headers(status, length=len(body), extra=extra)
+        self.wfile.write(body)
+
+    def redirect(self, location, extra=()):
+        self._headers(303, length=0,
+                      extra=(("Location", location),) + tuple(extra))
+
+    def cookie_header(self, token, clear=False):
+        bits = [f"{COOKIE}={'' if clear else token}", "Path=/", "HttpOnly",
+                "SameSite=Strict",
+                "Max-Age=0" if clear else f"Max-Age={SESSION_ABSOLUTE}"]
+        if self.tls:
+            bits.append("Secure")
+        return ("Set-Cookie", "; ".join(bits))
+
+    def current_session(self):
+        jar = http.cookies.SimpleCookie()
+        try:
+            jar.load(self.headers.get("Cookie", ""))
+        except http.cookies.CookieError:
+            return None, None
+        token = jar[COOKIE].value if COOKIE in jar else None
+        return token, SESSIONS.get(token)
+
+    @staticmethod
+    def flash(session, kind, text):
+        session.setdefault("flash", []).append((kind, text))
+
+    def read_form(self):
+        length = self.headers.get("Content-Length")
+        try:
+            length = int(length)
+        except (TypeError, ValueError):
+            raise ValueError("missing request body")
+        if length < 0 or length > BODY_LIMIT:
+            raise ValueError("request body too large")
+        kind = (self.headers.get("Content-Type") or "").split(";")[0].strip()
+        if kind != "application/x-www-form-urlencoded":
+            raise ValueError("forms only")
+        raw = self.rfile.read(length)
+        parsed = urllib.parse.parse_qs(raw.decode("utf-8", "replace"),
+                                       keep_blank_values=True)
+        return {key: values[0] for key, values in parsed.items()}
+
+    def check_csrf(self, session, form):
+        return bool(session and hmac.compare_digest(
+            str(form.get("csrf", "")), str(session.get("csrf", ""))))
+
+    def safe_back(self, default="/"):
+        referer = self.headers.get("Referer", "")
+        path = urllib.parse.urlsplit(referer).path
+        if path.startswith("/") and not path.startswith("//"):
+            query = urllib.parse.urlsplit(referer).query
+            return path + (f"?{query}" if query else "")
+        return default
+
+    # -- GET ----------------------------------------------------------------
+    def do_GET(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        query = {k: v[0] for k, v in
+                 urllib.parse.parse_qs(parsed.query).items()}
+        token, session = self.current_session()
+        try:
+            if path == "/login":
+                if session and session.get("username"):
+                    return self.redirect("/")
+                extra = ()
+                if not session:
+                    token, session = SESSIONS.create()
+                    extra = (self.cookie_header(token),)
+                return self.send_html(login_page(session), extra=extra)
+            if not session or not session.get("username"):
+                return self.redirect("/login")
+            state = manage.load_state()          # fresh, every request
+            parts = [urllib.parse.unquote(p) for p in path.split("/") if p]
+            if path == "/":
+                return self.send_html(dashboard_page(session, state))
+            if path == "/online":
+                proto = query.get("proto") if query.get("proto") in PROTOCOLS else None
+                return self.send_html(online_page(session, state, proto))
+            if path == "/expired":
+                return self.send_html(expired_page(session, state))
+            if path == "/banner":
+                return self.send_html(banner_page(session, state))
+            if path == "/dnstt":
+                return self.send_html(dnstt_page(session, state))
+            if path == "/system":
+                return self.send_html(system_page(session, state))
+            if path == "/backup":
+                return self.send_html(backup_page(session, state))
+            if path == "/settings":
+                return self.send_html(settings_page(session, state))
+            if len(parts) == 2 and parts[0] == "protocols" \
+                    and parts[1] in PROTOCOLS:
+                return self.send_html(protocol_page(
+                    session, state, parts[1], query.get("q", "")))
+            if len(parts) in (3, 4) and parts[0] == "accounts" \
+                    and parts[1] in PROTOCOLS:
+                proto, name = parts[1], parts[2]
+                acct = manage.find_account(state, PROTOCOLS[proto][1], name)
+                if len(parts) == 3:
+                    return self.send_html(account_page(session, state, proto,
+                                                       acct))
+                if parts[3] == "delete":
+                    return self.send_html(delete_page(session, state, proto,
+                                                      acct))
+            return self.send_html(page(
+                session, "Not found",
+                '<div class="card empty">No such page. '
+                '<a href="/">Dashboard</a></div>', "", state), status=404)
+        except manage.ManageError as exc:
+            if session and session.get("username"):
+                # Rendered, not redirected: a missing state file would
+                # otherwise bounce between pages that all need it.
+                return self.send_html(page(
+                    session, "Something is missing",
+                    f'<div class="flash error">{e(exc)}</div>'
+                    '<a class="btn" href="/">Dashboard</a>', "", None),
+                    status=404)
+            return self.send_html(login_page(session or SESSIONS.create()[1],
+                                             str(exc)), status=500)
+        except Exception:
+            traceback.print_exc()
+            return self.send_html(
+                "<!doctype html><title>Error</title>"
+                "<p>The panel hit an internal error; see its journal.</p>",
+                status=500)
+
+    # -- POST ---------------------------------------------------------------
+    def do_POST(self):
+        path = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
+        token, session = self.current_session()
+        try:
+            form = self.read_form()
+        except ValueError as exc:
+            return self.send_html(f"<!doctype html><p>{e(exc)}</p>",
+                                  status=413 if "large" in str(exc) else 400)
+        if not self.check_csrf(session, form):
+            return self.send_html(
+                "<!doctype html><title>Forbidden</title><p>CSRF check "
+                "failed. Reload the page and try again.</p>", status=403)
+        try:
+            if path == "/login":
+                return self._login(token, session, form)
+            if not session.get("username"):
+                return self.redirect("/login")
+            if path == "/logout":
+                SESSIONS.drop(token)
+                return self.redirect("/login",
+                                     (self.cookie_header("", clear=True),))
+            return self._action(token, session, path, form)
+        except Exception as exc:
+            # ManageError is the expected voice here; a failed systemctl or
+            # a missing binary should also reach the operator as a sentence,
+            # with the traceback in the journal rather than the browser.
+            if not isinstance(exc, (manage.ManageError, ValueError)):
+                traceback.print_exc()
+            self.flash(session, "error", str(exc) or exc.__class__.__name__)
+            return self.redirect(self.safe_back())
+
+    def _login(self, token, session, form):
+        ip = self.client_address[0]
+        if LIMITER.blocked(ip):
+            return self.send_html(login_page(
+                session, "Too many failed logins from this address. "
+                         "Wait 15 minutes."), status=429)
+        if not is_configured():
+            return self.send_html(login_page(session), status=503)
+        username = (form.get("username") or "").strip()
+        if not check_credentials(username, form.get("password") or ""):
+            blocked = LIMITER.fail(ip)
+            return self.send_html(login_page(
+                session, "Too many failed logins from this address. "
+                         "Wait 15 minutes." if blocked else
+                         "Wrong username or password."),
+                status=429 if blocked else 401)
+        LIMITER.succeed(ip)
+        SESSIONS.drop(token)              # no session fixation
+        new_token, _new = SESSIONS.create(username)
+        return self.redirect("/", (self.cookie_header(new_token),))
+
+    def _refresh(self, session, kind):
+        try:
+            quiet(manage.refresh_usage, kind)
+            self.flash(session, "ok", "Usage refreshed.")
+        except Exception as exc:
+            # A dead daemon still leaves last known state worth showing.
+            self.flash(session, "warn",
+                       f"Usage could not be sampled ({exc}); showing the "
+                       "last recorded state.")
+
+    def _action(self, token, session, path, form):
+        parts = [urllib.parse.unquote(p) for p in path.split("/") if p]
+        if len(parts) == 3 and parts[0] == "protocols" \
+                and parts[1] in PROTOCOLS:
+            proto, action = parts[1], parts[2]
+            if action == "refresh":
+                self._refresh(session, PROTOCOLS[proto][1])
+                return self.redirect(f"/protocols/{proto}")
+            if action == "files" and proto == "openvpn":
+                quiet(manage.ensure_openvpn_client_files, manage.load_state())
+                self.flash(session, "ok", "OpenVPN client files repaired.")
+                return self.redirect("/protocols/openvpn")
+            days = number(form, "days", "days", low=1, high=3650)
+            quota = number(form, "quota", "quota", integer=False, low=0,
+                           high=100000, default=0)
+            limit = number(form, "limit", "limit", low=0, high=1000, default=0)
+            if action == "create":
+                password = form.get("password") or None
+                if proto in PASSWORD_PROTOS and not password:
+                    raise ValueError("choose a password for this account")
+                acct = create_account(proto, (form.get("name") or "").strip(),
+                                      days, quota, limit, password)
+                trial = False
+            elif action == "trial":
+                acct, password = trial_account(proto, days, quota, limit)
+                trial = True
+            else:
+                raise ValueError("no such action")
+            session.setdefault("once", {})[f"{proto}/{acct['name']}"] = {
+                "password": password, "trial": trial}
+            return self.redirect(account_url(proto, acct["name"]))
+
+        if len(parts) == 4 and parts[0] == "accounts" \
+                and parts[1] in PROTOCOLS:
+            proto, name, action = parts[1], parts[2], parts[3]
+            kind = PROTOCOLS[proto][1]
+            state = manage.load_state()
+            manage.find_account(state, kind, name)   # state-only, never guess
+            back = account_url(proto, name)
+            if action == "refresh":
+                self._refresh(session, kind)
+            elif action == "renew":
+                _acct, text = capture(
+                    manage.renew, state, kind, name,
+                    number(form, "days", "days", low=1, high=3650),
+                    reset_usage=form.get("reset_usage") == "1")
+                self.flash(session, "ok", f"Renewed {name}.")
+                for tone, line in notices(text):
+                    self.flash(session, tone, line)
+            elif action == "limits":
+                _acct, text = capture(
+                    manage.set_limits, state, kind, name,
+                    quota_gb=number(form, "quota", "quota", integer=False,
+                                    low=0, high=100000),
+                    ip_limit=number(form, "limit", "limit", low=0, high=1000))
+                self.flash(session, "ok", "Limits saved.")
+                for tone, line in notices(text):
+                    self.flash(session, tone, line)
+            elif action in ("unlock", "unlock-reset"):
+                reset = action == "unlock-reset"
+                _acct, text = capture(manage.unlock, state, kind, name,
+                                      reset_usage=reset)
+                self.flash(session, "ok", "Unlocked"
+                           + (" · usage reset." if reset else "."))
+                for tone, line in notices(text):
+                    self.flash(session, tone, line)
+            elif action == "lock":
+                quiet(manage.lock, state, kind, name)
+                self.flash(session, "ok", f"Locked {name}.")
+            elif action == "kick":
+                _r, text = capture(manage.kick, state, kind, name)
+                self.flash(session, "ok",
+                           " ".join(text.split()) or f"Kicked {name}.")
+            elif action == "delete":
+                quiet(manage.delete, state, kind, name)
+                self.flash(session, "ok",
+                           f"Deleted {PROTOCOLS[proto][0]} account {name}.")
+                return self.redirect(f"/protocols/{proto}")
+            else:
+                raise ValueError("no such action")
+            return self.redirect(back)
+
+        if path == "/expired/prune":
+            _r, text = capture(manage.prune, manage.load_state())
+            self.flash(session, "ok", " ".join(text.split())
+                       or "Nothing expired.")
+            return self.redirect("/expired")
+        if len(parts) == 2 and parts[0] == "banner" \
+                and parts[1] in ("set", "reset", "enable", "disable"):
+            quiet(manage.banner_action, parts[1],
+                  form.get("text") if parts[1] == "set" else None)
+            self.flash(session, "ok", {
+                "set": "Banner updated; new SSH connections see it at once.",
+                "reset": "Default banner restored.",
+                "enable": "Banner enabled.",
+                "disable": "Banner disabled. Text kept."}[parts[1]])
+            return self.redirect("/banner")
+        if len(parts) == 2 and parts[0] == "dnstt" \
+                and parts[1] in ("setup", "restart", "disable"):
+            state = manage.load_state()
+            if parts[1] == "setup":
+                quiet(manage.dnstt, state, "setup",
+                      ns=(form.get("ns") or "").strip() or None,
+                      tns=(form.get("tns") or "").strip() or None)
+                self.flash(session, "ok", "DNSTT is up. Add the A/NS "
+                           "records below, then use the nameserver and "
+                           "public key in the app.")
+            elif parts[1] == "restart":
+                quiet(manage.dnstt, state, "restart")
+                self.flash(session, "ok",
+                           "DNSTT and the UDP 53 multiplexer restarted.")
+            else:
+                quiet(manage.dnstt, state, "disable")
+                self.flash(session, "ok", "DNSTT disabled. Key kept; "
+                           "Hysteria on UDP 53 keeps working.")
+            return self.redirect("/dnstt")
+        if path == "/system/restart":
+            if manage.TEST_MODE:
+                _r, text = capture(manage.restart_services)
+                self.flash(session, "ok", " ".join(text.split())
+                           or "Services restarted.")
+            else:
+                # restart_services restarts this panel's own unit when it is
+                # active, so it cannot run before the response: answer
+                # first, restart a second later, and say plainly that the
+                # panel (and this in-memory session) goes with it.
+                def later():
+                    time.sleep(1)
+                    try:
+                        capture(manage.restart_services)
+                    except Exception:
+                        traceback.print_exc()
+                threading.Thread(target=later, daemon=True).start()
+                self.flash(session, "warn", "Restarting the services now, "
+                           "this panel included — give it a few seconds, "
+                           "then log in again.")
+            return self.redirect("/system")
+        if path == "/backup/create":
+            saved = quiet(manage.auto_backup, manage.load_state())
+            self.flash(session, "ok", f"Backup done: {saved}")
+            return self.redirect("/backup")
+        if path == "/backup/download":
+            return self._backup_download()
+        if path == "/settings":
+            return self._settings(token, session, form)
+        raise ValueError("no such action")
+
+    def _backup_download(self):
+        state = manage.load_state()
+        os.makedirs(manage.ETC_DIR, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=manage.ETC_DIR,
+                                   prefix=".web-panel-backup-",
+                                   suffix=".json")
+        os.close(fd)
+        try:
+            quiet(manage.backup, state, tmp)
+            with open(tmp, "rb") as fh:
+                body = fh.read()
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        filename = f"vps-autoscript-backup-{stamp}.json"
+        self._headers(200, "application/json", len(body), (
+            ("Content-Disposition", f'attachment; filename="{filename}"'),))
+        self.wfile.write(body)
+
+    def _settings(self, token, session, form):
+        data = _read_auth()
+        if data is None or not check_credentials(
+                data["username"], form.get("current_password") or ""):
+            raise ValueError("current password is wrong")
+        new_password = form.get("new_password") or ""
+        if new_password and new_password != (form.get("confirm_password")
+                                             or ""):
+            raise ValueError("new passwords do not match")
+        username = set_credentials(
+            form.get("username") or "",
+            new_password or form.get("current_password") or "")
+        SESSIONS.drop_others(token)
+        session["username"] = username
+        session["auth"] = _auth_fingerprint()
+        session["csrf"] = secrets.token_urlsafe(32)
+        self.flash(session, "ok", "Panel login saved. Other sessions were "
+                   "logged out.")
+        return self.redirect("/settings")
+
+    def do_PUT(self):
+        self._headers(405, length=0, extra=(("Allow", "GET, POST"),))
+
+    do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = do_PUT
+
+
+# --------------------------------------------------------------------------
+# Server and CLI
+# --------------------------------------------------------------------------
+
+class PanelServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        # A browser that hung up, or an oversized body we refused to read,
+        # is not a journal traceback.
+        if not isinstance(sys.exc_info()[1],
+                          (BrokenPipeError, ConnectionResetError)):
+            super().handle_error(request, client_address)
+
+
+def make_server(bind=None, port=None, no_tls=None):
+    bind = PANEL_BIND if bind is None else bind
+    port = PANEL_PORT if port is None else port
+    no_tls = NO_TLS if no_tls is None else no_tls
+    if no_tls and bind not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError("VPS_AUTOSCRIPT_PANEL_NO_TLS=1 is loopback only; "
+                         f"refusing plain HTTP on {bind}")
+    server = PanelServer((bind, port), PanelHandler)
+    server.tls = not no_tls
+    if not no_tls:
+        cert = f"{manage.TLS_DIR}/fullchain.pem"
+        key = f"{manage.TLS_DIR}/privkey.pem"
+        if not (os.path.isfile(cert) and os.path.isfile(key)):
+            server.server_close()
+            raise ValueError(f"TLS certificate missing ({cert} / {key}); "
+                             "rerun the installer or fix the certificate "
+                             "before starting the web panel")
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(cert, key)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+    return server
+
+
+def serve():
+    if not is_configured():
+        print("web panel is not set up: no login exists, and there is no "
+              "default password. Run: web_panel.py set-password",
+              file=sys.stderr)
+        return 1
+    try:
+        server = make_server()
+    except (ValueError, OSError, ssl.SSLError) as exc:
+        print(f"web panel cannot start: {exc}", file=sys.stderr)
+        return 1
+    scheme = "http" if NO_TLS else "https"
+    print(f"vps-autoscript web panel on {scheme}://{PANEL_BIND}:{PANEL_PORT}/",
+          flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+def _domain():
+    try:
+        return manage.load_state().get("domain") or ""
+    except Exception:
+        return ""
+
+
+def status():
+    data = _read_auth()
+    domain = _domain()
+    print(f"web panel: {'configured' if data else 'not configured'}")
+    if data:
+        print(f"username: {data['username']}")
+    print(f"url: {panel_url(domain) if domain else f'https://<domain>:{PANEL_PORT}/'}")
+    print(f"port: {PANEL_PORT}")
+    print(f"credentials: {AUTH_PATH}")
+    if not data:
+        print("set one up with: web_panel.py set-password "
+              "(there is no default password)")
+    return 0
+
+
+def set_password_cli(username=None):
+    if not username:
+        username = input("Panel username [admin]: ").strip() or "admin"
+    password = getpass.getpass("Panel password (10+ characters): ")
+    again = getpass.getpass("Repeat panel password: ")
+    if password != again:
+        print("passwords do not match; nothing saved", file=sys.stderr)
+        return 1
+    try:
+        saved = set_credentials(username, password)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    domain = _domain()
+    print(f"web panel login saved for {saved} ({AUTH_PATH}, scrypt, 0600)")
+    if domain:
+        print(panel_url(domain))
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="vps-autoscript admin web panel (HTTPS, manage.py "
+                    "accounts, no default password)")
+    sub = parser.add_subparsers(dest="command")
+    sub.add_parser("serve", help="serve the panel (the default)")
+    setup = sub.add_parser("set-password",
+                           help="set or replace the panel login")
+    setup.add_argument("--username",
+                       help="panel username (prompted, default admin)")
+    sub.add_parser("status", help="configured or not, and the URL")
+    sub.add_parser("clear-credentials",
+                   help="remove the panel login entirely")
+    args = parser.parse_args(argv)
+    if args.command == "set-password":
+        return set_password_cli(args.username)
+    if args.command == "status":
+        return status()
+    if args.command == "clear-credentials":
+        print("web panel credentials removed; the panel will refuse to "
+              "start until set-password is run again"
+              if clear_credentials() else
+              "web panel had no credentials to remove")
+        return 0
+    return serve()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
