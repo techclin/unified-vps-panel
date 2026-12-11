@@ -69,7 +69,7 @@ PAYLOAD_SHA256="3a06758ebbd6e164ed4297f4284a792bb660cb12c78337d850a7e2c802b8aeec
 # pin, so the install refuses web_panel.py until this is set to the real
 # sha256 of the web_panel.py in this repo. Update it in the same commit
 # as any web_panel.py change, like every other pin above.
-PANEL_SHA256="8a22aa8680ba7f40971267bb3db719775190c6c453a6ca61ce0f499659ff3456"
+PANEL_SHA256="b937b377e168c4f75f9efd2bcfbb2bf9517b9378449e57c134340a408ef83c3f"
 
 # Upstream tunnel daemons, pinned exactly. Hysteria2 v2.14.0 (MIT), the
 # plain linux-amd64 asset (not the AVX build, which older VPS CPUs cannot
