@@ -3,7 +3,9 @@
 
 Original code, Python standard library only: no framework, no CDN, no
 external font or script, and no static directory to mis-serve. Every page
-is rendered here with embedded CSS/JS, and every account or service action
+is rendered here; CSS/JS live in this file but are served once as
+content-hashed, gzipped, immutable assets (a phone should not download
+and parse them again on every tap), and every account or service action
 goes through manage.py, imported from this file's own directory exactly as
 telegram_bot.py does it. That is the whole design point: the terminal menu,
 the Telegram panel and this panel cannot disagree about what an account is,
@@ -42,6 +44,7 @@ import base64
 import contextlib
 import datetime
 import getpass
+import gzip
 import hashlib
 import hmac
 import html
@@ -826,23 +829,17 @@ def start_speedtest():
 CSS = """
 *{box-sizing:border-box}html{color-scheme:dark;scroll-behavior:smooth}
 :root{--bg:#05070d;--ink:#eef2ff;--mut:#98a5c2;--dim:#6d7a99;--line:rgba(159,178,230,.14);
---glass:linear-gradient(155deg,rgba(30,40,72,.72),rgba(12,17,34,.78) 55%,rgba(9,12,24,.86));
+--glass:linear-gradient(155deg,#1a2342,#0d1326 55%,#0a0e1d);
 --cyan:#22d3ee;--violet:#8b5cf6;--mint:#2ee6a8;--rose:#fb5e7e;--amber:#fbbf24;
---r:20px;--shadow:0 22px 55px rgba(0,0,0,.42),inset 0 1px 0 rgba(255,255,255,.07)}
+--r:20px;--shadow:0 6px 18px rgba(0,0,0,.32),inset 0 1px 0 rgba(255,255,255,.07)}
 body{margin:0;font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Inter,Helvetica,Arial,sans-serif;background:var(--bg);color:var(--ink);-webkit-font-smoothing:antialiased;overflow-x:hidden}
-body:before{content:"";position:fixed;inset:-22vmax;z-index:-2;pointer-events:none;background:
- radial-gradient(46vmax 34vmax at 12% 4%,rgba(0,199,255,.24),transparent 64%),
- radial-gradient(42vmax 36vmax at 90% 0%,rgba(124,58,237,.28),transparent 65%),
- radial-gradient(36vmax 30vmax at 72% 96%,rgba(0,201,167,.13),transparent 66%),
- radial-gradient(28vmax 24vmax at 4% 92%,rgba(219,39,119,.11),transparent 66%),
- linear-gradient(180deg,#080c18,#05070d 60%);animation:aurora 26s ease-in-out infinite alternate}
-body:after{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;opacity:.5;background:
- linear-gradient(rgba(148,178,255,.028) 1px,transparent 1px),
- linear-gradient(90deg,rgba(148,178,255,.028) 1px,transparent 1px);background-size:44px 44px;
- -webkit-mask-image:radial-gradient(90% 70% at 50% 0%,#000,transparent);mask-image:radial-gradient(90% 70% at 50% 0%,#000,transparent)}
-@keyframes aurora{from{transform:translate3d(-2%,-1%,0) rotate(0)}to{transform:translate3d(2%,2%,0) rotate(4deg)}}
+body:before{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;background:
+ radial-gradient(640px 420px at 10% -5%,rgba(0,199,255,.18),transparent 65%),
+ radial-gradient(600px 420px at 95% 0%,rgba(124,58,237,.2),transparent 65%),
+ radial-gradient(520px 380px at 75% 105%,rgba(0,201,167,.09),transparent 66%),
+ linear-gradient(180deg,#080c18,#05070d 60%)}
 @keyframes rise{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
-@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(46,230,168,.55)}70%{box-shadow:0 0 0 8px rgba(46,230,168,0)}100%{box-shadow:0 0 0 0 rgba(46,230,168,0)}}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.45}}
 @keyframes spin{to{transform:rotate(360deg)}}
 a{color:#67e8f9;text-decoration:none}a:hover{text-decoration:underline}
 ::selection{background:rgba(34,211,238,.35)}
@@ -851,8 +848,7 @@ a{color:#67e8f9;text-decoration:none}a:hover{text-decoration:underline}
 .shell{position:relative;display:grid;grid-template-columns:264px minmax(0,1fr);min-height:100vh}
 /* ---- sidebar / drawer ---- */
 .side{position:sticky;top:0;height:100vh;height:100dvh;padding:24px 16px 20px;overflow-y:auto;scrollbar-width:none;
- background:linear-gradient(180deg,rgba(13,18,36,.78),rgba(7,10,20,.86));border-right:1px solid var(--line);
- backdrop-filter:blur(22px) saturate(150%);-webkit-backdrop-filter:blur(22px) saturate(150%);z-index:40}
+ background:linear-gradient(180deg,#0d1224,#070a14);border-right:1px solid var(--line);-webkit-z-index:40}
 .side::-webkit-scrollbar{display:none}
 .brand{display:flex;gap:12px;align-items:center;padding:2px 6px 22px}
 .mark{position:relative;width:44px;height:44px;flex:none;border-radius:14px;display:grid;place-items:center;color:#fff;
@@ -876,7 +872,7 @@ a{color:#67e8f9;text-decoration:none}a:hover{text-decoration:underline}
 .scrim{display:none}.topbar{display:none}.tabbar{display:none}
 /* ---- layout / header ---- */
 .main{min-width:0;padding:32px clamp(16px,3.4vw,44px) 60px;max-width:1360px;width:100%;margin:0 auto}
-.main>*{animation:rise .5s cubic-bezier(.2,.8,.2,1) both}
+.main>*{animation:rise .32s ease-out both}
 .main>*:nth-child(2){animation-delay:.05s}.main>*:nth-child(3){animation-delay:.1s}
 .main>*:nth-child(4){animation-delay:.15s}.main>*:nth-child(n+5){animation-delay:.2s}
 .top{display:flex;justify-content:space-between;gap:18px;align-items:flex-start;margin-bottom:24px}
@@ -887,14 +883,12 @@ h1{font-size:clamp(28px,4.4vw,42px);line-height:1.05;margin:7px 0 7px;letter-spa
 h2{font-size:17.5px;margin:0 0 5px;letter-spacing:-.018em}h3{font-size:15px;margin:0}
 .lede,.muted{color:var(--mut)}.lede{margin:0;max-width:780px}
 .userbox{display:flex;gap:11px;align-items:center;white-space:nowrap;padding:7px 8px 7px 7px;border-radius:99px;
- background:rgba(16,22,42,.62);border:1px solid var(--line);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
-.avatar{width:36px;height:36px;border-radius:50%;display:grid;place-items:center;font-weight:850;color:#fff;
+ background:#111831;border:1px solid var(--line);-webkit-height:36px;border-radius:50%;display:grid;place-items:center;font-weight:850;color:#fff;
  background:linear-gradient(135deg,#0ea5b7,#7c3aed);box-shadow:0 6px 16px rgba(80,90,255,.4),inset 0 1px 0 rgba(255,255,255,.4)}
 .userbox .btn{border-radius:99px;padding:7px 13px}
 .grid{display:grid;gap:16px}.cols2{grid-template-columns:repeat(2,minmax(0,1fr))}.cols3{grid-template-columns:repeat(3,minmax(0,1fr))}.cols4{grid-template-columns:repeat(4,minmax(0,1fr))}
 .card{position:relative;background:var(--glass);border:1px solid var(--line);border-radius:var(--r);padding:20px;
- box-shadow:var(--shadow);backdrop-filter:blur(18px) saturate(140%);-webkit-backdrop-filter:blur(18px) saturate(140%)}
-.cardhead{display:flex;justify-content:space-between;gap:14px;align-items:flex-start;margin-bottom:15px;flex-wrap:wrap}
+ box-shadow:var(--shadow);-webkit-justify-content:space-between;gap:14px;align-items:flex-start;margin-bottom:15px;flex-wrap:wrap}
 .stat{font-size:31px;font-weight:860;letter-spacing:-.042em;line-height:1.08;font-variant-numeric:tabular-nums}
 .stat small{font-size:13px;color:var(--dim);letter-spacing:0;font-weight:650}
 .label{color:var(--dim);font-size:10.5px;font-weight:880;letter-spacing:.17em;text-transform:uppercase;margin-bottom:9px}
@@ -914,8 +908,7 @@ h2{font-size:17.5px;margin:0 0 5px;letter-spacing:-.018em}h3{font-size:15px;marg
 .hero-sub{color:#a9b7d8;font-size:13px;margin-top:3px;overflow-wrap:anywhere}
 .livedot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--mint);animation:pulse 2s infinite;vertical-align:1px}
 .hero-stats{display:flex;gap:10px;flex-wrap:wrap}
-.hero-stat{min-width:118px;padding:13px 17px;border-radius:16px;background:rgba(6,9,20,.46);border:1px solid rgba(180,200,255,.15);backdrop-filter:blur(10px)}
-.hero-stat b{display:block;font-size:25px;letter-spacing:-.035em;line-height:1.1;font-variant-numeric:tabular-nums}
+.hero-stat{min-width:118px;padding:13px 17px;border-radius:16px;background:rgba(6,9,20,.46);border:1px solid rgba(180,200,255,.15);font-size:25px;letter-spacing:-.035em;line-height:1.1;font-variant-numeric:tabular-nums}
 .hero-stat span{color:var(--mut);font-size:10.5px;font-weight:850;letter-spacing:.14em;text-transform:uppercase}
 .hero-stat a{color:inherit}.hero-stat a:hover{text-decoration:none}
 @property --p{syntax:"<number>";inherits:false;initial-value:0}
@@ -952,13 +945,13 @@ h2{font-size:17.5px;margin:0 0 5px;letter-spacing:-.018em}h3{font-size:15px;marg
  background:rgba(7,11,22,.52);border:1px solid rgba(159,178,230,.11);transition:border-color .18s,transform .18s}
 .service:hover{border-color:rgba(103,232,249,.3);transform:translateY(-1px)}
 .dot{width:9px;height:9px;border-radius:50%;background:#5c6882;flex:none}
-.dot.green{background:var(--mint);animation:pulse 2.4s infinite}
+.dot.green{background:var(--mint)}
 .dot.amber{background:var(--amber);box-shadow:0 0 12px rgba(251,191,36,.6)}
 .dot.red{background:#fb7185;box-shadow:0 0 12px rgba(251,113,133,.65)}
 .proto{display:block;color:inherit;overflow:hidden;transition:transform .2s cubic-bezier(.2,.8,.2,1),border-color .2s,box-shadow .2s}
 .proto:before{content:"";position:absolute;inset:0 0 auto;height:1px;background:linear-gradient(90deg,transparent,var(--ac,#22d3ee),transparent);opacity:.75}
 .proto:after{content:"";position:absolute;width:170px;height:170px;right:-80px;top:-95px;border-radius:50%;background:radial-gradient(circle,var(--ac,#22d3ee),transparent 68%);opacity:.16;pointer-events:none}
-.proto:hover{transform:translateY(-4px);text-decoration:none;border-color:rgba(180,200,255,.32);box-shadow:0 26px 55px rgba(0,0,0,.5)}
+.proto:hover{transform:translateY(-4px);text-decoration:none;border-color:rgba(180,200,255,.32);box-shadow:0 10px 24px rgba(0,0,0,.4)}
 .proto .tile{position:relative;z-index:1;width:48px;height:48px;border-radius:15px;display:grid;place-items:center;color:#fff;margin-bottom:14px;
  background:linear-gradient(135deg,var(--ac,#0891b2),var(--ac2,#6366f1));box-shadow:0 12px 26px rgba(0,0,0,.38),inset 0 1px 0 rgba(255,255,255,.42)}
 .proto .tile .ic{width:24px;height:24px}
@@ -994,8 +987,7 @@ textarea{min-height:300px;resize:vertical;font:13px/1.55 ui-monospace,SFMono-Reg
 .search{display:flex;gap:9px;min-width:min(360px,100%)}
 /* ---- toasts / flashes / modal ---- */
 .toasts{position:fixed;top:16px;right:16px;z-index:90;display:grid;gap:10px;width:min(390px,calc(100vw - 32px))}
-.flash{display:flex;gap:11px;align-items:flex-start;border-radius:16px;padding:14px 15px;margin-bottom:14px;border:1px solid;
- backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);box-shadow:0 20px 45px rgba(0,0,0,.45);overflow-wrap:anywhere}
+.flash{display:flex;gap:11px;align-items:flex-start;border-radius:16px;padding:14px 15px;margin-bottom:14px;border:1px solid;-webkit-box-shadow:0 8px 22px rgba(0,0,0,.4);overflow-wrap:anywhere}
 .toasts .flash{margin:0;animation:rise .4s cubic-bezier(.2,.8,.2,1) both}
 .flash .ic{margin-top:1px}.flash .grow{flex:1;min-width:0}
 .flash button{border:0;background:transparent;color:inherit;opacity:.65;cursor:pointer;font-size:17px;line-height:1;padding:2px}
@@ -1003,10 +995,9 @@ textarea{min-height:300px;resize:vertical;font:13px/1.55 ui-monospace,SFMono-Reg
 .flash.warn{background:rgba(46,34,4,.88);border-color:rgba(251,191,36,.42);color:#fde9b8}
 .flash.error{background:rgba(50,10,22,.9);border-color:rgba(251,113,133,.46);color:#fecdd3}
 .flash.gone{opacity:0;transform:translateY(-8px);transition:.3s}
-.modalwrap{position:fixed;inset:0;z-index:100;display:grid;place-items:center;padding:18px;background:rgba(3,5,11,.68);
- backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);animation:rise .2s both}
+.modalwrap{position:fixed;inset:0;z-index:100;display:grid;place-items:center;padding:18px;background:rgba(3,5,11,.68);-webkit-animation:rise .2s both}
 .modal{width:min(430px,100%);padding:26px;border-radius:24px;background:linear-gradient(160deg,rgba(34,45,82,.94),rgba(12,17,36,.97));
- border:1px solid rgba(180,200,255,.2);box-shadow:0 40px 90px rgba(0,0,0,.65),inset 0 1px 0 rgba(255,255,255,.1)}
+ border:1px solid rgba(180,200,255,.2);box-shadow:0 14px 36px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.1)}
 .modal .tile{width:52px;height:52px;border-radius:16px;display:grid;place-items:center;color:#fda4af;margin-bottom:15px;
  background:rgba(244,63,94,.14);border:1px solid rgba(251,113,133,.35)}
 .modal .tile .ic{width:26px;height:26px}
@@ -1072,7 +1063,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:rgba(4,7,15,.78);bord
 .gauge-wrap{text-align:center}.gauge-wrap .label{margin:14px 0 0}
 .gauge{--p:0;position:relative;width:204px;height:204px;max-width:72vw;aspect-ratio:1;border-radius:50%;display:grid;place-items:center;
  background:conic-gradient(from -90deg,var(--c1) 0,var(--c2) calc(var(--p)*1%),rgba(130,155,220,.13) calc(var(--p)*1%));
- box-shadow:0 20px 48px rgba(0,0,0,.45),inset 0 0 0 1px rgba(180,200,255,.12);transition:--p .45s ease}
+ box-shadow:0 8px 22px rgba(0,0,0,.4),inset 0 0 0 1px rgba(180,200,255,.12);transition:--p .45s ease}
 .gauge:before{content:"";position:absolute;inset:14px;border-radius:50%;background:linear-gradient(180deg,#111a36,#090e1f);border:1px solid rgba(180,200,255,.1)}
 .gauge.down{--c1:#00c9a7;--c2:#22d3ee}.gauge.up{--c1:#7c3aed;--c2:#d8b4fe}
 .gauge-inner{position:relative;text-align:center;padding:0 12px}
@@ -1096,24 +1087,21 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:rgba(4,7,15,.78);bord
 @media(max-width:880px){
  .shell{display:block}
  .topbar{position:sticky;top:0;z-index:35;display:flex;align-items:center;gap:12px;padding:11px 16px;
-  background:rgba(8,11,22,.78);border-bottom:1px solid var(--line);backdrop-filter:blur(20px) saturate(150%);-webkit-backdrop-filter:blur(20px) saturate(150%)}
- .topbar .mark{width:37px;height:37px;border-radius:12px}.topbar .mark .ic{width:20px;height:20px}
+  background:#0a0e1c;border-bottom:1px solid var(--line);-webkit-height:37px;border-radius:12px}.topbar .mark .ic{width:20px;height:20px}
  .topbar b{letter-spacing:.09em;font-size:12.5px;display:block;line-height:1.2}
  .topbar small{color:var(--dim);font-size:11px}
  .burger{margin-left:auto;width:42px;height:42px;display:grid;place-items:center;border-radius:13px;cursor:pointer;
   border:1px solid rgba(159,178,230,.22);background:rgba(20,28,54,.8);color:var(--ink)}
  .side{position:fixed;left:0;top:0;bottom:0;width:min(302px,86vw);transform:translateX(-105%);
-  transition:transform .32s cubic-bezier(.2,.8,.2,1);box-shadow:30px 0 70px rgba(0,0,0,.55);background:rgba(9,12,25,.94)}
+  transition:transform .32s cubic-bezier(.2,.8,.2,1);box-shadow:12px 0 30px rgba(0,0,0,.5);background:rgba(9,12,25,.94)}
  body.menu-open .side{transform:none}
- .scrim{display:block;position:fixed;inset:0;z-index:39;background:rgba(3,5,11,.62);backdrop-filter:blur(4px);
+ .scrim{display:block;position:fixed;inset:0;z-index:39;background:rgba(3,5,11,.62);
   opacity:0;pointer-events:none;transition:opacity .3s}
  body.menu-open .scrim{opacity:1;pointer-events:auto}
  body.menu-open{overflow:hidden}
  .tabbar{position:fixed;left:10px;right:10px;bottom:calc(10px + env(safe-area-inset-bottom));z-index:36;
   display:grid;grid-template-columns:repeat(5,1fr);gap:2px;padding:7px;border-radius:22px;
-  background:rgba(10,14,29,.86);border:1px solid rgba(180,200,255,.17);box-shadow:0 24px 55px rgba(0,0,0,.6);
-  backdrop-filter:blur(22px) saturate(160%);-webkit-backdrop-filter:blur(22px) saturate(160%)}
- .tabbar a,.tabbar button{display:grid;justify-items:center;gap:2px;padding:7px 2px 5px;border-radius:15px;border:0;background:transparent;
+  background:#0d1224;border:1px solid rgba(180,200,255,.17);box-shadow:0 10px 26px rgba(0,0,0,.5);-webkit-justify-items:center;gap:2px;padding:7px 2px 5px;border-radius:15px;border:0;background:transparent;
   color:#8b99bb;font:inherit;font-size:10px;font-weight:800;letter-spacing:.02em;cursor:pointer}
  .tabbar .ic{width:21px;height:21px}
  .tabbar a:hover{text-decoration:none}
@@ -1225,12 +1213,12 @@ $$('table').forEach(function(t){
  if(!heads.length)return;
  $$('tbody tr',t).forEach(function(tr){$$('td',tr).forEach(function(td,i){
   if(heads[i]&&!td.hasAttribute('colspan'))td.setAttribute('data-label',heads[i])})})});
-/* ---------- live dashboard: /api/stats every 2.5s, paused off-screen */
+/* ---------- live dashboard: /api/stats every 4s, paused off-screen */
 function bytes(n){if(n==null||!isFinite(n))return '—';var u=['B','KB','MB','GB','TB'],i=0;
  while(Math.abs(n)>=1024&&i<u.length-1){n/=1024;i++}
  return (i===0?Math.round(n):n.toFixed(n>=100?0:n>=10?1:2))+' '+u[i]}
 function draw(cv,series,max){
- if(!cv)return;var dpr=Math.min(2,window.devicePixelRatio||1),
+ if(!cv)return;var dpr=Math.min(1.5,window.devicePixelRatio||1),
   w=cv.clientWidth,h=cv.clientHeight;if(!w||!h)return;
  if(cv.width!==Math.round(w*dpr)){cv.width=Math.round(w*dpr);cv.height=Math.round(h*dpr)}
  var c=cv.getContext('2d');c.setTransform(dpr,0,0,dpr,0,0);c.clearRect(0,0,w,h);
@@ -1252,7 +1240,7 @@ function draw(cv,series,max){
   for(var j=1;j<pts.length;j++){var x2=(X(j-1)+X(j))/2;
    c.bezierCurveTo(x2,Y(pts[j-1]),x2,Y(pts[j]),X(j),Y(pts[j]))}
   c.strokeStyle=sr.color;c.lineWidth=2;c.lineJoin='round';
-  c.shadowColor=sr.color;c.shadowBlur=7;c.stroke();c.shadowBlur=0;
+  c.stroke();
   var lx=X(pts.length-1),ly=Y(pts[pts.length-1]);
   c.beginPath();c.arc(Math.min(lx,w-3),ly,3,0,7);c.fillStyle=sr.color;c.fill()})}
 var live=$('[data-live-stats]');
@@ -1289,12 +1277,12 @@ if(live){
   if(d.tx_bps!=null)text('live-tx',bytes(d.tx_bps)+'/s');
   paint()}
  function poll(){
-  if(document.hidden){setTimeout(poll,2500);return}
+  if(document.hidden){setTimeout(poll,4000);return}
   fetch('/api/stats',{headers:{'Accept':'application/json'},credentials:'same-origin'})
   .then(function(r){if(!r.ok||(r.headers.get('content-type')||'').indexOf('application/json')<0)throw new Error('stats');return r.json()})
-  .then(function(d){misses=0;apply(d);setTimeout(poll,2500)})
+  .then(function(d){misses=0;apply(d);setTimeout(poll,4000)})
   .catch(function(){misses++;setTimeout(poll,misses>3?12000:4000)})}
- paint();window.addEventListener('resize',paint);setTimeout(poll,900)}
+ paint();var rz;window.addEventListener('resize',function(){clearTimeout(rz);rz=setTimeout(paint,200)});setTimeout(poll,900)}
 /* ---------- auto reboot: ticking countdown + server clock */
 var cd=$('[data-countdown]'),clockEl=$('[data-server-clock]');
 if(cd||clockEl){
@@ -1377,6 +1365,25 @@ if(sp){var misses=0;
    setTimeout(pollSpeedtest,3000)})}
  setTimeout(pollSpeedtest,500)}
 """
+
+
+# CSS/JS as content-hashed assets, gzipped once at startup. They hold no
+# secrets, so they are served before auth (the login page needs them) with
+# an immutable cache; a code change changes the hash and the URL. Dynamic
+# HTML is deliberately NOT gzipped: it carries CSRF tokens next to
+# reflected input, which is exactly the BREACH shape.
+def _asset(text, content_type):
+    raw = text.encode("utf-8")
+    return (hashlib.sha256(raw).hexdigest()[:12], raw,
+            gzip.compress(raw, 9), content_type)
+
+
+_ASSETS = {"/assets/panel.css": _asset(CSS, "text/css; charset=utf-8"),
+           "/assets/panel.js": _asset(JS, "text/javascript; charset=utf-8")}
+
+
+def _asset_url(path):
+    return f"{path}?v={_ASSETS[path][0]}"
 
 
 FOOTER_CREDIT = (
@@ -1462,7 +1469,7 @@ def _head(title):
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex,nofollow">
 <meta name="theme-color" content="#080c18">
-<title>{e(title)} · vps-autoscript</title><style>{CSS}</style></head>"""
+<title>{e(title)} · vps-autoscript</title><link rel="stylesheet" href="{_asset_url('/assets/panel.css')}"></head>"""
 
 
 def page(session, title, body, active="", state=None, eyebrow="VPS Autoscript",
@@ -1545,7 +1552,7 @@ def page(session, title, body, active="", state=None, eyebrow="VPS Autoscript",
 <nav class="tabbar" aria-label="Quick navigation">{tabbar}
  <button type="button" data-menu aria-label="All pages" aria-expanded="false">
  {icon('menu')}More</button></nav>
-<script>{JS}</script></body></html>"""
+<script src="{_asset_url('/assets/panel.js')}" defer></script></body></html>"""
 
 
 def _auth_shell(title, heading, sub, inner):
@@ -1645,7 +1652,7 @@ def _boot_traffic():
 # Live dashboard stats. One cheap read of /proc/stat, /proc/meminfo and
 # /proc/net/dev per poll, differenced against the previous read: no
 # subprocess, no state file, no service checks, so a phone polling every
-# 2.5 seconds costs a 1 vCPU box effectively nothing. CPU and network
+# 4 seconds costs a 1 vCPU box effectively nothing. CPU and network
 # rates need two reads, so the very first sample after a panel restart
 # reports them as None rather than inventing a number.
 _STATS_LOCK = threading.Lock()
@@ -1696,20 +1703,29 @@ def _ring(kind, ident, pct, label):
             f'<span>{e(label)}</span></div></div>')
 
 
+_ONLINE_CACHE = {}
+
+
+def _online_cached(state):
+    # ssh sessions + log tail + Hysteria loopback: ~80ms on 1 vCPU, and a
+    # headcount does not need to be fresher than the service dots (5s).
+    now = time.monotonic()
+    if now - _ONLINE_CACHE.get("at", 0) >= 5:
+        _ONLINE_CACHE.update(at=now, value=manage._online_count(state))
+    return _ONLINE_CACHE["value"]
+
+
 def dashboard_page(session, state):
     stats = live_stats()
+    # None only on the first read after a restart: the ring shows a dash
+    # for under a second until the poller lands, rather than every load
+    # paying an 80ms sleep to sample CPU.
     cpu_pct = stats["cpu"]
-    if cpu_pct is None:
-        # First read since the panel started: take the short real sample
-        # so the ring is honest on arrival, then polling takes over.
-        sampled = cpu_percent()
-        cpu_pct = None if sampled is None else round(sampled * 100, 1)
-        live_stats()
     ram_used, ram_total = stats["ram_used"], stats["ram_total"]
     cert = manage._cert_days()
     traffic = manage._vnstat_totals()
     counts = manage._account_counts(state)
-    online = manage._online_count(state)
+    online = _online_cached(state)
     states = manage._service_states(state)
     os_release = manage._read_kv_file("/etc/os-release", "=")
     green = sum(1 for v in states.values() if v == "green")
@@ -2701,14 +2717,14 @@ class PanelHandler(BaseHTTPRequestHandler):
         return bool(getattr(self.server, "tls", False))
 
     def _headers(self, status, content_type="text/html; charset=utf-8",
-                 length=0, extra=()):
+                 length=0, extra=(), cache="no-store"):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(length))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache)
         self.send_header("Content-Security-Policy",
-                         "default-src 'none'; style-src 'unsafe-inline'; "
-                         "script-src 'unsafe-inline'; img-src data:; "
+                         "default-src 'none'; style-src 'self' 'unsafe-inline'; "
+                         "script-src 'self'; img-src data:; "
                          "connect-src 'self'; "
                          "base-uri 'none'; form-action 'self'; "
                          "frame-ancestors 'none'")
@@ -2729,6 +2745,17 @@ class PanelHandler(BaseHTTPRequestHandler):
     def send_html(self, text, status=200, extra=()):
         body = text.encode("utf-8")
         self._headers(status, length=len(body), extra=extra)
+        self.wfile.write(body)
+
+    def send_asset(self, path):
+        _digest, raw, packed, content_type = _ASSETS[path]
+        if "gzip" in self.headers.get("Accept-Encoding", ""):
+            body, extra = packed, (("Content-Encoding", "gzip"),
+                                   ("Vary", "Accept-Encoding"))
+        else:
+            body, extra = raw, ()
+        self._headers(200, content_type, len(body), extra=extra,
+                      cache="public, max-age=31536000, immutable")
         self.wfile.write(body)
 
     def send_json(self, data, status=200):
@@ -2795,6 +2822,8 @@ class PanelHandler(BaseHTTPRequestHandler):
         path = parsed.path.rstrip("/") or "/"
         query = {k: v[0] for k, v in
                  urllib.parse.parse_qs(parsed.query).items()}
+        if path in _ASSETS:
+            return self.send_asset(path)
         token, session = self.current_session()
         try:
             if not is_configured():
@@ -2825,7 +2854,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                 # session decides whose live numbers these are.
                 return self.send_json(speedtest_status(session))
             if path == "/api/stats":
-                # Auth above, and no load_state(): polled every 2.5s by
+                # Auth above, and no load_state(): polled every 4s by
                 # the dashboard, and /proc is all it reads.
                 return self.send_json(live_stats())
             state = manage.load_state()          # fresh, every request
