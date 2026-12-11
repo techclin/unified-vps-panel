@@ -47,6 +47,7 @@ import hmac
 import html
 import http.cookies
 import importlib.util
+import inspect
 import io
 import json
 import math
@@ -494,9 +495,14 @@ def number(form, name, label, integer=True, low=0, high=None, default=None):
 
 
 # --------------------------------------------------------------------------
-# Ookla Speedtest. manage.run_speedtest() -> dict, raising ManageError on
-# a concurrent run, a timeout or a CLI failure; manage.last_speedtest()
-# -> the cached dict or None. The run takes ~30s, so a POST only starts
+# Ookla Speedtest. manage.run_speedtest(progress=None) -> dict, raising
+# ManageError on a concurrent run, a timeout or a CLI failure, and calling
+# progress with a live snapshot dict per event when given one (an older
+# manage.py without the keyword is called plain); speedtest_history() ->
+# up to 20 result dicts newest first. The test page itself is always blank
+# until Start is clicked -- earlier tests live only in the history table,
+# and a finished run is shown once, to the session that started it.
+# The run takes ~30s, so a POST only starts
 # a thread and the page polls /speedtest/status: ThreadingHTTPServer
 # would survive a synchronous run, but the browser (and any proxy in
 # front of it) would sit on a dead request with no way to say "still
@@ -508,7 +514,7 @@ SPEEDTEST_TERMS = ("Ookla Speedtest® CLI — personal, non-commercial "
                    "bandwidth and sends the result to Ookla.")
 _SPEEDTEST_LOCK = threading.Lock()
 _SPEEDTEST = {"running": False, "started": None, "error": None,
-              "result": None}
+              "result": None, "live": None, "run_id": None}
 _SPEEDTEST_KEYS = ("timestamp", "server_name", "server_location",
                    "server_country", "server_id", "isp", "ping_ms",
                    "jitter_ms", "download_mbps", "upload_mbps",
@@ -592,13 +598,90 @@ def _st_error_text(message):
                  r"is running", str(message), re.IGNORECASE):
         return ("A Speedtest is already running — terminal, Telegram "
                 "and this panel share the same lock. Give it about 30 "
-                "seconds; the result is cached.")
+                "seconds; the result lands in History.")
     return str(message)
+
+
+SPEEDTEST_PHASES = {
+    "starting": ("🔎", "Finding server"),
+    "ping": ("🏓", "Ping"),
+    "download": ("⬇️", "Download"),
+    "upload": ("⬆️", "Upload"),
+    "result": ("🏁", "Finishing up"),
+}
+SPEEDTEST_SCALE = "Log scale · 10 · 100 · 1,000 · 10,000 Mbps"
+
+
+def _st_accepts_progress(fn):
+    """True if run_speedtest can be called as fn(progress=...).
+
+    Decided from the signature, never by trying and catching TypeError:
+    a failed-looking call may already have run a real, bandwidth-burning
+    test, and retrying it plain would run a second one."""
+    if fn is None:
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    param = params.get("progress")
+    if param is not None:
+        return param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                              inspect.Parameter.KEYWORD_ONLY)
+    return any(q.kind is inspect.Parameter.VAR_KEYWORD
+               for q in params.values())
+
+
+def _st_fraction(value):
+    number = _st_number(value)
+    return None if number is None else max(0.0, min(1.0, number))
+
+
+def _st_nonnegative(value):
+    number = _st_number(value)
+    return number if number is not None and number >= 0 else None
+
+
+def _speedtest_live_public(value):
+    """One live-progress snapshot, sanitised for JSON and the page, or
+    None. Known phases and keys only; fractions clamped, speeds finite
+    and non-negative, strings trimmed and capped."""
+    if not isinstance(value, dict):
+        return None
+    phase = str(value.get("phase") or "").strip().lower()
+    if phase not in SPEEDTEST_PHASES:
+        return None
+    snap = {"phase": phase,
+            "overall": _st_fraction(value.get("overall")),
+            "progress": _st_fraction(value.get("progress")),
+            "elapsed_s": _st_nonnegative(value.get("elapsed_s")) or 0.0}
+    for key in ("server_name", "server_location", "server_country", "isp"):
+        raw = value.get(key)
+        snap[key] = ("" if raw is None else str(raw)).strip()[:200]
+    for key in ("ping_ms", "jitter_ms", "download_mbps", "upload_mbps"):
+        snap[key] = _st_nonnegative(value.get(key))
+    return snap
+
+
+def _st_gauge_percent(value):
+    """Ring fill on a fixed log scale to 10,000 Mbps.
+
+    Linear to 1 Gbps pinned this class of VPS (about 9,960 down / 994
+    up) at full, and linear to 10 Gbps would draw ordinary speeds as
+    nothing. Log puts 10 / 100 / 1,000 / 10,000 Mbps at about
+    26 / 50 / 75 / 100 percent, the same ring live and final; the
+    number in the middle is always the exact measurement. The page's
+    JavaScript carries the identical formula."""
+    number = _st_nonnegative(value)
+    if not number:
+        return 0.0
+    percent = min(100.0, math.log10(1 + number) / math.log10(10001) * 100)
+    return max(1.5, percent)   # a real speed is never drawn as nothing
 
 
 def _speedtest_last():
     """(result-or-None, error-or-None). A missing API or an unreadable
-    cache must never take the dashboard down with it."""
+    cache must never take the history table down with it."""
     fn = getattr(manage, "last_speedtest", None)
     if fn is None:
         return None, None
@@ -627,30 +710,77 @@ def _speedtest_public(result):
     return out
 
 
-def speedtest_status():
+def _speedtest_history():
+    """(results newest first, error-or-None), at most 20, known keys
+    only. manage.speedtest_history() when it exists; an older manage.py
+    falls back to just the cached last result, if any."""
+    fn = getattr(manage, "speedtest_history", None)
+    if fn is None:
+        last, error = _speedtest_last()
+        rows = [last] if last else []
+    else:
+        try:
+            rows, error = fn(), None
+        except Exception as exc:
+            return [], str(exc) or exc.__class__.__name__
+        if not isinstance(rows, (list, tuple)):
+            return [], None
+    public = [_speedtest_public(r) for r in rows[:20]]
+    return [r for r in public if r], error
+
+
+def speedtest_status(session=None):
+    """Poll state. Live numbers, the result and the error belong only
+    to the session that started this run: another session (or a fresh
+    page load) gets a blank test page, never somebody else's -- or its
+    own earlier -- numbers pre-filled. No cache or history read here;
+    this is polled every 500ms during a run."""
     with _SPEEDTEST_LOCK:
         running = _SPEEDTEST["running"]
         started = _SPEEDTEST["started"]
         error = _SPEEDTEST["error"]
-        local = _SPEEDTEST["result"]
-    cached, cache_error = _speedtest_last()
-    return {"running": running,
+        result = _SPEEDTEST["result"]
+        live = _SPEEDTEST["live"]
+        run_id = _SPEEDTEST["run_id"]
+    own = bool(session and run_id
+               and session.get("speedtest_run") == run_id)
+    fn = getattr(manage, "run_speedtest", None)
+    return {"running": running, "own_run": own,
             "elapsed_seconds": (round(time.time() - started, 1)
                                 if running and started else None),
-            "error": error, "cache_error": cache_error,
-            # The cache is the truth — a terminal or Telegram run
-            # since this panel's own must win. Local only fills in if
-            # manage.py cached nothing.
-            "result": _speedtest_public(cached or local),
-            "available": getattr(manage, "run_speedtest", None) is not None}
+            "error": error if own and not running else None,
+            "cache_error": None,
+            "live": dict(live) if own and running and live else None,
+            "live_available": _st_accepts_progress(fn),
+            "result": _speedtest_public(result)
+                      if own and not running else None,
+            "available": fn is not None}
 
 
-def _speedtest_worker():
+def _speedtest_progress_callback(run_id):
+    """Store the newest sanitised snapshot for the poll. Never raises
+    into manage.py: decoration must not abort a real test."""
+    def progress(snapshot):
+        try:
+            snap = _speedtest_live_public(snapshot)
+            if snap is None:
+                return
+            with _SPEEDTEST_LOCK:
+                if _SPEEDTEST["running"] and _SPEEDTEST["run_id"] == run_id:
+                    _SPEEDTEST["live"] = snap
+        except Exception:
+            pass
+    return progress
+
+
+def _speedtest_worker(run_id):
     try:
         # Direct, never capture()/quiet(): redirect_stdout is
         # process-wide and _CAPTURE_LOCK would stall every other panel
         # action for the whole 30-second run.
-        result = manage.run_speedtest()
+        fn = manage.run_speedtest
+        result = (fn(progress=_speedtest_progress_callback(run_id))
+                  if _st_accepts_progress(fn) else fn())
         if not isinstance(result, dict) or not result:
             raise RuntimeError("Speedtest finished but returned no result")
         error = None
@@ -662,30 +792,35 @@ def _speedtest_worker():
         result, error = None, _st_error_text(
             str(exc) or exc.__class__.__name__)
     with _SPEEDTEST_LOCK:
-        _SPEEDTEST.update(running=False, started=None, error=error)
-        if result:
-            _SPEEDTEST["result"] = result
+        if _SPEEDTEST["run_id"] == run_id:
+            _SPEEDTEST.update(running=False, started=None, error=error,
+                              result=result, live=None)
 
 
 def start_speedtest():
-    """True if a thread was started, False if this panel already has one
-    going. A run started in the terminal or Telegram is refused by
-    manage.py's own lock, inside the thread, and lands as the error."""
+    """The new run's id, or None if this panel already has one going.
+    A run started in the terminal or Telegram is refused by manage.py's
+    own lock, inside the thread, and lands as the error. The caller
+    keeps the id in its session; that alone is what entitles a page to
+    the live numbers and the one showing of the result."""
     if getattr(manage, "run_speedtest", None) is None:
         raise ValueError("manage.py on this server has no Ookla "
                          "Speedtest yet — update the script first")
+    run_id = secrets.token_hex(8)
     with _SPEEDTEST_LOCK:
         if _SPEEDTEST["running"]:
-            return False
-        _SPEEDTEST.update(running=True, started=time.time(), error=None)
+            return None
+        _SPEEDTEST.update(running=True, started=time.time(), error=None,
+                          result=None, live=None, run_id=run_id)
     try:
-        threading.Thread(target=_speedtest_worker, name="ookla-speedtest",
-                         daemon=True).start()
+        threading.Thread(target=_speedtest_worker, args=(run_id,),
+                         name="ookla-speedtest", daemon=True).start()
     except Exception:
         with _SPEEDTEST_LOCK:
-            _SPEEDTEST.update(running=False, started=None)
+            _SPEEDTEST.update(running=False, started=None, live=None,
+                              run_id=None)
         raise
-    return True
+    return run_id
 
 
 CSS = """
@@ -753,9 +888,10 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#070b14;border:1px so
 .once{border-color:rgba(255,214,0,.42);background:linear-gradient(180deg,rgba(54,43,8,.72),rgba(20,18,10,.9))}
 .section{margin-top:16px}.split{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(300px,.75fr);gap:16px;align-items:start}
 .foot{color:#5f6c88;font-size:12px;margin-top:28px}
+@property --p{syntax:"<number>";inherits:false;initial-value:0}
 .gauges{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;justify-items:center;padding:8px 0 2px}
 .gauge-wrap{text-align:center}.gauge-wrap .label{margin:13px 0 0}
-.gauge{--p:0;position:relative;width:198px;height:198px;border-radius:50%;display:grid;place-items:center;background:conic-gradient(from -90deg,var(--c1) 0,var(--c2) calc(var(--p)*1%),#1a243c calc(var(--p)*1%));box-shadow:0 14px 38px rgba(0,0,0,.35),inset 0 0 0 1px rgba(148,170,220,.14)}
+.gauge{--p:0;position:relative;width:198px;height:198px;border-radius:50%;display:grid;place-items:center;background:conic-gradient(from -90deg,var(--c1) 0,var(--c2) calc(var(--p)*1%),#1a243c calc(var(--p)*1%));box-shadow:0 14px 38px rgba(0,0,0,.35),inset 0 0 0 1px rgba(148,170,220,.14);transition:--p .45s ease}
 .gauge:before{content:"";position:absolute;inset:14px;border-radius:50%;background:linear-gradient(180deg,#0d1426,#080c16);border:1px solid rgba(148,170,220,.12)}
 .gauge.down{--c1:#00c9a7;--c2:#00e5ff}.gauge.up{--c1:#7047e8;--c2:#c084fc}
 .gauge-inner{position:relative;text-align:center;padding:0 12px}
@@ -764,13 +900,20 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#070b14;border:1px so
 .speedrun{display:flex;gap:14px;align-items:center}
 .spinner{width:20px;height:20px;flex:none;border-radius:50%;border:3px solid rgba(84,227,255,.2);border-top-color:#54e3ff;animation:spin .8s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
-@media(prefers-reduced-motion:reduce){.spinner{animation:none}}
+@media(prefers-reduced-motion:reduce){.spinner{animation:none}.gauge,.speedprogress .bar span{transition:none}}
+.speedlive-head{display:flex;gap:14px;align-items:center}
+.speedmeta{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:16px 0 4px}
+.speedmeta>div{background:rgba(7,11,20,.55);border:1px solid rgba(148,170,220,.11);border-radius:13px;padding:11px 13px;min-width:0}
+.speedmeta .label{margin-bottom:4px}.speedmeta b{font-size:18px;letter-spacing:-.02em}.speedmeta small{color:#8d99b5}
+.speedprogress{margin-top:16px}.speedprogress-top{display:flex;justify-content:space-between;gap:12px;align-items:baseline;color:#94a1bc}
+.speedprogress-top b{color:#e8ecf6;font-size:18px}.speedprogress .bar{height:12px;margin-top:7px}.speedprogress .bar span{transition:width .45s ease}
+.gaugescale{text-align:center;color:#66738f;font-size:12px;margin-top:10px}
 .speedstrip{display:flex;flex-wrap:wrap;gap:14px;align-items:center;justify-content:space-between}
 .speednums{display:flex;flex-wrap:wrap;gap:8px 26px;align-items:baseline}
 .speednums b{font-size:22px;letter-spacing:-.03em}.speednums span{color:#8d99b5;font-size:12.5px}
 button.btn:disabled{opacity:.55;cursor:not-allowed}
 .terms{color:#5f6c88;font-size:12px;margin-top:14px}
-@media(max-width:640px){.gauges{grid-template-columns:1fr}}
+@media(max-width:640px){.gauges{grid-template-columns:1fr}.speedmeta{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:1050px){.cols4{grid-template-columns:repeat(2,1fr)}.cols3{grid-template-columns:repeat(2,1fr)}.split{grid-template-columns:1fr}}
 @media(max-width:780px){.shell{display:block}.side{position:relative;height:auto;padding:14px}.side .brand{padding-bottom:10px}.navlabel{display:none}.nav{display:flex;overflow:auto;padding-bottom:5px}.nav a{white-space:nowrap}.nav em{display:none}.main{padding-top:20px}.cols2,.cols3,.cols4,.formgrid{grid-template-columns:1fr}.top{display:block}.userbox{margin-top:14px}.search{min-width:0}}
 """
@@ -795,19 +938,63 @@ if(s){s.addEventListener('input',function(){var q=s.value.toLowerCase();
   r.style.display=r.getAttribute('data-search').toLowerCase().includes(q)?'':'none'})})}
 var sp=document.querySelector('[data-speedtest-running]');
 if(sp){var misses=0;
+ var phases={starting:'🔎 Finding server',ping:'🏓 Ping',download:'⬇️ Download',
+  upload:'⬆️ Upload',result:'🏁 Finishing up'};
+ function el(id){return document.getElementById(id)}
+ function setText(id,text){var n=el(id);if(n)n.textContent=text}
+ function num(v){return (typeof v==='number'&&isFinite(v)&&v>=0)?v:null}
+ function frac(v){var n=num(v);return n==null?null:Math.min(1,n)}
+ function mbps(v){var n=num(v);if(n==null)return '—';if(n===0)return '0';
+  var d=n>=10000?0:(n>=1000?1:2);
+  return n.toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d})}
+ function ms(v){var n=num(v);return n==null?'—':n.toFixed(2)}
+ function gaugePct(v){var n=num(v);if(!n)return 0;
+  return Math.max(1.5,Math.min(100,Math.log10(1+n)/Math.log10(10001)*100))}
+ function gauge(key,v,label){var g=el('speedtest-'+key+'-gauge');
+  if(g){g.style.setProperty('--p',gaugePct(v).toFixed(2));
+   g.setAttribute('aria-label',label+' '+mbps(v)+' Mbps')}
+  setText('speedtest-'+key,mbps(v))}
+ function showLive(d){var live=d.live;
+  if(!live||typeof live!=='object'){
+   if(d.elapsed_seconds!=null)setText('speedtest-elapsed',Math.round(d.elapsed_seconds)+'s');
+   return}
+  var phase=phases[live.phase]?live.phase:'starting';
+  setText('speedtest-phase',phases[phase]);
+  var place=[live.server_location,live.server_country]
+   .filter(function(x){return typeof x==='string'&&x}).join(', ');
+  var server=(typeof live.server_name==='string'&&live.server_name)?live.server_name:'';
+  var line=(server||place)?'🖥 '+(server||'Speedtest server')+(place?' · '+place:'')
+   :'Finding the nearest Ookla server…';
+  if(typeof live.isp==='string'&&live.isp)line+=' · ISP '+live.isp;
+  setText('speedtest-server',line);
+  setText('speedtest-ping',ms(live.ping_ms));
+  setText('speedtest-jitter',ms(live.jitter_ms));
+  gauge('down',live.download_mbps,'↓ Download');
+  gauge('up',live.upload_mbps,'↑ Upload');
+  var overall=frac(live.overall),phasePct=frac(live.progress);
+  var shown=overall!=null?overall:phasePct;
+  setText('speedtest-progress-caption',overall!=null?'Overall progress'
+   :(phasePct!=null?phases[phase]+' progress':'Progress'));
+  setText('speedtest-percent',shown==null?'—':Math.round(shown*100)+'%');
+  var bar=el('speedtest-progress-bar');
+  if(bar)bar.style.width=((shown||0)*100).toFixed(1)+'%';
+  var track=el('speedtest-progress');
+  if(track)track.setAttribute('aria-valuenow',shown==null?'0':(shown*100).toFixed(1));
+  var elapsed=num(live.elapsed_s);
+  if(elapsed==null)elapsed=num(d.elapsed_seconds);
+  if(elapsed!=null)setText('speedtest-elapsed',Math.round(elapsed)+'s')}
  function pollSpeedtest(){
   fetch('/speedtest/status',{headers:{'Accept':'application/json'},credentials:'same-origin'})
   .then(function(r){if(!r.ok||(r.headers.get('content-type')||'').indexOf('application/json')<0)throw new Error('status');return r.json()})
   .then(function(d){misses=0;
    if(!d.running){window.location.replace('/speedtest');return}
-   var el=document.getElementById('speedtest-elapsed');
-   if(el&&d.elapsed_seconds!=null)el.textContent=Math.round(d.elapsed_seconds)+'s';
-   setTimeout(pollSpeedtest,1500)})
+   showLive(d);
+   setTimeout(pollSpeedtest,500)})
   .catch(function(){misses++;
    var n=document.getElementById('speedtest-note');
    if(n&&misses>=3)n.textContent='Lost contact with the panel — the test may still be running on the server. Retrying…';
    setTimeout(pollSpeedtest,3000)})}
- setTimeout(pollSpeedtest,1200)}
+ setTimeout(pollSpeedtest,500)}
 """
 
 
@@ -1466,55 +1653,142 @@ def system_page(session, state):
     return page(session, "System", body, "system", state)
 
 
-def _gauge_html(kind, label, value):
+def _gauge_html(kind, label, value, live_key=None):
     number = _st_number(value)
-    percent = max(0.0, min(100.0, (number or 0) / 10))  # rings to 1 Gbps
-    if number and percent < 1.5:
-        percent = 1.5          # a real result is never drawn as nothing
-    return (f'<div class="gauge-wrap"><div class="gauge {e(kind)}" '
+    percent = _st_gauge_percent(number)
+    text = "0" if number == 0 else _st_mbps(number)
+    ring = f' id="speedtest-{live_key}-gauge"' if live_key else ""
+    num = f' id="speedtest-{live_key}"' if live_key else ""
+    return (f'<div class="gauge-wrap"><div class="gauge {e(kind)}"{ring} '
             f'style="--p:{percent:.2f}" role="img" '
-            f'aria-label="{e(label)} {e(_st_mbps(number))} Mbps">'
-            f'<div class="gauge-inner"><b>{e(_st_mbps(number))}</b>'
+            f'aria-label="{e(label)} {e(text)} Mbps">'
+            f'<div class="gauge-inner"><b{num}>{e(text)}</b>'
             f'<span>Mbps</span></div></div>'
             f'<div class="label">{e(label)}</div></div>')
 
 
-def _speedtest_strip():
-    """Dashboard mini card: cached numbers, a spinner while this panel's
-    own test runs, or an honest invitation. Never starts anything."""
-    status = speedtest_status()
-    result = status["result"]
-    if status["running"]:
-        inner = ('<div class="speedrun"><div class="spinner"></div>'
-                 '<div><b>Speedtest running…</b>'
-                 '<div class="sub">Ookla, about 30 seconds</div></div></div>')
-    elif result:
-        inner = f"""<div class="speednums">
- <div><div class="label">Speedtest · download</div>
- <b>↓ {e(_st_mbps(result.get('download_mbps')))}</b> <span>Mbps</span></div>
- <div><div class="label">Upload</div>
- <b>↑ {e(_st_mbps(result.get('upload_mbps')))}</b> <span>Mbps</span></div>
- <div><div class="label">Ping</div>
- <b>{e(_st_ms(result.get('ping_ms')))}</b> <span>ms</span></div>
- <span>{e(_st_time(result.get('timestamp')))}</span></div>"""
+def _st_server_line(snap):
+    place = ", ".join(snap[k] for k in ("server_location",
+                                        "server_country") if snap[k])
+    if snap["server_name"] or place:
+        line = ("🖥 " + (snap["server_name"] or "Speedtest server")
+                + (f" · {place}" if place else ""))
     else:
-        inner = ('<div><div class="label">Speedtest</div>'
-                 '<span class="muted">No Ookla test yet on this '
-                 'server.</span></div>')
-    return (f'<div class="card section speedstrip">{inner}'
-            f'<a class="btn" href="/speedtest">Speedtest</a></div>')
+        line = "Finding the nearest Ookla server…"
+    return line + (f" · ISP {snap['isp']}" if snap["isp"] else "")
+
+
+def _speedtest_live_card(status):
+    """Live gauges seeded from the newest snapshot, then updated in
+    place by the 500ms poll (textContent only, never innerHTML)."""
+    live = status["live"] or _speedtest_live_public({"phase": "starting"})
+    icon, label = SPEEDTEST_PHASES[live["phase"]]
+    fraction = (live["overall"] if live["overall"] is not None
+                else live["progress"])
+    caption = ("Overall progress" if live["overall"] is not None
+               else f"{icon} {label} progress" if fraction is not None
+               else "Progress")
+    elapsed = (live["elapsed_s"] if status["live"]
+               else status["elapsed_seconds"] or 0)
+    width = (fraction or 0) * 100
+    return f"""<div class="card" data-speedtest-running="1">
+<div class="speedlive-head"><div class="spinner" aria-hidden="true"></div>
+<div><h2>Running Ookla Speedtest…</h2>
+<div class="muted" id="speedtest-server">{e(_st_server_line(live))}</div></div>
+<a class="btn" href="/speedtest" style="margin-left:auto">Refresh</a></div>
+<div class="speedmeta">
+ <div><div class="label">Phase</div><b id="speedtest-phase" aria-live="polite">{e(icon)} {e(label)}</b></div>
+ <div><div class="label">Ping</div><b id="speedtest-ping">{e(_st_ms(live['ping_ms']))}</b> <small>ms</small></div>
+ <div><div class="label">Jitter</div><b id="speedtest-jitter">{e(_st_ms(live['jitter_ms']))}</b> <small>ms</small></div>
+ <div><div class="label">Elapsed</div><b id="speedtest-elapsed">{elapsed:.0f}s</b></div>
+</div>
+<div class="gauges">{_gauge_html('down', '↓ Download', live['download_mbps'], 'down')}
+{_gauge_html('up', '↑ Upload', live['upload_mbps'], 'up')}</div>
+<div class="gaugescale">{e(SPEEDTEST_SCALE)}</div>
+<div class="speedprogress"><div class="speedprogress-top">
+<span id="speedtest-progress-caption">{e(caption)}</span>
+<b id="speedtest-percent">{'—' if fraction is None else f'{fraction * 100:.0f}%'}</b></div>
+<div class="bar" id="speedtest-progress" role="progressbar" aria-valuemin="0"
+ aria-valuemax="100" aria-valuenow="{width:.1f}" aria-label="Speedtest progress">
+<span id="speedtest-progress-bar" style="width:{width:.1f}%"></span></div></div>
+<p class="muted" id="speedtest-note" style="margin-bottom:0">Live numbers from
+the Ookla CLI — about 30 seconds, longer on the first run while it installs.
+Leaving this page does not stop the test.</p></div>"""
+
+
+def _speedtest_strip():
+    """Dashboard door only, no numbers: the test page stays blank until
+    Start is clicked, so the dashboard must not pre-fill a result
+    either. Never starts anything."""
+    return ('<div class="card section speedstrip"><div>'
+            '<div class="label">Speedtest</div>'
+            '<span class="muted">Official Ookla test, measured on this '
+            'server — start a fresh one when you want numbers.</span>'
+            '</div><a class="btn" href="/speedtest">Speedtest</a></div>')
+
+
+def _speedtest_history_html():
+    rows, error = _speedtest_history()
+    if error:
+        body = f'<p class="muted">The history could not be read: {e(error)}</p>'
+    elif not rows:
+        body = '<p class="muted">No tests yet on this server.</p>'
+    else:
+        cells = []
+        for result in rows:
+            place = ", ".join(str(result.get(k) or "").strip()
+                              for k in ("server_location", "server_country")
+                              if str(result.get(k) or "").strip())
+            url = _st_url(result.get("result_url"))
+            link = (f'<a href="{e(url)}" target="_blank" '
+                    f'rel="noopener noreferrer">Ookla ↗</a>' if url else "—")
+            cells.append(f"""<tr><td>{e(_st_time(result.get('timestamp')))}</td>
+<td><span class="name">{e(str(result.get('server_name') or '').strip() or 'Speedtest server')}</span>
+{f'<div class="sub">{e(place)}</div>' if place else ''}</td>
+<td>{e(_st_ms(result.get('ping_ms')))} ms</td>
+<td><b>↓ {e(_st_mbps(result.get('download_mbps')))}</b></td>
+<td><b>↑ {e(_st_mbps(result.get('upload_mbps')))}</b></td>
+<td>{link}</td></tr>""")
+        body = ('<div class="tablewrap"><table><thead><tr><th>Date</th>'
+                '<th>Server</th><th>Ping</th><th>Download Mbps</th>'
+                '<th>Upload Mbps</th><th>Result</th></tr></thead>'
+                f'<tbody>{"".join(cells)}</tbody></table></div>')
+    return (f'<div class="card section"><div class="cardhead"><div>'
+            f'<h2>History</h2><div class="muted">Earlier tests, newest '
+            f'first — up to 20, from every panel.</div></div></div>'
+            f'{body}</div>')
 
 
 def speedtest_page(session, state):
-    status = speedtest_status()
-    result, running = status["result"], status["running"]
+    """Blank until Start: gauges at 0 on every fresh load. The session
+    that started a run sees it live and then its result exactly once
+    (the poll's reload); the marker is dropped as that result renders,
+    so the next load is blank again. History sits below, separate."""
+    status = speedtest_status(session)
+    running, own, result = (status["running"], status["own_run"],
+                            status["result"])
+    if own and not running:
+        session.pop("speedtest_run", None)   # shown once, then blank
     available = status["available"]
-    run = f"""<form method="post" action="/speedtest/run">{csrf_field(session)}
-<button class="btn primary"{' disabled' if running or not available else ''}>
-{'Running…' if running else 'Run again' if result else '▶ Run Speedtest'}
-</button></form>"""
+
+    def run_form(label, disabled=False):
+        return (f'<form method="post" action="/speedtest/run">'
+                f'{csrf_field(session)}<button class="btn primary"'
+                f'{" disabled" if disabled else ""}>{e(label)}</button>'
+                f'</form>')
+
     parts = []
-    if running:
+    if status["error"]:
+        parts.append(f'<div class="flash error">'
+                     f'Last attempt: {e(status["error"])}</div>')
+    if not available:
+        parts.append('<div class="flash warn">'
+                     'manage.py on this server has no Ookla Speedtest yet '
+                     '— update the script first.</div>')
+    if running and own and status["live_available"]:
+        parts.append(_speedtest_live_card(status))
+    elif running and own:
+        # Older manage.py, no progress callback: the old waiting card.
         elapsed = status["elapsed_seconds"]
         parts.append(f"""<div class="card speedrun" data-speedtest-running="1">
 <div class="spinner" aria-hidden="true"></div>
@@ -1523,26 +1797,15 @@ def speedtest_page(session, state):
 30 seconds, longer on the first run while the CLI installs · <span id="speedtest-elapsed">{e(f"{elapsed:.0f}s" if elapsed is not None else "")}</span>
 <br>This page updates itself; leaving it does not stop the test.</div></div>
 <a class="btn" href="/speedtest" style="margin-left:auto">Refresh</a></div>""")
-    if status["error"] and not running:
-        parts.append(f'<div class="flash error" style="margin-top:16px">'
-                     f'Last attempt: {e(status["error"])}</div>')
-    if status["cache_error"]:
-        parts.append(f'<div class="flash warn" style="margin-top:16px">'
-                     f'The cached result could not be read: '
-                     f'{e(status["cache_error"])}</div>')
-    if not available:
-        parts.append('<div class="flash warn" style="margin-top:16px">'
-                     'manage.py on this server has no Ookla Speedtest yet '
-                     '— update the script first.</div>')
-    if result:
+    elif result:
         loss = _st_number(result.get("packet_loss"))
-        when = ("previous result" if running else "last result")
-        parts.append(f"""<div class="card section"><div class="cardhead">
+        parts.append(f"""<div class="card"><div class="cardhead">
 <div><h2>Download &amp; upload</h2>
-<div class="muted">{e(when)} · {e(_st_time(result.get('timestamp')))}
-· rings to 1 Gbps</div></div>{run}</div>
+<div class="muted">just measured · {e(_st_time(result.get('timestamp')))}</div></div>
+{run_form('🔄 Run again')}</div>
 <div class="gauges">{_gauge_html('down', '↓ Download', result.get('download_mbps'))}
-{_gauge_html('up', '↑ Upload', result.get('upload_mbps'))}</div></div>
+{_gauge_html('up', '↑ Upload', result.get('upload_mbps'))}</div>
+<div class="gaugescale">{e(SPEEDTEST_SCALE)}</div></div>
 <div class="grid cols3 section">
  <div class="card"><div class="label">Ping</div>
   <div class="stat">{e(_st_ms(result.get('ping_ms')))}<small> ms</small></div></div>
@@ -1579,15 +1842,26 @@ def speedtest_page(session, state):
     ('Measured', _st_time(result.get('timestamp')))] + used)}</div>
 <div class="card"><h2>Result</h2>{link}</div></div>""")
     else:
-        parts.append(f"""<div class="card section"><div class="cardhead">
-<div><h2>No test yet</h2><div class="muted">The official Ookla CLI, run on
-this server against the server it picks — about 30 seconds, real
-bandwidth, and the result is cached for the terminal and Telegram too.</div>
-</div>{run}</div></div>""")
+        if running:
+            parts.append('<div class="flash warn" data-speedtest-running="1">'
+                         '<span id="speedtest-note">A Speedtest is already '
+                         'running in another session — one at a time. This '
+                         'page frees itself when it finishes; the result '
+                         'lands in History below.</span> '
+                         '<span id="speedtest-elapsed"></span></div>')
+        parts.append(f"""<div class="card"><div class="cardhead">
+<div><h2>Download &amp; upload</h2>
+<div class="muted">Ready — nothing measured yet. Start runs a fresh test on
+this server, about 30 seconds, with live numbers.</div></div>
+{run_form('Running…' if running else '▶ Start Speedtest',
+          disabled=running or not available)}</div>
+<div class="gauges">{_gauge_html('down', '↓ Download', 0)}
+{_gauge_html('up', '↑ Upload', 0)}</div>
+<div class="gaugescale">{e(SPEEDTEST_SCALE)}</div></div>""")
+    parts.append(_speedtest_history_html())
     parts.append(f'<p class="terms">{e(SPEEDTEST_TERMS)}</p>')
     return page(session, "Speedtest", "".join(parts), "speedtest", state,
                 lede="Official Ookla Speedtest, measured on this server.")
-
 
 
 def backup_page(session, state):
@@ -1825,8 +2099,9 @@ class PanelHandler(BaseHTTPRequestHandler):
                 return self.redirect("/login")
             if path == "/speedtest/status":
                 # Auth above, and no load_state(): this is polled every
-                # 1.5s during a run and needs nothing from state.
-                return self.send_json(speedtest_status())
+                # 500ms during a run and needs nothing from state. The
+                # session decides whose live numbers these are.
+                return self.send_json(speedtest_status(session))
             state = manage.load_state()          # fresh, every request
             parts = [urllib.parse.unquote(p) for p in path.split("/") if p]
             if path == "/":
@@ -2126,7 +2401,11 @@ class PanelHandler(BaseHTTPRequestHandler):
         if path == "/speedtest/run":
             # CSRF and auth were checked in do_POST. This only starts
             # the thread; the page it redirects to polls the status.
-            if not start_speedtest():
+            run_id = start_speedtest()
+            if run_id:
+                # This session alone sees the live test and its result.
+                session["speedtest_run"] = run_id
+            else:
                 self.flash(session, "warn", "A Speedtest is already "
                            "running in this panel — one at a time.")
             return self.redirect("/speedtest")

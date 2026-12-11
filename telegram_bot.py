@@ -24,6 +24,7 @@ import contextlib
 import datetime
 import html
 import importlib.util
+import inspect
 import io
 import json
 import math
@@ -212,6 +213,75 @@ def _st_concurrent(message):
     return bool(re.search(r"already|in progress|another speedtest|"
                           r"concurrent|is running", str(message),
                           re.IGNORECASE))
+
+SPEEDTEST_PHASES = {
+    "starting": ("🔎", "Finding server"),
+    "ping": ("🏓", "Ping"),
+    "download": ("⬇️", "Download"),
+    "upload": ("⬆️", "Upload"),
+    "result": ("🏁", "Finishing up"),
+}
+SPEEDTEST_EDIT_INTERVAL = 2.0   # seconds between live message edits
+
+
+def _st_accepts_progress(fn):
+    """True if run_speedtest can be called as fn(progress=...).
+
+    Decided from the signature, never by trying and catching TypeError:
+    a failed-looking call may already have run a real, bandwidth-burning
+    test, and retrying it plain would run a second one."""
+    if fn is None:
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    param = params.get("progress")
+    if param is not None:
+        return param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                              inspect.Parameter.KEYWORD_ONLY)
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD
+               for p in params.values())
+
+
+def _st_fraction(value):
+    number = _st_number(value)
+    return None if number is None else max(0.0, min(1.0, number))
+
+
+def _st_nonnegative(value):
+    number = _st_number(value)
+    return number if number is not None and number >= 0 else None
+
+
+def _st_snapshot(value):
+    """One live-progress snapshot from manage.py, sanitised, or None.
+
+    Known phases and keys only; fractions clamped, speeds finite and
+    non-negative, strings trimmed and capped. The card renders whatever
+    survives, so a stray event can never break (or bloat) the message."""
+    if not isinstance(value, dict):
+        return None
+    phase = str(value.get("phase") or "").strip().lower()
+    if phase not in SPEEDTEST_PHASES:
+        return None
+    snap = {"phase": phase,
+            "overall": _st_fraction(value.get("overall")),
+            "progress": _st_fraction(value.get("progress")),
+            "elapsed_s": _st_nonnegative(value.get("elapsed_s")) or 0.0}
+    for key in ("server_name", "server_location", "server_country", "isp"):
+        raw = value.get(key)
+        snap[key] = ("" if raw is None else str(raw)).strip()[:200]
+    for key in ("ping_ms", "jitter_ms", "download_mbps", "upload_mbps"):
+        snap[key] = _st_nonnegative(value.get(key))
+    return snap
+
+
+def _st_emoji_bar(fraction, width=12):
+    if fraction is None:
+        return "⬜" * width
+    filled = int(round(max(0.0, min(1.0, fraction)) * width))
+    return "🟦" * filled + "⬜" * (width - filled)
 
 
 # --------------------------------------------------------------------------
@@ -423,12 +493,6 @@ class Panel:
             f" · Hysteria2 {counts['hysteria']}",
             "<i>DNSTT and OpenVPN share the SSH accounts.</i>",
         ]
-        last, _error = self._speedtest_last()
-        if last:
-            lines += ["", f"🚀 Speedtest ↓ <b>"
-                      f"{_st_mbps(last.get('download_mbps'))}</b> · ↑ <b>"
-                      f"{_st_mbps(last.get('upload_mbps'))}</b> Mbps"
-                      f" · ping {_st_ms(last.get('ping_ms'))} ms"]
         keys = list(PROTOCOLS)
         rows = [[btn(PROTOCOLS[k][0], f"p|{k}") for k in keys[i:i + 2]]
                 for i in range(0, len(keys), 2)]
@@ -514,13 +578,6 @@ class Panel:
                          f" · ↑ {esc(mg.format_bytes(traffic[1]))}")
             lines.append(f"📅 Month ↓ {esc(mg.format_bytes(traffic[2]))}"
                          f" · ↑ {esc(mg.format_bytes(traffic[3]))}")
-        last, _error = self._speedtest_last()
-        if last:
-            lines += ["", f"🚀 Speedtest ↓ <b>"
-                      f"{_st_mbps(last.get('download_mbps'))}</b> · ↑ <b>"
-                      f"{_st_mbps(last.get('upload_mbps'))}</b> Mbps"
-                      f" · ping {_st_ms(last.get('ping_ms'))} ms",
-                      f"<i>{esc(_st_time(last.get('timestamp')))}</i>"]
         return fit(lines), kb([btn("🚀 Speedtest", "speedtest")],
                               [btn("🔌 Ports", "ports"),
                                btn("📈 Status", "status")],
@@ -546,14 +603,17 @@ class Panel:
         return fit(lines), kb([btn("⬅️ Main menu", "menu")])
 
     # -- Ookla Speedtest ---------------------------------------------------
-    # manage.run_speedtest() -> dict (ManageError on concurrent run,
-    # timeout or CLI failure); manage.last_speedtest() -> dict | None.
+    # manage.run_speedtest(progress=None) -> dict (ManageError on
+    # concurrent run, timeout or CLI failure), calling progress with
+    # a live snapshot dict per event when given one; an older manage.py
+    # without the keyword is called plain. speedtest_history() -> up to 20 result
+    # dicts, newest first (last_speedtest() alone on an older core).
     # The run itself is started by the Telegram layer below, in a
     # thread, because only it knows which message to edit afterwards.
 
     def _speedtest_last(self):
         """(result-or-None, error-or-None). A missing API or an unreadable
-        cache must never take the dashboard down with it."""
+        cache must never take the history screen down with it."""
         fn = getattr(self.mg, "last_speedtest", None)
         if fn is None:
             return None, None
@@ -562,6 +622,23 @@ class Panel:
         except Exception as exc:
             return None, str(exc) or exc.__class__.__name__
         return (result if isinstance(result, dict) and result else None), None
+
+    def _speedtest_history(self):
+        """(results newest first, error-or-None), at most 20.
+
+        manage.speedtest_history() when it exists; an older manage.py
+        falls back to just the cached last result, if any."""
+        fn = getattr(self.mg, "speedtest_history", None)
+        if fn is None:
+            last, error = self._speedtest_last()
+            return ([last] if last else []), error
+        try:
+            rows = fn()
+        except Exception as exc:
+            return [], str(exc) or exc.__class__.__name__
+        if not isinstance(rows, (list, tuple)):
+            return [], None
+        return [r for r in rows if isinstance(r, dict) and r][:20], None
 
     def claim_speedtest(self):
         with self._speedtest_guard:
@@ -574,7 +651,7 @@ class Panel:
         with self._speedtest_guard:
             self._speedtest_running = False
 
-    def do_speedtest(self):
+    def do_speedtest(self, progress=None):
         """The blocking run, for the worker thread only. Called direct,
         never through _quiet(): redirect_stdout is process-wide, so
         capturing a 30-second run would swallow the whole bot's output
@@ -583,7 +660,9 @@ class Panel:
         if fn is None:
             raise RuntimeError("manage.py on this server has no Ookla "
                                "Speedtest yet — update the script first")
-        result = fn()
+        result = (fn(progress=progress)
+                  if progress is not None and _st_accepts_progress(fn)
+                  else fn())
         if not isinstance(result, dict) or not result:
             raise RuntimeError("Speedtest finished but returned no result")
         return result
@@ -594,10 +673,10 @@ class Panel:
         loss = _st_number(result.get("packet_loss"))
         lines = [
             f"⬇️ <b>{_st_mbps(down)}</b> Mbps  download",
-            f"<code>{bar((down or 0) / 1000, 16)}</code>",
+            f"<code>{bar(math.log10(down) / 4 if down and down > 1 else 0, 16)}</code>",
             f"⬆️ <b>{_st_mbps(up)}</b> Mbps  upload",
-            f"<code>{bar((up or 0) / 1000, 16)}</code>",
-            "<i>bars to 1 Gbps</i>",
+            f"<code>{bar(math.log10(up) / 4 if up and up > 1 else 0, 16)}</code>",
+            "<i>log bars · 10 · 100 · 1,000 · 10,000 Mbps</i>",
             "",
             f"🏓 Ping <b>{_st_ms(result.get('ping_ms'))} ms</b>"
             f" · jitter {_st_ms(result.get('jitter_ms'))} ms",
@@ -631,25 +710,28 @@ class Panel:
         return lines
 
     def speedtest_screen(self, result=None, fresh=False):
-        """Last result plus a Run button, or the fresh card. Tapping
-        Speedtest never burns bandwidth by itself."""
-        error = None
-        if result is None and not fresh:
-            result, error = self._speedtest_last()
+        """A clean Start screen, or the just-measured card after a run.
+
+        Deliberately no last result here, ever: opening Speedtest is a
+        blank test page until Start is tapped, and earlier tests live
+        only behind History. Tapping Speedtest never burns bandwidth
+        by itself."""
         available = getattr(self.mg, "run_speedtest", None) is not None
         lines = ["🚀 <b>Ookla Speedtest</b>"]
         if fresh and result:
-            lines.append("<i>just measured</i>")
-        elif result:
-            lines.append("<i>last result</i>")
-        lines.append("")
-        if error:
-            lines += [f"🟡 The cached result could not be read: "
-                      f"{esc(error)}", ""]
-        if result:
+            lines += ["<i>just measured</i>", ""]
             lines += self._speedtest_lines(result)
-        elif not error:
-            lines.append("<i>No test yet on this server.</i>")
+        else:
+            result = None
+            lines += ["",
+                      "⬇️ <b>0</b> Mbps  download",
+                      "⬆️ <b>0</b> Mbps  upload",
+                      "🏓 Ping <b>— ms</b>",
+                      "",
+                      "<i>Ready. Start runs a fresh test on this server "
+                      "— ping, download, then upload, about 30 seconds, "
+                      "with live numbers. Earlier tests are in "
+                      "History.</i>"]
         if not available:
             lines += ["", "🟡 manage.py on this server has no Ookla "
                           "Speedtest yet — update the script first."]
@@ -659,11 +741,58 @@ class Panel:
         if url:
             rows.append([{"text": "🔗 Ookla result", "url": url}])
         if available:
-            rows.append([btn("🔄 Run again" if result else "▶️ Run Speedtest",
-                             "speedtest|run")])
+            rows.append([btn("🔄 Run again" if result
+                             else "▶️ Start Speedtest", "speedtest|run")])
+        rows.append([btn("🕘 History", "speedtest|history|0")])
         rows.append([btn("⬅️ System", "system"),
                      btn("⚡ Main menu", "menu")])
         return fit(lines), kb(*rows)
+
+    def speedtest_history_screen(self, page=0):
+        """Earlier tests, newest first, ten a page (20 kept)."""
+        rows, error = self._speedtest_history()
+        per = 10
+        pages = max(1, (len(rows) + per - 1) // per)
+        page = max(0, min(int(page or 0), pages - 1))
+        lines = ["🕘 <b>Speedtest history</b>",
+                 f"<i>{len(rows)} test(s), newest first"
+                 + (f" · page {page + 1}/{pages}" if pages > 1 else "")
+                 + "</i>", ""]
+        if error:
+            lines.append(f"🟡 The history could not be read: {esc(error)}")
+        elif not rows:
+            lines.append("<i>No tests yet on this server.</i>")
+        for index, result in enumerate(rows[page * per:(page + 1) * per],
+                                       page * per + 1):
+            server = str(result.get("server_name") or "").strip()[:80]
+            place = ", ".join(
+                str(result.get(k) or "").strip()[:60]
+                for k in ("server_location", "server_country")
+                if str(result.get(k) or "").strip())
+            lines.append(f"<b>{index}. "
+                         f"{esc(_st_time(result.get('timestamp')))}</b>")
+            lines.append(f"⬇️ <b>{_st_mbps(result.get('download_mbps'))}</b>"
+                         f" · ⬆️ <b>{_st_mbps(result.get('upload_mbps'))}</b>"
+                         f" Mbps · 🏓 {_st_ms(result.get('ping_ms'))} ms")
+            detail = "🖥 " + esc(server or "Speedtest server")
+            if place:
+                detail += f" · {esc(place)}"
+            url = _st_url(result.get("result_url"))
+            if url:
+                detail += (f' · 🔗 <a href="'
+                           f'{html.escape(url, quote=True)}">Ookla</a>')
+            lines += [detail, ""]
+        nav = []
+        if page > 0:
+            nav.append(btn("⬅️ Newer", f"speedtest|history|{page - 1}"))
+        if page + 1 < pages:
+            nav.append(btn("Older ➡️", f"speedtest|history|{page + 1}"))
+        buttons = [nav] if nav else []
+        if getattr(self.mg, "run_speedtest", None) is not None:
+            buttons.append([btn("▶️ Start Speedtest", "speedtest|run")])
+        buttons.append([btn("🚀 Speedtest", "speedtest"),
+                        btn("⚡ Main menu", "menu")])
+        return fit(lines), kb(*buttons)
 
     def speedtest_running_screen(self):
         # No buttons on purpose: this message is edited into the result,
@@ -676,12 +805,52 @@ class Panel:
                 "responsive meanwhile; /menu opens a fresh panel.</i>",
                 kb())
 
+    def speedtest_live_screen(self, snapshot):
+        """The live card for one progress snapshot. Same shape every
+        phase -- placeholders included -- so the message edits in place
+        without jumping around. No buttons, for the running screen's
+        reason: this message is edited into the final result."""
+        snap = _st_snapshot(snapshot) or _st_snapshot({"phase": "starting"})
+        icon, label = SPEEDTEST_PHASES[snap["phase"]]
+        fraction = (snap["overall"] if snap["overall"] is not None
+                    else snap["progress"])
+        scope = ("overall" if snap["overall"] is not None
+                 else label.lower() if fraction is not None else "working")
+        percent = ("—" if fraction is None
+                   else f"{fraction * 100:.0f}%")
+        lines = ["🚀 <b>Ookla Speedtest</b>  <i>live</i>", "",
+                 f"{icon} <b>{label}</b>",
+                 f"{_st_emoji_bar(fraction)}  <b>{percent}</b> "
+                 f"<i>{scope}</i>", ""]
+        place = ", ".join(snap[k] for k in ("server_location",
+                                            "server_country") if snap[k])
+        if snap["server_name"] or place:
+            lines.append("🖥 <b>"
+                         + esc(snap["server_name"] or "Speedtest server")
+                         + "</b>" + (f" · {esc(place)}" if place else ""))
+        else:
+            lines.append("🖥 <i>Finding the nearest Ookla server…</i>")
+        if snap["isp"]:
+            lines.append(f"🌐 ISP {esc(snap['isp'])}")
+        lines += [
+            f"🏓 Ping <b>{_st_ms(snap['ping_ms'])} ms</b>"
+            f" · jitter {_st_ms(snap['jitter_ms'])} ms",
+            f"⬇️ <b>{_st_mbps(snap['download_mbps'])}</b> Mbps  download",
+            f"⬆️ <b>{_st_mbps(snap['upload_mbps'])}</b> Mbps  upload",
+            f"⏱ {snap['elapsed_s']:.0f}s elapsed",
+            "",
+            "<i>Live numbers, updated every couple of seconds — this "
+            "message becomes the final result. The bot stays responsive "
+            "meanwhile; /menu opens a fresh panel.</i>",
+        ]
+        return fit(lines), kb()
+
     def speedtest_error_screen(self, message):
         if _st_concurrent(message):
             body = ("⏳ <b>A Speedtest is already running</b>\n\n"
                     "One at a time — terminal, web panel and here share "
                     "the same lock. Give it about 30 seconds, then look "
-                    "again: the result is cached.")
+                    "again: the result lands in History.")
         else:
             body = ("🟡 <b>Speedtest did not finish</b>\n\n"
                     + esc(message)
@@ -1524,7 +1693,14 @@ class Panel:
         if action == "speedtest":
             # "speedtest|run" never lands here from Telegram: the
             # transport intercepts it, because running needs a thread
-            # and a message to edit. Anything else shows the screen.
+            # and a message to edit. History is paged; anything
+            # else shows the clean Start screen.
+            if len(parts) > 1 and parts[1] == "history":
+                try:
+                    page = int(parts[2]) if len(parts) > 2 else 0
+                except ValueError:
+                    page = 0
+                return self.speedtest_history_screen(page), None, False
             return self.speedtest_screen(), None, False
         if action == "dnstt":
             sub = parts[1] if len(parts) > 1 else None
@@ -1682,7 +1858,8 @@ class Telegram:
         Polling is single-threaded, so a synchronous 30-second run would
         freeze every button and delay the callback answer past what
         Telegram likes. The thread touches no flows and no toast —
-        only the panel's Speedtest guard and one edit at the end."""
+        only the panel's Speedtest guard, throttled live edits of this
+        one message, and the final edit at the end."""
         if not self.panel.claim_speedtest():
             self._show(chat_id, message_id, self.panel.speedtest_error_screen(
                 "a speedtest is already running"))
@@ -1701,10 +1878,57 @@ class Telegram:
         thread.start()
         return thread
 
+    def _speedtest_progress_callback(self, chat_id, message_id,
+                                     interval=None, clock=time.monotonic):
+        """The progress= callback handed to manage.run_speedtest().
+
+        Telegram rate-limits edits, so at most one edit per interval
+        (2s), counted from the running screen just shown; identical
+        text is skipped, the "result" snapshot is left to the final
+        card that follows it immediately, and every failure -- a 429,
+        a deleted message, "not modified", a malformed snapshot -- is
+        swallowed with a longer backoff. A callback that raised, or a
+        live edit that fell back to sendMessage the way edit() does,
+        would respectively abort the test or spam the chat; neither
+        may happen for decoration."""
+        if interval is None:
+            interval = SPEEDTEST_EDIT_INTERVAL
+        state = {"next": clock() + interval, "text": None}
+
+        def progress(snapshot):
+            try:
+                snap = _st_snapshot(snapshot)
+                if (snap is None or snap["phase"] == "result"
+                        or not message_id):
+                    return
+                now = clock()
+                if now < state["next"]:
+                    return
+                screen = self.panel.speedtest_live_screen(snap)
+                if screen[0] == state["text"]:
+                    return
+                state["next"] = now + interval
+                state["text"] = screen[0]
+                payload = self._payload(chat_id, screen)
+                payload["message_id"] = message_id
+                try:
+                    # Short timeout: this runs on manage.py's reading
+                    # thread, and a hung edit must not stall the test.
+                    self.call("editMessageText", payload, timeout=5)
+                except Exception:
+                    state["next"] = now + max(interval, 5.0)
+            except Exception:
+                pass
+
+        return progress
+
     def _speedtest_worker(self, chat_id, message_id):
         try:
-            screen = self.panel.speedtest_screen(self.panel.do_speedtest(),
-                                                 fresh=True)
+            progress = (self._speedtest_progress_callback(chat_id,
+                                                           message_id)
+                        if message_id else None)
+            screen = self.panel.speedtest_screen(
+                self.panel.do_speedtest(progress=progress), fresh=True)
         except Exception as exc:
             # ManageError (concurrent / timeout / CLI) and anything else
             # alike: the operator gets the real sentence, token scrubbed.

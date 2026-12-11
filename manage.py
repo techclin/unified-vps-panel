@@ -58,6 +58,7 @@ import html
 import io
 import ipaddress
 import json
+import math
 import os
 import pwd
 import re
@@ -149,6 +150,11 @@ SPEEDTEST_BIN = os.environ.get("VPS_AUTOSCRIPT_SPEEDTEST_BIN",
                                f"{LIB_DIR}/speedtest")
 SPEEDTEST_CACHE = os.environ.get("VPS_AUTOSCRIPT_SPEEDTEST_CACHE",
                                  f"{ETC_DIR}/speedtest-last.json")
+# None means speedtest-history.json beside the cache, so an overridden
+# cache takes its history with it.
+SPEEDTEST_HISTORY = os.environ.get("VPS_AUTOSCRIPT_SPEEDTEST_HISTORY")
+SPEEDTEST_HISTORY_MAX = 20
+SPEEDTEST_TIMEOUT = 120  # seconds, the hard stop for one test
 SPEEDTEST_URL = ("https://install.speedtest.net/app/cli/"
                  "ookla-speedtest-1.2.0-linux-x86_64.tgz")
 SPEEDTEST_SHA256 = "5690596c54ff9bed63fa3732f818a05dbc2db19ad36ed68f21ca5f64d5cfeeb7"
@@ -4464,8 +4470,12 @@ def _parse_speedtest_output(text):
                        if isinstance(o.get("download"), dict)
                        and isinstance(o.get("upload"), dict)), None)
     if result is None:
-        message = next((str(o["message"]) for o in objects
-                        if o.get("message")), "")
+        # A streamed run may carry a warning log line before the real
+        # error; the error is the reason worth showing.
+        messages = [(o.get("type") == "error" or o.get("level") == "error",
+                     str(o["message"])) for o in objects if o.get("message")]
+        message = next((text for is_error, text in messages if is_error),
+                       messages[0][1] if messages else "")
         die("the Ookla Speedtest CLI returned no result"
             + (f": {message[:300]}" if message
                else f" (output: {(text or '').strip()[:300] or 'empty'})"))
@@ -4510,7 +4520,219 @@ def _parse_speedtest_output(text):
     }
 
 
-def run_speedtest():
+def _speedtest_history_path():
+    return SPEEDTEST_HISTORY or os.path.join(
+        os.path.dirname(SPEEDTEST_CACHE) or ".",
+        "speedtest-history.json")
+
+
+def _speedtest_history_entries(entries):
+    """Valid history entries, in the given order, deduped and capped.
+
+    A result URL identifies a test when Ookla gave one, its timestamp
+    otherwise. Entries are stored newest first, in the order the tests
+    actually ran, rather than re-sorted by a timestamp string whose
+    exact format is Ookla's to choose.
+    """
+    seen = set()
+    kept = []
+    for entry in entries or []:
+        if not isinstance(entry, dict) or not entry:
+            continue
+        key = str(entry.get("result_url") or entry.get("timestamp") or "")
+        if key and key in seen:
+            continue
+        if key:
+            seen.add(key)
+        kept.append(entry)
+        if len(kept) >= SPEEDTEST_HISTORY_MAX:
+            break
+    return kept
+
+
+def _read_speedtest_history():
+    try:
+        with open(_speedtest_history_path(), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    return _speedtest_history_entries(data if isinstance(data, list) else [])
+
+
+def speedtest_history():
+    """Past successful tests, newest first, at most 20.
+
+    Each entry has exactly the shape last_speedtest() returns. A
+    server that only has the older speedtest-last.json cache has that
+    one result migrated into the history the first time it is asked
+    for, so the history page is not empty just because the last test
+    predates it; if that write is not possible the result is still
+    returned, and the next successful test (under the speed test
+    flock) migrates it for real.
+    """
+    history = _read_speedtest_history()
+    if history:
+        return history
+    previous = last_speedtest()
+    if not previous:
+        return []
+    history = _speedtest_history_entries([previous])
+    try:
+        atomic_write(_speedtest_history_path(),
+                     json.dumps(history, indent=2) + "\n")
+    except OSError:
+        pass
+    return history
+
+
+def _record_speedtest(result):
+    """Cache a fresh result and put it at the head of the history.
+
+    Called only with the speed test flock held. The old cache is read
+    before it is replaced, so a pre-history result is migrated rather
+    than lost on the first new test.
+    """
+    history = _read_speedtest_history()
+    if not history:
+        previous = last_speedtest()
+        history = [previous] if previous else []
+    history = _speedtest_history_entries([result, *history])
+    atomic_write(SPEEDTEST_CACHE, json.dumps(result, indent=2) + "\n")
+    atomic_write(_speedtest_history_path(),
+                 json.dumps(history, indent=2) + "\n")
+    return history
+
+
+def _speedtest_fraction(value):
+    number = _speedtest_number(value)
+    if number is None or not math.isfinite(number):
+        return None
+    return max(0.0, min(1.0, number))
+
+
+def _speedtest_measurement(value):
+    number = _speedtest_number(value)
+    if number is None or not math.isfinite(number) or number < 0:
+        return None
+    return number
+
+
+def _speedtest_section(obj, name):
+    section = obj.get(name)
+    return section if isinstance(section, dict) else {}
+
+
+def _speedtest_apply_ping(state, section):
+    latency = _speedtest_measurement(section.get("latency"))
+    if latency is not None:
+        state["ping_ms"] = latency
+    jitter = _speedtest_measurement(section.get("jitter"))
+    if jitter is not None:
+        state["jitter_ms"] = jitter
+
+
+def _speedtest_apply_bandwidth(state, way, section):
+    bandwidth = _speedtest_measurement(section.get("bandwidth"))
+    if bandwidth is not None:
+        # Ookla's bandwidth is bytes per second, as in the final parse.
+        state[f"{way}_mbps"] = round(bandwidth * 8 / 1e6, 2)
+
+
+def _speedtest_progress_event(line, state):
+    """Fold one streamed Ookla line into state; True if it is an event.
+
+    With --progress=yes the CLI prints one JSON object per line:
+    testStart, then ping / download / upload updates (a top-level
+    overall progress and that phase's own progress and measurement),
+    then the result. Log lines, warnings and anything unparseable are
+    not events and are left for the final parse / error handling.
+    Measurements already seen stay put: the ping is still shown while
+    downloading, and the download figure while uploading.
+    """
+    line = (line or "").strip()
+    if not line.startswith("{"):
+        return False
+    try:
+        obj = json.loads(line)
+    except ValueError:
+        return False
+    if not isinstance(obj, dict):
+        return False
+    kind = obj.get("type")
+    if kind not in ("testStart", "ping", "download", "upload", "result"):
+        return False
+    server = _speedtest_section(obj, "server")
+    for key, field in (("server_name", "name"),
+                       ("server_location", "location"),
+                       ("server_country", "country")):
+        if server.get(field):
+            state[key] = str(server[field])
+    if obj.get("isp"):
+        state["isp"] = str(obj["isp"])
+    if kind == "testStart":
+        state["phase"] = "starting"
+        overall = _speedtest_fraction(obj.get("progress"))
+        state["overall"] = 0.0 if overall is None else overall
+        state["progress"] = 0.0
+    elif kind == "result":
+        state["phase"] = "result"
+        state["overall"] = 1.0
+        state["progress"] = 1.0
+        _speedtest_apply_ping(state, _speedtest_section(obj, "ping"))
+        for way in ("download", "upload"):
+            _speedtest_apply_bandwidth(
+                state, way, _speedtest_section(obj, way))
+    else:
+        section = _speedtest_section(obj, kind)
+        state["phase"] = kind
+        # None, not the last phase's figure, when this event does not
+        # carry one: a stale percent is worse than no percent.
+        state["progress"] = _speedtest_fraction(section.get("progress"))
+        state["overall"] = _speedtest_fraction(obj.get("progress"))
+        if state["overall"] is None and state["progress"] is not None:
+            # Ookla 1.2.0 sends no top-level progress (proven live:
+            # 99 events, all None), so map the phase fraction onto the
+            # whole test: ping 0-10%, download 10-55%, upload 55-100%.
+            lo, hi = {"ping": (0.0, 0.10), "download": (0.10, 0.55),
+                      "upload": (0.55, 1.0)}[kind]
+            state["overall"] = lo + (hi - lo) * state["progress"]
+        if kind == "ping":
+            _speedtest_apply_ping(state, section)
+        else:
+            _speedtest_apply_bandwidth(state, kind, section)
+    return True
+
+
+def _speedtest_messages(text):
+    messages = []
+    for line in (text or "").splitlines():
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and obj.get("message"):
+            messages.append((obj.get("type") == "error"
+                             or obj.get("level") == "error",
+                             str(obj["message"])))
+    return messages
+
+
+def _speedtest_error_detail(stderr, stdout):
+    """The real reason from a failed run, not the braces around it."""
+    found = {"stderr": _speedtest_messages(stderr),
+             "stdout": _speedtest_messages(stdout)}
+    for messages in found.values():
+        error = next((m for is_error, m in messages if is_error), None)
+        if error:
+            return error
+    if (stderr or "").strip():
+        messages, detail = found["stderr"], stderr.strip()
+    else:
+        messages, detail = found["stdout"], (stdout or "").strip()
+    return messages[0][1] if messages else detail
+
+
+def run_speedtest(progress=None):
     """Run the official Ookla test once, cache it, return the dict.
 
     One at a time across every surface: a nonblocking flock beside the
@@ -4519,7 +4741,27 @@ def run_speedtest():
     numbers -- the second caller is told plainly instead of queueing
     behind a test it cannot see. About 30 seconds normally; 120 is the
     hard stop. Raises ManageError on a concurrent run, a missing binary
-    whose download failed, a timeout, or a CLI/JSON error.
+    whose download failed, a timeout, or a CLI/JSON error. A successful
+    result also goes to the head of speedtest_history(), under the same
+    flock.
+
+    progress, when given, is called with a NEW snapshot dict at launch
+    and on every streamed Ookla event (roughly every 250 ms):
+
+        {"phase": "starting"|"ping"|"download"|"upload"|"result",
+         "overall": float 0-1 or None,     # the whole test
+         "progress": float 0-1 or None,    # the current phase
+         "server_name": str, "server_location": str,
+         "server_country": str, "isp": str,
+         "ping_ms": float|None, "jitter_ms": float|None,
+         "download_mbps": float|None, "upload_mbps": float|None,
+         "elapsed_s": float}
+
+    Values persist as the test moves on (the ping stays during the
+    download, the download figure during the upload), and an exception
+    in the callback never kills the test. A CLI that streams no
+    progress events still works: the caller sees "starting", then the
+    result event if one is printed, and the returned dict either way.
     """
     directory = os.path.dirname(SPEEDTEST_CACHE) or "."
     try:
@@ -4537,40 +4779,314 @@ def run_speedtest():
         # The CLI keeps its accepted-licence state under HOME, and a
         # systemd service may have none.
         env = {**os.environ, "HOME": os.environ.get("HOME") or "/root"}
+        started = time.monotonic()
+        state = {"phase": "starting", "overall": 0.0, "progress": 0.0,
+                 "server_name": "", "server_location": "",
+                 "server_country": "", "isp": "", "ping_ms": None,
+                 "jitter_ms": None, "download_mbps": None,
+                 "upload_mbps": None, "elapsed_s": 0.0}
+
+        def emit():
+            state["elapsed_s"] = time.monotonic() - started
+            if progress is None:
+                return
+            try:
+                progress(dict(state))
+            except Exception:
+                pass  # a panel's redraw bug must not lose the test
+
+        emit()
         try:
-            done = subprocess.run(
+            # --progress is only offered for human-readable and json
+            # (jsonl may ignore it), so json it is: one object per
+            # line, read live below. Its own session, so the hard
+            # timeout can stop the whole tree, not just the parent.
+            proc = subprocess.Popen(
                 [binary, "--accept-license", "--accept-gdpr",
-                 "--format=json", "--progress=no"],
-                capture_output=True, text=True, timeout=120, env=env)
-        except subprocess.TimeoutExpired:
-            die("the Ookla speed test did not finish within 120 seconds "
-                "and was stopped; the link or the chosen server is "
-                "probably stalling")
+                 "--format=json", "--progress=yes",
+                 "--progress-update-interval=250"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, bufsize=1, env=env, start_new_session=True)
         except OSError as exc:
             die(f"the Ookla Speedtest CLI at {binary} could not be run "
                 f"({exc})")
-        if done.returncode != 0:
-            detail = (done.stderr or "").strip() or (done.stdout or "").strip()
-            # A JSON error line carries the real reason; show that, not
-            # the braces around it.
-            for line in detail.splitlines():
+        stdout_lines, stderr_lines = [], []
+
+        def drain_stderr():
+            # Its own thread: a CLI filling the stderr pipe while we
+            # read stdout would otherwise deadlock the test.
+            try:
+                while True:
+                    line = proc.stderr.readline()
+                    if not line:
+                        break
+                    stderr_lines.append(line)
+            except (OSError, ValueError):
+                pass
+
+        def stop_proc():
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
                 try:
-                    obj = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(obj, dict) and obj.get("message"):
-                    detail = str(obj["message"])
+                    proc.kill()
+                except OSError:
+                    pass
+
+        timed_out = threading.Event()
+
+        def expire():
+            if proc.poll() is None:
+                timed_out.set()
+                stop_proc()
+
+        reader = threading.Thread(target=drain_stderr, daemon=True)
+        timer = threading.Timer(SPEEDTEST_TIMEOUT, expire)
+        reader.start()
+        timer.start()
+        try:
+            while True:
+                line = proc.stdout.readline()
+                if not line:
                     break
-            die(f"the Ookla speed test failed (exit {done.returncode})"
+                stdout_lines.append(line)
+                if _speedtest_progress_event(line, state):
+                    emit()
+            returncode = proc.wait()
+        except BaseException:
+            stop_proc()
+            proc.wait()
+            raise
+        finally:
+            timer.cancel()
+            reader.join(timeout=2)
+        if timed_out.is_set():
+            die(f"the Ookla speed test did not finish within "
+                f"{SPEEDTEST_TIMEOUT:g} seconds and was stopped; the "
+                f"link or the chosen server is probably stalling")
+        stdout = "".join(stdout_lines)
+        if returncode != 0:
+            detail = _speedtest_error_detail("".join(stderr_lines), stdout)
+            die(f"the Ookla speed test failed (exit {returncode})"
                 + (f": {detail[:300]}" if detail else ""))
-        result = _parse_speedtest_output(done.stdout)
-        atomic_write(SPEEDTEST_CACHE,
-                     json.dumps(result, indent=2) + "\n")
+        result = _parse_speedtest_output(stdout)
+        _record_speedtest(result)
         return result
 
 
+_SPEEDTEST_LABELS = {"starting": "Starting", "ping": "Ping",
+                     "download": "Download", "upload": "Upload",
+                     "result": "Finishing"}
+# Adaptive speed-bar ceilings, Mbps. A fixed 0-1000 bar pins a 10 Gbit
+# download at full from the first update and a fixed 0-10000 one makes
+# the upload a stub, so each direction gets its own ceiling, raised as
+# the figure climbs and never lowered again during the test.
+_SPEEDTEST_SCALES = (10, 20, 50, 100, 200, 500, 1000, 2000, 5000,
+                     10000, 20000, 50000, 100000)
+
+
+def _speedtest_percent(snapshot):
+    overall = snapshot.get("overall")
+    return overall if overall is not None else snapshot.get("progress")
+
+
+def _speedtest_scale(scales, way, value):
+    scale = scales.get(way, _SPEEDTEST_SCALES[0])
+    if value is not None and value > scale:
+        scale = next((c for c in _SPEEDTEST_SCALES if c >= value), scale)
+        while scale < value:
+            scale *= 2
+        scales[way] = scale
+    return scale
+
+
+def _speedtest_meter(fraction, width, colour):
+    # Not _bar: that one goes red near full, which is right for a quota
+    # and backwards for a speed.
+    fraction = 0.0 if fraction is None else max(0.0, min(1.0, fraction))
+    filled = int(round(fraction * width))
+    return colour("█" * filled) + _dim("░" * (width - filled))
+
+
+def _speedtest_bar_width(inner):
+    return max(10, min(24, inner - 46))
+
+
+def _speedtest_speed_row(snapshot, way, scales, inner):
+    arrow, label, colour = (("↓", "DOWNLOAD", _accent) if way == "download"
+                            else ("↑", "UPLOAD", _good))
+    value = snapshot.get(f"{way}_mbps")
+    scale = _speedtest_scale(scales, way, value)
+    shown = "—" if value is None else f"{value:,.2f} Mbps"
+    fraction = None if value is None else value / scale
+    if inner < 56:
+        return (f"{colour(arrow)} {_num(shown)} "
+                f"{_speedtest_meter(fraction, 8, colour)} "
+                f"{_dim(f'/ {scale:,}')}")
+    bar = _speedtest_bar_width(inner)
+    return (f"{colour(_pad(f'{arrow} {label}', 12))} "
+            f"{_num(shown.rjust(14))}  "
+            f"{_speedtest_meter(fraction, bar, colour)}  "
+            f"{_dim(f'/ {scale:,} Mbps')}")
+
+
+def _speedtest_live_lines(snapshot, width, scales):
+    """The live card, always the same number of lines so it can be
+    redrawn in place whatever the server is called."""
+    inner = width - 4
+    phase = snapshot.get("phase") or "starting"
+    elapsed = snapshot.get("elapsed_s") or 0.0
+    frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+    status = (f"{_accent(frames[int(elapsed * 4) % len(frames)])} "
+              f"{_head(_SPEEDTEST_LABELS.get(phase, phase).upper())}")
+    percent = _speedtest_percent(snapshot)
+    if percent is not None:
+        status += f"   {_num(f'{percent * 100:.0f}%')}"
+        if snapshot.get("overall") is not None:
+            status += _dim(" overall")
+            phase_progress = snapshot.get("progress")
+            if (phase_progress is not None and inner >= 56
+                    and phase in ("ping", "download", "upload")):
+                status += _dim(f" · {phase_progress * 100:.0f}% {phase}")
+    status += _dim(f" · {elapsed:.1f}s")
+    place = ", ".join(part for part in (snapshot.get("server_location"),
+                                        snapshot.get("server_country"))
+                      if part)
+    server = snapshot.get("server_name") or "choosing server…"
+    if place and snapshot.get("server_name"):
+        server += f" — {place}"
+    ping = snapshot.get("ping_ms")
+    ping_text = "—" if ping is None else f"{ping:.2f} ms"
+    if ping is not None and snapshot.get("jitter_ms") is not None:
+        ping_text += f"   ·   jitter {snapshot['jitter_ms']:.2f} ms"
+    shown = "—" if percent is None else f"{percent * 100:.0f}%"
+    if inner < 56:
+        progress_row = (f"{_dim('◐')} {_num(shown)} "
+                        f"{_speedtest_meter(percent, 12, _accent)}")
+    else:
+        progress_row = (f"{_dim(_pad('Progress', 12))} "
+                        f"{_num(shown.rjust(14))}  "
+                        + _speedtest_meter(percent,
+                                           _speedtest_bar_width(inner),
+                                           _accent))
+    rows = [
+        status,
+        _kv("Server", _clip(server, inner - 11)),
+        _kv("ISP", _clip(snapshot.get("isp") or "—", inner - 11)),
+        _kv("Ping", _clip(ping_text, inner - 11)),
+        None,
+        _speedtest_speed_row(snapshot, "download", scales, inner),
+        _speedtest_speed_row(snapshot, "upload", scales, inner),
+        progress_row,
+        _dim(_clip("speed bars auto-scale per direction · "
+                   "scale shown at right", inner)),
+    ]
+    return _box("SPEEDTEST · LIVE", rows, width, style="double")
+
+
+def _speedtest_plain_line(snapshot, changed):
+    phase = snapshot.get("phase") or "starting"
+    if phase == "starting":
+        return "  Speedtest: starting…"
+    parts = [_SPEEDTEST_LABELS.get(phase, phase).lower()]
+    if changed and snapshot.get("server_name"):
+        place = ", ".join(p for p in (snapshot.get("server_location"),
+                                      snapshot.get("server_country")) if p)
+        parts.append(snapshot["server_name"]
+                     + (f" ({place})" if place else ""))
+    if phase == "ping" and snapshot.get("ping_ms") is not None:
+        parts.append(f"{snapshot['ping_ms']:.2f} ms")
+    if phase in ("download", "upload"):
+        value = snapshot.get(f"{phase}_mbps")
+        if value is not None:
+            parts.append(f"{value:,.2f} Mbps")
+    percent = _speedtest_percent(snapshot)
+    if percent is not None:
+        parts.append(f"{percent * 100:.0f}%")
+    parts.append(f"{snapshot.get('elapsed_s') or 0.0:.0f}s")
+    return "  Speedtest: " + " · ".join(parts)
+
+
+def _speedtest_reporter():
+    """(progress callback, finish) for the terminal test.
+
+    A terminal gets the live card redrawn in place, with a ticker so
+    the clock and spinner still move if the CLI goes quiet or streams
+    no progress at all. A pipe or a log gets one plain line per phase
+    and at most one every five seconds, never a screenful of updates.
+    """
+    if not sys.stdout.isatty() or os.environ.get("TERM", "") == "dumb":
+        seen = {"phase": None, "printed": None}
+
+        def report_plain(snapshot):
+            phase = snapshot.get("phase")
+            if phase == "result":
+                return  # the final card is next
+            changed = phase != seen["phase"]
+            elapsed = snapshot.get("elapsed_s") or 0.0
+            if not changed and seen["printed"] is not None \
+                    and elapsed - seen["printed"] < 5:
+                return
+            seen["phase"], seen["printed"] = phase, elapsed
+            print(_speedtest_plain_line(snapshot, changed), flush=True)
+
+        return report_plain, lambda: None
+
+    lock = threading.Lock()
+    stop = threading.Event()
+    scales = {}
+    live = {"snapshot": None, "received": 0.0, "drawn": 0}
+
+    def draw():
+        if live["snapshot"] is None:
+            return
+        snapshot = dict(live["snapshot"])
+        snapshot["elapsed_s"] = ((snapshot.get("elapsed_s") or 0.0)
+                                 + time.monotonic() - live["received"])
+        lines = _speedtest_live_lines(snapshot, _term_width(), scales)
+        out = ["\x1b[?25l" if not live["drawn"]
+               else f"\r\x1b[{live['drawn']}A"]
+        out += [f"\r\x1b[2K{line}\n" for line in lines]
+        sys.stdout.write("".join(out))
+        sys.stdout.flush()
+        live["drawn"] = len(lines)
+
+    def report(snapshot):
+        with lock:
+            live["snapshot"] = dict(snapshot)
+            live["received"] = time.monotonic()
+            draw()
+
+    def tick():
+        while not stop.wait(0.25):
+            try:
+                with lock:
+                    draw()
+            except (OSError, ValueError):
+                return
+
+    ticker = threading.Thread(target=tick, daemon=True)
+    ticker.start()
+
+    def finish():
+        stop.set()
+        ticker.join(timeout=2)
+        with lock:
+            if live["drawn"]:
+                # The live card goes, cursor back: the final card (or
+                # the error) is the thing left on screen.
+                sys.stdout.write(f"\r\x1b[{live['drawn']}A\x1b[J\x1b[?25h")
+                sys.stdout.flush()
+                live["drawn"] = 0
+
+    return report, finish
+
+
 def speedtest(megabytes=None):
-    """The terminal test: official Ookla, then the result card."""
+    """The terminal test: official Ookla live, then the result card.
+
+    Always a fresh test; past ones are in the history, not shown here.
+    """
     print(_accent("  Speedtest.net by Ookla")
           + _dim("  ·  official CLI, multi-stream, about 30 seconds"))
     print(_dim("  Running it accepts Ookla's licence and GDPR terms; "
@@ -4579,29 +5095,11 @@ def speedtest(megabytes=None):
     if megabytes is not None:
         print(_dim(f"  (--mb {megabytes} is ignored: Ookla chooses the "
                    f"test size itself)"))
-    stop = threading.Event()
-    spinner = None
-    if sys.stdout.isatty() and os.environ.get("TERM", "") != "dumb":
-        def spin():
-            frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-            start = time.monotonic()
-            tick = 0
-            while not stop.wait(0.1):
-                tick += 1
-                sys.stdout.write(
-                    f"\r  {_accent(frames[tick % len(frames)])} testing"
-                    f"… {time.monotonic() - start:.0f}s   ")
-                sys.stdout.flush()
-            sys.stdout.write("\r" + " " * 40 + "\r")
-            sys.stdout.flush()
-        spinner = threading.Thread(target=spin, daemon=True)
-        spinner.start()
+    report, finish = _speedtest_reporter()
     try:
-        result = run_speedtest()
+        result = run_speedtest(progress=report)
     finally:
-        stop.set()
-        if spinner is not None:
-            spinner.join(timeout=2)
+        finish()
     width = _term_width()
     server = result["server_name"] or "—"
     if result["server_id"] is not None:
@@ -4635,6 +5133,73 @@ def speedtest(megabytes=None):
         print(f"\n  {_accent('▸')} {_head('Result')}")
         print(result["result_url"])
     return result
+
+
+def _speedtest_when(entry):
+    raw = str(entry.get("timestamp") or "")
+    try:
+        moment = datetime.datetime.fromisoformat(
+            raw.replace("Z", "+00:00") if raw.endswith("Z") else raw)
+    except ValueError:
+        return _clip(raw.replace("T", " "), 16) or "—"
+    if moment.tzinfo is not None:
+        moment = moment.astimezone()  # the server's own clock, like its logs
+    return moment.strftime("%Y-%m-%d %H:%M")
+
+
+def show_speedtest_history():
+    """The terminal history: the last 20 tests, newest first."""
+    history = speedtest_history()
+    width = _term_width()
+    if not history:
+        _print_box("SPEEDTEST · HISTORY",
+                   [_dim("No speed tests yet."),
+                    _dim("Run Speedtest (Ookla); tests are kept here.")],
+                   width, style="double")
+        return history
+
+    def number(entry, key):
+        value = _speedtest_number(entry.get(key))
+        return "—" if value is None else f"{value:,.2f}"
+
+    inner = width - 4
+    rows = []
+    if width >= 68:
+        server_room = inner - 53
+        rows.append(_dim(f"{'#':>2} {'DATE':<16} "
+                         f"{'SERVER':<{server_room}} {'PING ms':>8} "
+                         f"{'↓ Mbps':>11} {'↑ Mbps':>11}"))
+        rows.append(None)
+        for index, entry in enumerate(history, 1):
+            server = _clip(str(entry.get("server_name")
+                               or entry.get("server_location") or "—"),
+                           server_room)
+            rows.append(
+                _dim(f"{index:>2} {_speedtest_when(entry):<16}") + " "
+                + _head(_pad(server, server_room)) + " "
+                + _num(f"{number(entry, 'ping_ms'):>8}") + " "
+                + _num(f"{number(entry, 'download_mbps'):>11}") + " "
+                + _num(f"{number(entry, 'upload_mbps'):>11}"))
+    else:
+        for index, entry in enumerate(history, 1):
+            server = str(entry.get("server_name")
+                         or entry.get("server_location") or "—")
+            rows.append(_clip(f"{index}. {_speedtest_when(entry)} · "
+                              f"{server}", inner))
+            rows.append(_clip(
+                f"   ping {number(entry, 'ping_ms')} ms · "
+                f"↓ {number(entry, 'download_mbps')} · "
+                f"↑ {number(entry, 'upload_mbps')} Mbps", inner))
+    _print_box("SPEEDTEST · HISTORY", rows, width, style="double")
+    links = [(index, str(entry["result_url"]))
+             for index, entry in enumerate(history, 1)
+             if entry.get("result_url")]
+    if links:
+        # Unboxed and unwrapped, numbered as in the table.
+        print(f"\n  {_accent('▸')} {_head('Result links')}")
+        for index, url in links:
+            print(f"{index}. {url}")
+    return history
 
 
 # --- Speed limit (tc) ------------------------------------------------------
@@ -5902,6 +6467,8 @@ def _system_menu(state):
         ("System information", "", lambda: system_info(state)),
         ("Bandwidth", "vnstat", bandwidth),
         ("Speedtest (Ookla)", "official", lambda: speedtest()),
+        ("Speedtest history", "last 20",
+         lambda: show_speedtest_history()),
         ("Change domain", "", lambda: change_domain(
             state, _ask("new domain"))),
         ("Fix TLS certificate", "", lambda: fix_cert(state)),
@@ -6159,6 +6726,7 @@ def build_parser():
                    help="ignored: the official Ookla CLI chooses "
                         "the test size itself (kept so old "
                         "commands still run)")
+    sub.add_parser("speedtest-history")
     p = sub.add_parser("limit-speed")
     p.add_argument("action", choices=("set", "clear", "status", "apply"))
     p.add_argument("mbps", type=float, nargs="?")
@@ -6307,6 +6875,8 @@ def main(argv=None):
         kick(state, args.kind, args.name)
     elif command == "speedtest":
         speedtest(args.mb)
+    elif command == "speedtest-history":
+        show_speedtest_history()
     elif command == "limit-speed":
         return limit_speed(state, args.action, args.mbps)
     elif command == "autobackup":
