@@ -505,7 +505,7 @@ class Panel:
             [btn("💾 Backup", "backup"),
              btn("📜 Banner Message", "banner")],
             [btn("🔁 Auto Reboot", "autoreboot"),
-             btn("🔄 Refresh", "menu")],
+             btn("🔄 Refresh", "refresh|menu")],
         ]
         return fit(lines), kb(*rows)
 
@@ -554,7 +554,7 @@ class Panel:
         optional.append(f"{'🟢' if active else '⚪'} SlowDNS (iodine) — "
                         + ("on" if active else "off, optional"))
         lines += ["", "<b>Optional</b>"] + optional
-        rows = [[btn("🔄 Refresh", "status"), btn("🔌 Ports", "ports")]]
+        rows = [[btn("🔄 Refresh", "refresh|status"), btn("🔌 Ports", "ports")]]
         if not state.get("dnstt", {}).get("enabled"):
             rows.append([btn("🛰 Setup DNSTT", "dnstt|setup")])
         rows.append([btn("⬅️ Main menu", "menu")])
@@ -927,7 +927,8 @@ class Panel:
                           "SSH sessions it shares.</i>"]
         back = f"p|{proto}" if proto else "menu"
         return fit(lines), kb([btn("🔄 Refresh",
-                                   f"online|{proto}" if proto else "online")],
+                                   f"refresh|online|{proto}" if proto
+                                   else "refresh|online")],
                               [btn("⬅️ Back", back)])
 
     def expired_screen(self, proto=None):
@@ -1395,7 +1396,7 @@ class Panel:
         rows = [buttons[:2], buttons[2:]]
         if status["enabled"]:
             rows.append([btn("⏻ Disable auto reboot", "autoreboot|off")])
-        rows += [[btn("🔄 Refresh", "autoreboot")],
+        rows += [[btn("🔄 Refresh", "refresh|autoreboot")],
                  [btn("⬅️ Main menu", "menu")]]
         return fit(lines), kb(*rows)
 
@@ -1763,6 +1764,28 @@ class Panel:
             return self.dashboard(), None, True
         if action == "menu":
             return self.dashboard(), None, True
+        if action == "refresh":
+            # Refresh buttons re-render the same screen; the transport
+            # edits the tapped message in place. The timestamp makes
+            # the tap visible even when nothing else changed.
+            target = parts[1] if len(parts) > 1 else ""
+            if target == "menu":
+                screen, clear = self.dashboard(), True
+            elif target == "status":
+                screen, clear = self.status_screen(), False
+            elif target == "online":
+                screen = self.online_screen(
+                    parts[2] if len(parts) > 2 else None)
+                clear = False
+            elif target == "autoreboot":
+                screen, clear = self.auto_reboot_screen(), False
+            else:
+                raise ValueError("that button is out of date — tap /menu")
+            self.toast = "Refreshed"
+            text, keyboard = screen
+            return (text + f"\n\n🕐 Updated "
+                    f"{datetime.datetime.now():%H:%M:%S}",
+                    keyboard), None, clear
         if action == "status":
             return self.status_screen(), None, False
         if action == "system":
@@ -1905,8 +1928,19 @@ class Telegram:
             data=json.dumps(payload or {}).encode(),
             headers={"Content-Type": "application/json"},
             method="POST")
-        with self._opener(request, timeout=timeout) as response:
-            body = json.loads(response.read().decode("utf-8", "replace"))
+        try:
+            with self._opener(request, timeout=timeout) as response:
+                raw = response.read()
+        except urllib.error.HTTPError as exc:
+            # Telegram answers 400 with a JSON description ("message
+            # is not modified", ...); urlopen raises before we can
+            # read it, which used to hide the reason and make edit()
+            # spam a new message on an unchanged Refresh. Auth
+            # codes stay HTTPError so poll() can stop on a bad token.
+            if exc.code in (401, 403, 404):
+                raise
+            raw = exc.read()
+        body = json.loads(raw.decode("utf-8", "replace"))
         if not body.get("ok"):
             raise RuntimeError(self._scrub(
                 f"Telegram {method} failed: {body.get('description', body)}"))
@@ -1929,9 +1963,15 @@ class Telegram:
         try:
             return self.call("editMessageText", payload)
         except Exception as exc:
-            if "message is not modified" in str(exc):
-                return None
-            return self.send(chat_id, screen)
+            reason = str(exc).lower()
+            if "message is not modified" in reason:
+                return None        # unchanged: never spam a new one
+            if any(x in reason for x in (
+                    "message to edit not found",
+                    "message can't be edited",
+                    "message_id_invalid")):
+                return self.send(chat_id, screen)   # deleted / too old
+            raise
 
     def error_screen(self, exc):
         return (f"🟡 <b>That did not work</b>\n\n{esc(self._scrub(exc))}",
