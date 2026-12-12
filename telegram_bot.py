@@ -889,7 +889,8 @@ class Panel:
                 if ips:
                     lines.append(
                         f"🟢 <b>{esc(TITLES[acct['protocol']])}</b> "
-                        f"<code>{esc(acct['name'])}</code> — {len(ips)} IP(s)"
+                        f"<code>{esc(acct['name'])}</code> — {len(ips)} IP(s), "
+                        f"{len(mg.ip_limit_clusters(ips))} network(s) for the limit"
                         f"\n    <code>{esc(', '.join(sorted(ips)))}</code>")
         if kind in (None, "hysteria"):
             devices = mg._hysteria_devices(state)

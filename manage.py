@@ -2535,6 +2535,42 @@ def online_ips(acct, log_seen=None):
     return set(log_seen.get(label, ()))
 
 
+def ip_limit_clusters(ips):
+    """{network: {addresses}} -- how an Xray IP limit is really counted.
+
+    A phone on carrier CGNAT is not one address. Proven live on Three UK
+    (SMARTY): one phone, one DarkTunnel session, held connections from
+    seven adjacent addresses in a single /24 at the same time, because
+    the carrier NAT pool hands out a different public address per flow.
+    Counting raw addresses disabled a limit-2 account within seconds.
+    So a limit counts networks: IPv4 /24, IPv6 /64 (one subscriber
+    prefix). The stats API is reference-counted -- an address is listed
+    only while a connection from it is actually open -- so a phone that
+    later moves to another pool does not stack up old networks.
+    Honest price: two people sharing an account from behind the same
+    carrier /24 look like one, and Xray offers no device identity that
+    could tell them apart. Different networks still count separately.
+    """
+    clusters = {}
+    for ip in ips or ():
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            continue
+        bits = 24 if addr.version == 4 else 64
+        network = str(ipaddress.ip_network(f"{addr}/{bits}", strict=False))
+        clusters.setdefault(network, set()).add(str(addr))
+    return clusters
+
+
+def _ip_limit_reason(ips, limit):
+    clusters = ip_limit_clusters(ips)
+    detail = "; ".join(f"{net}: {', '.join(sorted(addrs))}"
+                       for net, addrs in sorted(clusters.items()))
+    return (f"IP limit: {len(clusters)} networks ({detail}) "
+            f"over a limit of {limit}")
+
+
 
 def _dropbear_session_users(log_path=None):
     """{pid: username} from Dropbear auth log lines.
@@ -2805,7 +2841,7 @@ def enforce_ssh(state, sessions=None):
 
 # --- All-protocol limit enforcement ---------------------------------------
 # Each daemon allows a different honest mechanism. Xray is counted in
-# distinct source IPs (one phone opens many connections) and has no
+# source networks, /24 or /64 (one CGNAT phone is many addresses) and has no
 # kick-one-IP API, so sharing past the limit disables the account.
 # Hysteria reports devices and can kick an account. OpenVPN can refuse
 # in client-connect, before the tunnel is usable, and its loopback
@@ -2821,11 +2857,15 @@ def xray_ip_violations(state, log_seen=None):
     if not limited:
         return []
     if log_seen is None:
-        log_seen = parse_access_log(read_access_log_tail())
+        # Fallback only, when the live API lists nothing: two minutes,
+        # not ten, so a network the phone already left cannot stack
+        # up against the one it moved to.
+        log_seen = parse_access_log(read_access_log_tail(),
+                                    window_minutes=2)
     out = []
     for acct in limited:
         ips = online_ips(acct, log_seen)
-        if len(ips) > acct["ip_limit"]:
+        if len(ip_limit_clusters(ips)) > acct["ip_limit"]:
             out.append((acct, ips))
     return out
 
@@ -2842,9 +2882,7 @@ def enforce_xray_ip_limits(state, log_seen=None):
         ips = wanted.get((acct["protocol"], acct["name"]))
         if not ips or acct.get("disabled"):
             continue
-        reason = (f"IP limit: {len(ips)} addresses "
-                  f"({', '.join(sorted(ips))}) over a limit of "
-                  f"{acct['ip_limit']}")
+        reason = _ip_limit_reason(ips, acct["ip_limit"])
         acct["disabled"] = True
         acct["disabled_reason"] = reason
         actions.append(f"disabled {acct['protocol']} {acct['name']}: {reason}")
@@ -3160,7 +3198,8 @@ def enforce(state, counters=None, log_seen=None, sessions=None,
             usage_changed = True  # last_counter may still have moved
     if check_ips and log_seen is None and any(
             a.get("ip_limit") and is_active(a) for a in state["xray"]):
-        log_seen = parse_access_log(read_access_log_tail())
+        log_seen = parse_access_log(read_access_log_tail(),
+                                    window_minutes=2)
     for acct in state["xray"]:
         if acct.get("disabled"):
             continue
@@ -3172,10 +3211,8 @@ def enforce(state, counters=None, log_seen=None, sessions=None,
                       f"{format_bytes(acct['quota_bytes'])}")
         elif check_ips and acct.get("ip_limit"):
             ips = online_ips(acct, log_seen if log_seen is not None else {})
-            if len(ips) > acct["ip_limit"]:
-                reason = (f"IP limit: {len(ips)} addresses "
-                          f"({', '.join(sorted(ips))}) over a limit of "
-                          f"{acct['ip_limit']}")
+            if len(ip_limit_clusters(ips)) > acct["ip_limit"]:
+                reason = _ip_limit_reason(ips, acct["ip_limit"])
         if reason:
             acct["disabled"] = True
             acct["disabled_reason"] = reason
@@ -3322,7 +3359,8 @@ def online(state, kind=None):
         if ips:
             found = True
             print(f"{acct['protocol']:<12} {acct['name']}  "
-                  f"{len(ips)} IP(s): {', '.join(sorted(ips))}")
+                  f"{len(ips)} IP(s), {len(ip_limit_clusters(ips))} "
+                  f"network(s) for the limit: {', '.join(sorted(ips))}")
     if kind in (None, "hysteria"):
         active = [a for a in state.get("hysteria", []) if is_active(a)]
         if active:
