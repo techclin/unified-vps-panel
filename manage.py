@@ -649,7 +649,7 @@ def _banner(width=None):
     width = width or _term_width()
     if width < 64:
         rows = [_head("UNIFIED · VPS PANEL"),
-                _dim("premium tunnel panel · Ubuntu 22.04/24.04")]
+                _dim("premium tunnel panel · Ubuntu 22.04/24.04/26.04")]
         return _box("", rows, width, style="double")
     side = ["", _head("U N I F I E D  P A N E L"),
             _accent("premium tunnel panel"),

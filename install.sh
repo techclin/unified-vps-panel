@@ -47,7 +47,7 @@
 # enforcement, expiry pruning, autobackup, and optional auto
 # reboot (6h/12h/24h/30d, off by default, owned by manage.py).
 #
-# Supported: Ubuntu 22.04 and 24.04, x86_64 (fresh VPS recommended; other
+# Supported: Ubuntu 22.04, 24.04 and 26.04, x86_64 (fresh VPS recommended; other
 # architectures are refused before anything is changed, because the
 # Hysteria2 binary is pinned for amd64 only). Run as root:
 #   ./install.sh
@@ -60,7 +60,7 @@ REPO_RAW="${VPS_AUTOSCRIPT_RAW:-https://raw.githubusercontent.com/techclin/unifi
 # sha256 of the component files in this repo; update these in the same
 # commit whenever manage.py, ssh_ws_proxy.py, ssh_payload_proxy.py,
 # telegram_bot.py, udp53_mux.py or web_panel.py changes.
-MANAGE_SHA256="32730bb8d23af5e3fd04c69b1e7a0c119ed82bc846e0afe2bfff36526a47e6ce"
+MANAGE_SHA256="c447c5b6d27df57d66f3f8e36aab9d689708ca79e7f4893c1c3395c8bfa6ce23"
 WS_SHA256="a8163f8178a98b9fb6c966114fbb0c688e9651799e1b993e351aff82f372a9f7"
 TELEGRAM_SHA256="179410e93e828311a50ef8c14ff52c9ca24d966fef3ae75b15a121de08a4dfcc"
 UDP53_SHA256="cef5f7b6b66160de36517c90513b182b452503f9018b4f874161fce25b814680"
@@ -146,8 +146,8 @@ exec > >(tee -a "$LOG_FILE") 2>&1
 # --- releases like 22.04.5 still match 22.04) ---------------------------
 # shellcheck disable=SC1091
 source /etc/os-release
-if [[ "${ID:-}" != "ubuntu" || ( "${VERSION_ID:-}" != "22.04" && "${VERSION_ID:-}" != "24.04" ) ]]; then
-    die "unsupported OS: ${PRETTY_NAME:-unknown}. This supports Ubuntu 22.04 and 24.04 only; refusing cleanly instead of half-installing."
+if [[ "${ID:-}" != "ubuntu" || ( "${VERSION_ID:-}" != "22.04" && "${VERSION_ID:-}" != "24.04" && "${VERSION_ID:-}" != "26.04" ) ]]; then
+    die "unsupported OS: ${PRETTY_NAME:-unknown}. This supports Ubuntu 22.04, 24.04 and 26.04 only; refusing cleanly instead of half-installing."
 fi
 log "Ubuntu $VERSION_ID confirmed (${PRETTY_NAME})"
 
@@ -166,7 +166,10 @@ fi
 valid_domain() {
     [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]]
 }
-have_tty() { [[ -r /dev/tty && -w /dev/tty ]]; }
+# Opening it is the test, not its mode bits: /dev/tty is 0666 even with
+# no controlling terminal (ssh without a tty, cloud-init, a detached
+# run), where -r/-w pass and the first real write dies with ENXIO.
+have_tty() { ( : <> /dev/tty ) 2>/dev/null; }
 prompt_domain() {
     while true; do
         printf '\nDomain pointed at this server (its A record must be this VPS): ' > /dev/tty
@@ -197,6 +200,8 @@ log "Domain: $DOMAIN"
 # Notes on names other scripts get wrong: the time daemon is "chrony"
 # (not chronyd), Python is python3, stunnel is stunnel4, Dante is
 # dante-server, and there is no badvpn package in Ubuntu at all.
+# dig is bind9-dnsutils: the real package on 22.04/24.04, and the only
+# one on 26.04, where dnsutils is merely a virtual name it provides.
 # iodine (the old SlowDNS) installs disabled and stays that way: UDP 53
 # belongs to the Hysteria2/DNSTT multiplexer now, and slowdns-setup.sh
 # refuses while that unit exists. dante starts only once its real
@@ -210,7 +215,7 @@ apt-get -o DPkg::Lock::Timeout=600 install -y \
     ca-certificates curl wget unzip jq openssl python3 ssl-cert \
     nginx certbot haproxy dropbear openvpn easy-rsa stunnel4 \
     dante-server iodine rclone vnstat fail2ban chrony haveged sysstat \
-    iptables iproute2 dnsutils cron ufw logrotate rsyslog
+    iptables iproute2 bind9-dnsutils cron ufw logrotate rsyslog
 
 systemctl enable --now chrony haveged rsyslog
 # sysstat ships with collection switched off in its defaults file.
@@ -398,7 +403,7 @@ ClientAliveCountMax 3
 Banner $STATE_DIR/banner.plain.txt
 EOF
 sshd -t
-# Ubuntu 24.04 socket-activates SSH, and it stays that way here.
+# Ubuntu 24.04 and 26.04 socket-activate SSH, and it stays that way here.
 # An earlier version switched it to the traditional service (disable and
 # stop ssh.socket, enable ssh, stop ssh, kill the old listener, start
 # ssh). On 11 Dec 2026 that sequence crashed systemd itself on a fresh
@@ -407,11 +412,11 @@ sshd -t
 # the identical install an hour earlier was clean. PID 1 aborting is a
 # systemd bug, not something an installer can retry its way out of, so
 # the fix is to never make that sequence of unit changes at all.
-# It is also unnecessary: 24.04 ships sshd-socket-generator, which reads
+# It is also unnecessary: both ship sshd-socket-generator, which reads
 # the Port lines above on every daemon-reload and boot and gives them to
 # ssh.socket. sshd still reads the rest of the drop-in (banner, password
 # auth, forwarding) itself; only the listening sockets come from systemd.
-# This is Ubuntu's own documented way to change SSH ports in 24.04.
+# This is Ubuntu's own documented way to change SSH ports there.
 # Existing sessions survive a socket restart (KillMode=process), and no
 # daemon-reexec is added anywhere here: re-execing PID 1 has its own
 # freeze bugs on 24.04, and needrestart is list-only in this install.
@@ -603,6 +608,12 @@ chmod 755 /etc/letsencrypt/renewal-hooks/deploy/vps-autoscript.sh
 # --- nginx: loopback backend always, gRPC TLS front once a certificate
 # --- exists ---------------------------------------------------------------
 write_nginx_config() {
+    # nginx 1.28 (26.04) deprecates "listen ... http2" for "http2 on";
+    # 22.04/24.04 ship nginx too old to know the new directive.
+    local grpc_listen='listen 2053 ssl http2;'
+    if [[ "$VERSION_ID" == "26.04" ]]; then
+        grpc_listen=$'listen 2053 ssl;\n    http2 on;'
+    fi
     mkdir -p /var/www/html
     if [[ ! -s /var/www/html/index.html ]]; then
         printf '<!doctype html><title>%s</title><p>OK</p>\n' "$DOMAIN" > /var/www/html/index.html
@@ -634,7 +645,7 @@ EOF
 
 # Xray gRPC inbounds are plain loopback; TLS and HTTP/2 end here.
 server {
-    listen 2053 ssl http2;
+    $grpc_listen
     server_name $DOMAIN;
 
     ssl_certificate $TLS_DIR/fullchain.pem;
@@ -1473,8 +1484,9 @@ chmod 755 "$LIB_DIR/hysteria"
 # DNSTT from source, and only when it is actually missing or the pin has
 # moved: git and a Go toolchain are a few hundred megabytes a 1 GB VPS
 # should not be given on every rerun for nothing. Ubuntu 22.04's default
-# golang is too old for DNSTT's go.mod (go 1.21); both 22.04 and 24.04
-# package golang-1.23 alongside it, so that is what is used on either. Both binaries are built -- the client costs
+# golang is too old for DNSTT's go.mod (go 1.21); 22.04, 24.04 and
+# 26.04 all package golang-1.23 alongside it, so that is what is used
+# on any of them. Both binaries are built -- the client costs
 # one more small build and is what an admin tests the tunnel with.
 DNSTT_MARKER="$LIB_DIR/dnstt.version"
 if [[ -x "$LIB_DIR/dnstt-server" && -x "$LIB_DIR/dnstt-client" ]] \
