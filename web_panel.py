@@ -2083,7 +2083,7 @@ def account_page(session, state, proto, acct):
  use, so nothing counts twice.</p><div class="actions">
  <form method="post" action="{e(base)}/refresh">{csrf_field(session)}
  <button class="btn primary">Refresh usage</button></form>
- <a class="btn" href="/online?proto={e(proto)}">Check login</a></div></div>
+ <a class="btn" href="{e(base)}/login">Check login</a></div></div>
  <div class="card"><h2>Renew</h2>
  <p class="muted">Renewing early keeps days already paid for.</p>
  <form method="post" action="{e(base)}/renew">{csrf_field(session)}
@@ -2105,6 +2105,52 @@ def account_page(session, state, proto, acct):
  <a class="btn ghost" href="/protocols/{e(proto)}">← All {e(label)} accounts</a>
 </div></div>"""
     return page(session, name, body, proto, state, eyebrow=label)
+
+
+def account_login_page(session, state, proto, acct):
+    label, kind, _n, _g = PROTOCOLS[proto]
+    info = manage.account_login(state, kind, acct)
+    name = acct["name"]
+    if info["online"] is None:
+        headline = '<span class="pill info">UNKNOWN</span>'
+    elif info["online"]:
+        headline = '<span class="pill good">ONLINE</span>'
+    else:
+        headline = '<span class="pill dim">OFFLINE</span>'
+    rows = []
+    if info["ips"]:
+        rows.append(f"<p><strong>{len(info['ips'])} IP(s), "
+                    f"{len(info['networks'])} network(s)</strong> "
+                    "with open connections</p>")
+        for net, addrs in info["networks"].items():
+            rows.append(f'<div class="service"><span><strong>{e(net)}'
+                        f"</strong><br><code>{e(', '.join(addrs))}</code>"
+                        "</span></div>")
+    if info["sessions"]:
+        routes = ", ".join(info["routes"])
+        rows.append(f"<p><strong>{info['sessions']} SSH session(s)</strong>"
+                    + (f" ({e(routes)})" if routes else "") + "</p>")
+    for c in info["openvpn"]:
+        rows.append(f"<p><strong>OpenVPN {e(str(c.get('proto','')).upper())}"
+                    f"</strong> — <code>{e(c.get('real',''))}</code></p>")
+    if info["devices"] is not None:
+        rows.append(f"<p><strong>{info['devices']} device(s)</strong></p>")
+    if not info["online"] and info["online"] is not None:
+        rows.append('<p class="muted">No live login right now.</p>')
+    if info["last_activity"]:
+        rows.append(f"<p class=\"muted\">Last activity "
+                    f"{e(info['last_activity'])}</p>")
+    if info["note"]:
+        rows.append(f"<p class=\"muted\">{e(info['note'])}.</p>")
+    base = account_url(proto, name)
+    body = f"""<div class="card" style="max-width:760px">
+<div class="cardhead"><div><div class="label">{e(label)} · check login</div>
+<h2>{e(name)}</h2></div>{headline}</div>
+{''.join(rows)}
+<div class="actions"><a class="btn primary" href="{e(base)}/login">Refresh</a>
+<a class="btn" href="{e(base)}">← Back to account</a></div></div>"""
+    return page(session, f"Check login · {name}", body, proto, state,
+                eyebrow=label)
 
 
 def delete_page(session, state, proto, acct):
@@ -2897,6 +2943,9 @@ class PanelHandler(BaseHTTPRequestHandler):
                 if len(parts) == 3:
                     return self.send_html(account_page(session, state, proto,
                                                        acct))
+                if parts[3] == "login":
+                    return self.send_html(account_login_page(
+                        session, state, proto, acct))
                 if parts[3] == "delete":
                     return self.send_html(delete_page(session, state, proto,
                                                       acct))

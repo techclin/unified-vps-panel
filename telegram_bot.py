@@ -1179,6 +1179,7 @@ class Panel:
             rows.append([btn("🛰 Setup DNSTT", "dnstt|setup")])
         rows.append([btn("🔄 Refresh", f"ref|{proto}|{name}"),
                      btn("📊 Quota / limit", f"lim|{proto}|{name}")])
+        rows.append([btn("👥 Check login", f"login|{proto}|{name}")])
         if acct.get("disabled"):
             rows.append([btn("🔓 Unlock", f"unl|{proto}|{name}"),
                          btn("♻️ Renew", f"ren|{proto}|{name}")])
@@ -1191,6 +1192,43 @@ class Panel:
                  btn("🗂 Accounts", f"list|{proto}|0|show")],
                 [btn("⬅️ Back", f"p|{proto}")]]
         return fit(lines), kb(*rows)
+
+    def login_screen(self, proto, name):
+        mg, state = self.mg, self.state()
+        acct = mg.find_account(state, PROTOCOLS[proto][1], name)
+        info = mg.account_login(state, PROTOCOLS[proto][1], acct)
+        lines = [f"👥 <b>Check login · {esc(TITLES[proto])}</b>", "",
+                 f"👤 <code>{esc(name)}</code> · "
+                 f"<b>{esc(mg._status_text(acct))}</b>", ""]
+        if info["online"] is None:
+            lines.append("🟡 <b>Unknown</b>")
+        elif not info["online"]:
+            lines.append("⚪ <b>Offline</b> — no live login right now.")
+        else:
+            lines.append("🟢 <b>Online</b>")
+        if info["ips"]:
+            lines.append(f"🌐 {len(info['ips'])} IP(s), "
+                         f"{len(info['networks'])} network(s) with open "
+                         "connections")
+            for net, addrs in info["networks"].items():
+                lines.append(f"  <b>{esc(net)}</b>\n    "
+                             f"<code>{esc(', '.join(addrs))}</code>")
+        if info["sessions"]:
+            lines.append(f"💧 {info['sessions']} SSH session(s)"
+                         + (f" ({esc(', '.join(info['routes']))})"
+                            if info["routes"] else ""))
+        for c in info["openvpn"]:
+            lines.append(f"🛡 OpenVPN {esc(c.get('proto', '').upper())} "
+                         f"— <code>{esc(c.get('real', ''))}</code>")
+        if info["devices"] is not None:
+            lines.append(f"📱 {info['devices']} device(s)")
+        if info["last_activity"]:
+            lines.append(f"🕐 Last activity {esc(info['last_activity'])}")
+        if info["note"]:
+            lines += ["", f"<i>{esc(info['note'])}.</i>"]
+        return fit(lines), kb(
+            [btn("🔄 Refresh", f"refresh|login|{proto}|{name}")],
+            [btn("⬅️ Back to account", f"show|{proto}|{name}")])
 
     def show_screen(self, proto, name, notices=None, state=None,
                     updated=False):
@@ -1777,6 +1815,9 @@ class Panel:
                 screen = self.online_screen(
                     parts[2] if len(parts) > 2 else None)
                 clear = False
+            elif target == "login":
+                screen = self.login_screen(_proto(parts[2]), parts[3])
+                clear = False
             elif target == "autoreboot":
                 screen, clear = self.auto_reboot_screen(), False
             else:
@@ -1864,6 +1905,8 @@ class Panel:
                 None, False
         if action == "show":
             return self.show_screen(proto, parts[2]), None, False
+        if action == "login":
+            return self.login_screen(proto, parts[2]), None, False
         if action in ("create", "trial") and proto == "dnstt" and \
                 not self.state().get("dnstt", {}).get("enabled"):
             return self.dnstt_setup_prompt(), None, True

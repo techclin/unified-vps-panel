@@ -3458,6 +3458,70 @@ def openvpn_clients():
     return clients
 
 
+
+def account_login(state, kind, acct, sessions=None, devices=None,
+                  ovpn=None, ips=None, access_text=None):
+    """One account's live login picture, display only.
+
+    Shared by the Telegram and web account cards so "check login" means
+    the same thing everywhere, and built from the same sources as the
+    all-accounts online screen: Xray stats API (access-log fallback),
+    Hysteria device count, SSH session processes plus that login's
+    OpenVPN clients. Enforcement is not touched -- in particular the
+    Xray IP limit still judges simultaneous activity, while this shows
+    every address with an open connection, stale CGNAT pools included.
+    `online` is None only when the daemon that would know is silent.
+    """
+    kind = normalize_kind(kind)
+    info = {"online": False, "ips": [], "networks": {}, "sessions": 0,
+            "routes": [], "devices": None, "openvpn": [],
+            "last_activity": None, "note": None}
+    if kind == "hysteria":
+        if devices is None:
+            devices = _hysteria_devices(state)
+        if devices is None:
+            info["online"] = None
+            info["note"] = "Hysteria stats API not answering"
+        else:
+            info["devices"] = int(devices.get(acct["name"], 0))
+            info["online"] = bool(info["devices"])
+            info["note"] = "Hysteria reports devices, not IPs"
+        return info
+    if kind == "ssh":
+        mine = (ssh_sessions() if sessions is None else sessions).get(
+            acct["name"], ())
+        info["sessions"] = len(mine)
+        info["routes"] = sorted({c for _p, _s, c in mine})
+        clients = openvpn_clients_detailed() if ovpn is None else ovpn
+        info["openvpn"] = [c for c in clients if c.get("user") == acct["name"]]
+        info["online"] = bool(mine or info["openvpn"])
+        stamps = [c["connected"] for c in info["openvpn"] if c.get("connected")]
+        if stamps:
+            info["last_activity"] = datetime.datetime.fromtimestamp(
+                max(stamps)).strftime("%Y-%m-%d %H:%M:%S")
+        info["note"] = ("SSH, DNSTT and OpenVPN share this login; proxied "
+                        "SSH routes land from loopback, so sessions are "
+                        "shown, not client IPs")
+        return info
+    text = read_access_log_tail() if access_text is None else access_text
+    if ips is None:
+        ips = online_ips(acct, parse_access_log(text))
+    info["ips"] = sorted(ips)
+    info["networks"] = {net: sorted(addrs) for net, addrs in
+                        sorted(ip_limit_clusters(ips).items())}
+    info["online"] = bool(ips)
+    label = email_label(acct)
+    stamps = []
+    for line in (text or "").splitlines():
+        stamp = ACCESS_TIME_RE.match(line)
+        email = ACCESS_EMAIL_RE.search(line)
+        if stamp and email and email.group(1) == label:
+            stamps.append(stamp.group(1))
+    if stamps:
+        info["last_activity"] = max(stamps).replace("/", "-")
+    return info
+
+
 def online(state, kind=None):
     log_seen = parse_access_log(read_access_log_tail())
     found = False
