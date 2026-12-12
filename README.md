@@ -191,6 +191,11 @@ Hysteria2 on UDP 53 works without these records.
   will find it — and the web panel on 2083 can manage every account, so
   its password matters most. Delete or replace the seeded `admin` Xray
   accounts.
+- **Many IPs, one phone.** Mobile networks like SMARTY/Three (CGNAT)
+  give one phone many IPs and hop pools, and old connections stay open
+  a while, so Check login can show several IPs even with an IP limit
+  of 1. That does not mean many users: the limit only acts when
+  different networks are actively using the account at the same time.
 - **SSH quota scope.** It counts SSH traffic (Dropbear/OpenSSH, including
   payload, WS, SSL and DNSTT). OpenVPN and SOCKS5 are not counted.
 - A carrier can still block UDP or check that port 53 is real DNS.

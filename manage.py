@@ -3458,6 +3458,15 @@ def openvpn_clients():
     return clients
 
 
+# Shown wherever an Xray account lists more than one IP, because a
+# limit of 1 next to "4 IPs, 2 networks" reads like a bug. No trailing
+# full stop: the Telegram and web cards add one to every note.
+CGNAT_NOTE = ("\u2139\ufe0f Mobile networks like SMARTY/Three (CGNAT) give "
+              "one phone many IPs and hop pools, and old connections stay "
+              "open a while. Many IPs here does not mean many users. The "
+              "IP limit only acts when different networks are actively "
+              "using the account at the same time")
+
 
 def account_login(state, kind, acct, sessions=None, devices=None,
                   ovpn=None, ips=None, access_text=None):
@@ -3519,18 +3528,22 @@ def account_login(state, kind, acct, sessions=None, devices=None,
             stamps.append(stamp.group(1))
     if stamps:
         info["last_activity"] = max(stamps).replace("/", "-")
+    if len(ips) > 1:
+        info["note"] = CGNAT_NOTE
     return info
 
 
 def online(state, kind=None):
     log_seen = parse_access_log(read_access_log_tail())
     found = False
+    many_ips = False
     for acct in state["xray"]:
         if not is_active(acct) or (kind and acct["protocol"] != kind):
             continue
         ips = online_ips(acct, log_seen)
         if ips:
             found = True
+            many_ips = many_ips or len(ips) > 1
             print(f"{acct['protocol']:<12} {acct['name']}  "
                   f"{len(ips)} IP(s), {len(ip_limit_clusters(ips))} "
                   f"network(s) with open connections: {', '.join(sorted(ips))}")
@@ -3560,6 +3573,8 @@ def online(state, kind=None):
                                if kind in (None, "ssh") else ()):
         found = True
         print(f"{'openvpn':<12} {name}  {address}  ({log})")
+    if many_ips:
+        print(CGNAT_NOTE + ".")
     if not found:
         print("nobody online (Xray IPs come from its stats API, falling "
               "back to the last 10 minutes of the access log; Hysteria "

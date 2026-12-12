@@ -879,6 +879,7 @@ class Panel:
         mg = self.mg
         lines = []
         kind = PROTOCOLS[proto][1] if proto else None
+        many_ips = False
         if kind in (None, "vmess", "vless", "trojan", "shadowsocks"):
             seen = mg.parse_access_log(mg.read_access_log_tail())
             for acct in state["xray"]:
@@ -887,6 +888,7 @@ class Panel:
                     continue
                 ips = mg.online_ips(acct, seen)
                 if ips:
+                    many_ips = many_ips or len(ips) > 1
                     lines.append(
                         f"🟢 <b>{esc(TITLES[acct['protocol']])}</b> "
                         f"<code>{esc(acct['name'])}</code> — {len(ips)} IP(s), "
@@ -914,6 +916,8 @@ class Panel:
             for _log, name, address in mg.openvpn_clients():
                 lines.append(f"🟢 <b>OpenVPN</b> <code>{esc(name)}</code>"
                              f" — <code>{esc(address)}</code>")
+        if many_ips:
+            lines += ["", f"<i>{esc(mg.CGNAT_NOTE)}.</i>"]
         return lines
 
     def online_screen(self, proto=None):
