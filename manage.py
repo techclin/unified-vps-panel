@@ -2544,9 +2544,12 @@ def ip_limit_clusters(ips):
     the carrier NAT pool hands out a different public address per flow.
     Counting raw addresses disabled a limit-2 account within seconds.
     So a limit counts networks: IPv4 /24, IPv6 /64 (one subscriber
-    prefix). The stats API is reference-counted -- an address is listed
-    only while a connection from it is actually open -- so a phone that
-    later moves to another pool does not stack up old networks.
+    prefix). Networks alone are still not enough for enforcement: the
+    same phone was later seen hopping SMARTY pools across four /24s in
+    three minutes, purely sequentially in the access log, while idle
+    TCP from every old pool stayed open in the stats API. Enforcement
+    therefore uses timestamped access events and simultaneity below,
+    never the open-connection list.
     Honest price: two people sharing an account from behind the same
     carrier /24 look like one, and Xray offers no device identity that
     could tell them apart. Different networks still count separately.
@@ -2567,9 +2570,115 @@ def _ip_limit_reason(ips, limit):
     clusters = ip_limit_clusters(ips)
     detail = "; ".join(f"{net}: {', '.join(sorted(addrs))}"
                        for net, addrs in sorted(clusters.items()))
-    return (f"IP limit: {len(clusters)} networks ({detail}) "
+    return (f"IP limit: {len(clusters)} simultaneously active networks ({detail}) "
             f"over a limit of {limit}")
 
+
+
+
+# Xray IP-limit enforcement from activity, not open sockets. Proven live
+# 12 Dec 2026: one SMARTY phone produced clean sequential access-log runs
+# in four /24 pools inside three minutes (gaps 6-46s, zero interleaving),
+# while ss / the stats API still held idle TCP from all of them plus the
+# network it had left. A naive 30/60-second window also stacks those hops.
+# So a network only counts against another when their new-connection
+# events are interleaved over a sustained overlap.
+XRAY_IP_LOOKBACK_SECONDS = 180
+XRAY_IP_OVERLAP_SECONDS = 25
+XRAY_IP_MIN_EVENTS = 4
+XRAY_IP_MIN_RUNS = 4
+
+
+def parse_access_events(text, now=None,
+                        window_seconds=XRAY_IP_LOOKBACK_SECONDS):
+    """{email label: [(datetime, source IP)]} for recent log lines.
+
+    Only timestamped lines can prove simultaneity, so unparsable lines are
+    ignored here (unlike the display-only parse_access_log). Timestamp
+    strings sort chronologically, so old tail lines are rejected by string
+    comparison before any regex/strptime work: the watcher does this every
+    five seconds on a bounded 2 MiB tail.
+    """
+    now = now or datetime.datetime.now()
+    cutoff = (now - datetime.timedelta(seconds=window_seconds)).strftime(
+        "%Y/%m/%d %H:%M:%S")
+    events = {}
+    for line in (text or "").splitlines():
+        stamp = ACCESS_TIME_RE.match(line)
+        if not stamp or stamp.group(1) < cutoff:
+            continue
+        email = ACCESS_EMAIL_RE.search(line)
+        source = re.search(r"\bfrom\s+(?:tcp:|udp:)?(\S+)", line)
+        if not email or not source:
+            continue
+        try:
+            when = datetime.datetime.strptime(stamp.group(1),
+                                              "%Y/%m/%d %H:%M:%S")
+        except ValueError:
+            continue
+        for ip in extract_ips(source.group(1).strip("[]")):
+            events.setdefault(email.group(1), []).append((when, ip))
+    for rows in events.values():
+        rows.sort()
+    return events
+
+
+def _networks_coactive(first, second):
+    """Two networks' events prove use at the same time, not a pool hop."""
+    start = max(first[0][0], second[0][0])
+    end = min(first[-1][0], second[-1][0])
+    if (end - start).total_seconds() < XRAY_IP_OVERLAP_SECONDS:
+        return False
+    inside = []
+    for tag, rows in (("a", first), ("b", second)):
+        mine = [(when, tag) for when, _ip in rows if start <= when <= end]
+        if len(mine) < XRAY_IP_MIN_EVENTS:
+            return False
+        inside += mine
+    inside.sort()
+    runs = 1 + sum(1 for a, b in zip(inside, inside[1:]) if a[1] != b[1])
+    return runs >= XRAY_IP_MIN_RUNS
+
+
+def xray_ip_violation_ips(events, limit):
+    """IPs of >limit mutually co-active networks, or an empty set.
+
+    A clique, not a chain: every counted network must be interleaved with
+    every other, so sequential hops A->B->C and a brief hop overlap cannot
+    add up. The price is honest: a sharer who only opens one long stream,
+    or stays idle, makes too few new-connection events to prove, and two
+    users behind one /24 still look like one network.
+    """
+    by_network = {}
+    for when, ip in events or ():
+        for network in ip_limit_clusters({ip}):
+            by_network.setdefault(network, []).append((when, ip))
+    networks = sorted(by_network)
+    if not limit or len(networks) <= limit:
+        return set()
+    coactive = {n: set() for n in networks}
+    for i, first in enumerate(networks):
+        for second in networks[i + 1:]:
+            if _networks_coactive(by_network[first], by_network[second]):
+                coactive[first].add(second)
+                coactive[second].add(first)
+
+    def clique(chosen, candidates):
+        if len(chosen) > limit:
+            return chosen
+        for network in list(candidates):
+            found = clique(chosen + [network],
+                           [n for n in candidates
+                            if n > network and n in coactive[network]])
+            if found:
+                return found
+            candidates.remove(network)
+        return None
+
+    found = clique([], networks)
+    if not found:
+        return set()
+    return {ip for network in found for _when, ip in by_network[network]}
 
 
 def _dropbear_session_users(log_path=None):
@@ -2857,15 +2966,15 @@ def xray_ip_violations(state, log_seen=None):
     if not limited:
         return []
     if log_seen is None:
-        # Fallback only, when the live API lists nothing: two minutes,
-        # not ten, so a network the phone already left cannot stack
-        # up against the one it moved to.
-        log_seen = parse_access_log(read_access_log_tail(),
-                                    window_minutes=2)
+        # Timestamped events only. No API fallback: the open-connection
+        # list is exactly what false-positives on CGNAT pool hops, and a
+        # missing log must not disable people on stale sockets.
+        log_seen = parse_access_events(read_access_log_tail())
     out = []
     for acct in limited:
-        ips = online_ips(acct, log_seen)
-        if len(ip_limit_clusters(ips)) > acct["ip_limit"]:
+        ips = xray_ip_violation_ips(log_seen.get(email_label(acct), ()),
+                                    acct["ip_limit"])
+        if ips:
             out.append((acct, ips))
     return out
 
@@ -3198,8 +3307,7 @@ def enforce(state, counters=None, log_seen=None, sessions=None,
             usage_changed = True  # last_counter may still have moved
     if check_ips and log_seen is None and any(
             a.get("ip_limit") and is_active(a) for a in state["xray"]):
-        log_seen = parse_access_log(read_access_log_tail(),
-                                    window_minutes=2)
+        log_seen = parse_access_events(read_access_log_tail())
     for acct in state["xray"]:
         if acct.get("disabled"):
             continue
@@ -3210,8 +3318,9 @@ def enforce(state, counters=None, log_seen=None, sessions=None,
             reason = (f"quota used: {format_bytes(acct['used_bytes'])} of "
                       f"{format_bytes(acct['quota_bytes'])}")
         elif check_ips and acct.get("ip_limit"):
-            ips = online_ips(acct, log_seen if log_seen is not None else {})
-            if len(ip_limit_clusters(ips)) > acct["ip_limit"]:
+            ips = xray_ip_violation_ips(
+                (log_seen or {}).get(email_label(acct), ()), acct["ip_limit"])
+            if ips:
                 reason = _ip_limit_reason(ips, acct["ip_limit"])
         if reason:
             acct["disabled"] = True
@@ -3360,7 +3469,7 @@ def online(state, kind=None):
             found = True
             print(f"{acct['protocol']:<12} {acct['name']}  "
                   f"{len(ips)} IP(s), {len(ip_limit_clusters(ips))} "
-                  f"network(s) for the limit: {', '.join(sorted(ips))}")
+                  f"network(s) with open connections: {', '.join(sorted(ips))}")
     if kind in (None, "hysteria"):
         active = [a for a in state.get("hysteria", []) if is_active(a)]
         if active:
