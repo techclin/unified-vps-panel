@@ -1094,6 +1094,7 @@ def migrate_state(state):
     state.setdefault("speed_limit_mbps", 0)
     state.setdefault("rclone_remote", "")
     state.setdefault("telegram_notify", True)
+    state["block_quic"] = bool(state.get("block_quic", False))
     state["version"] = 2
     return state
 
@@ -1247,11 +1248,17 @@ def xray_config(state):
             {"protocol": "freedom", "tag": "direct"},
             {"protocol": "blackhole", "tag": "blocked"},
         ],
-        "routing": {"rules": [
-            {"type": "field", "inboundTag": ["api"], "outboundTag": "api"},
-            {"type": "field", "ip": ["geoip:private"],
-             "outboundTag": "blocked"},
-        ]},
+        "routing": {"rules": (
+            # API first, always. The optional QUIC rule is Xray routing
+            # only: it cannot touch the Hysteria2 server on UDP 443,
+            # DNSTT, OpenVPN, SSH, DNS on UDP 53 or any other UDP port.
+            [{"type": "field", "inboundTag": ["api"],
+              "outboundTag": "api"}]
+            + ([{"type": "field", "network": "udp", "port": "443",
+                 "outboundTag": "blocked"}]
+               if state.get("block_quic") else [])
+            + [{"type": "field", "ip": ["geoip:private"],
+                "outboundTag": "blocked"}])},
     }
 
 
@@ -6051,6 +6058,39 @@ def autokill_settings(action):
     _timer_control(["vps-autoscript-enforce.timer"], action, "autokill/enforce")
 
 
+QUIC_NOTE = ("Forces YouTube and similar apps from QUIC to TCP inside "
+             "Xray. Can help streaming on SMARTY/Three. Hysteria2, DNS, "
+             "calls and games are not affected. Turn it off if an app "
+             "needs QUIC.")
+
+
+def quic_block(state, action="status"):
+    """Optional Xray-only UDP 443 (QUIC) block, off by default.
+
+    Stored in state.json, so account re-renders, installer reruns and
+    backup/restore (which carry the whole state) all keep it.
+    """
+    action = (action or "status").lower()
+    if action in ("enable", "on", "disable", "off", "toggle"):
+        wanted = (not state.get("block_quic") if action == "toggle"
+                  else action in ("enable", "on"))
+        if wanted != bool(state.get("block_quic")):
+            old = bool(state.get("block_quic"))
+            state["block_quic"] = wanted
+            try:
+                render_xray(state)  # binary-tested before it is swapped in
+            except BaseException:
+                state["block_quic"] = old
+                raise
+            save_state(state)
+    elif action != "status":
+        die("quic-block action must be enable, disable, toggle or status")
+    print(f"QUIC block (Xray UDP 443): "
+          f"{'ON' if state.get('block_quic') else 'OFF'}")
+    print(QUIC_NOTE)
+    return bool(state.get("block_quic"))
+
+
 # --- Telegram bot controls and notifications -------------------------------
 
 def _telegram_credentials(path=None):
@@ -7081,6 +7121,20 @@ def _system_menu(state):
             raise SystemExit(0)
         print("  cancelled")
 
+    def quic_prompt():
+        on = quic_block(state, "status")
+        print(f"  [1] 🟢 ON{'  (current)' if on else ''}")
+        print(f"  [2] 🔴 OFF{'' if on else '  (current)'}")
+        print("  [0] Back")
+        choice = _ask("choose 1/2/0", "0").lower()
+        action = {"1": "enable", "on": "enable", "enable": "enable",
+                  "2": "disable", "off": "disable",
+                  "disable": "disable"}.get(choice)
+        if action:
+            quic_block(state, action)
+        elif choice not in ("0", "status", "back"):
+            print("  cancelled — choose 1 for ON or 2 for OFF")
+
     entries = [
         ("Service status", "", service_status),
         ("Restart services", "", restart_services),
@@ -7100,6 +7154,7 @@ def _system_menu(state):
         ("Speed limit", "tc", speed_prompt),
         ("Autokill multi-login", "", lambda: autokill_settings(
             _ask("enable/disable/status", "status").lower())),
+        ("QUIC block", "Xray streaming", quic_prompt),
         ("SlowDNS", "status/setup", lambda: slowdns(
             state, _ask("setup/status", "status").lower())),
         ("Update script", "from GitHub", lambda: update_script(
@@ -7406,6 +7461,9 @@ def build_parser():
                                                action="store_true")
     p = sub.add_parser("autokill")
     p.add_argument("action", choices=("enable", "disable", "status"))
+    p = sub.add_parser("quic-block", aliases=["block-quic"])
+    p.add_argument("action", nargs="?", default="status",
+                   choices=("enable", "disable", "toggle", "status"))
     p = sub.add_parser("bot")
     p.add_argument("action",
                    choices=("start", "stop", "restart", "status", "remove"))
@@ -7565,6 +7623,8 @@ def main(argv=None):
         rclone_backup(state, args.remote, args.clear_remote)
     elif command == "autokill":
         autokill_settings(args.action)
+    elif command in ("quic-block", "block-quic"):
+        quic_block(state, args.action)
     elif command == "bot":
         bot_control(args.action)
     elif command == "bot-notification":

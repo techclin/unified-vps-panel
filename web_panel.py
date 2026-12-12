@@ -2703,7 +2703,15 @@ blank to change only the username. Every other panel session is logged out.</p>
     ('TLS', 'off (loopback test mode)' if NO_TLS else f"{manage.TLS_DIR}/fullchain.pem")])}
 <p class="muted">There is no default password and no password recovery in
 the browser. Locked out? Run <code>web_panel.py set-password</code> on the
-server.</p></div></div>"""
+server.</p></div>
+<div class="card"><h2>QUIC block</h2>
+<p>Current status: <span class="pill {'good' if state.get('block_quic') else 'dim'}">{'🟢 ON' if state.get('block_quic') else '🔴 OFF'}</span>
+ Xray UDP 443</p>
+<p class="muted">{e(manage.QUIC_NOTE)}</p>
+<form method="post" action="/settings/quic"><div class="actions">{csrf_field(session)}
+<button class="btn primary" name="action" value="enable">🟢 ON{' ✅' if state.get('block_quic') else ''}</button>
+<button class="btn danger" name="action" value="disable">🔴 OFF{'' if state.get('block_quic') else ' ✅'}</button>
+</div></form></div></div>"""
     return page(session, "Settings", body, "settings", state)
 
 
@@ -3255,6 +3263,17 @@ class PanelHandler(BaseHTTPRequestHandler):
             return self.redirect("/backup")
         if path == "/backup/download":
             return self._backup_download()
+        if path == "/settings/quic":
+            action = form.get("action") or ""
+            if action not in ("enable", "disable"):
+                raise ValueError("no such action")
+            state = manage.load_state()
+            changed = bool(state.get("block_quic")) != (action == "enable")
+            on = quiet(manage.quic_block, state, action)
+            self.flash(session, "ok", f"QUIC block {'ON' if on else 'OFF'}."
+                       + (" Xray restarted; reconnect the VPN to test."
+                          if changed else " Already in that state."))
+            return self.redirect("/settings")
         if path == "/settings":
             return self._settings(token, session, form)
         raise ValueError("no such action")

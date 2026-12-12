@@ -590,10 +590,36 @@ class Panel:
                          f" · ↑ {esc(mg.format_bytes(traffic[1]))}")
             lines.append(f"📅 Month ↓ {esc(mg.format_bytes(traffic[2]))}"
                          f" · ↑ {esc(mg.format_bytes(traffic[3]))}")
+        lines.append(f"🎬 QUIC block "
+                     f"<b>{'ON' if state.get('block_quic') else 'OFF'}</b>")
         return fit(lines), kb([btn("🚀 Speedtest", "speedtest")],
+                              [btn("🎬 QUIC block", "quic")],
                               [btn("🔌 Ports", "ports"),
                                btn("📈 Status", "status")],
                               [btn("⬅️ Main menu", "menu")])
+
+    def quic_screen(self, notice=None):
+        state = self.state()
+        on = bool(state.get("block_quic"))
+        lines = ["🎬 <b>QUIC block</b>"]
+        if notice:
+            lines += ["", notice]
+        lines += ["", "Current status: "
+                  f"{'🟢' if on else '🔴'} <b>{'ON' if on else 'OFF'}</b>"
+                  " · Xray UDP 443", "", f"<i>{esc(self.mg.QUIC_NOTE)}</i>"]
+        return fit(lines), kb(
+            [btn("🟢 ON" + (" ✅" if on else ""), "quic|enable"),
+             btn("🔴 OFF" + ("" if on else " ✅"), "quic|disable")],
+            [btn("⬅️ System", "system")])
+
+    def do_quic(self, action):
+        state = self.state()
+        changed = bool(state.get("block_quic")) != (action == "enable")
+        on = self._quiet(self.mg.quic_block, state, action)
+        return self.quic_screen(
+            f"✅ <b>QUIC block {'ON' if on else 'OFF'}.</b>"
+            + (" <i>Xray restarted; reconnect the VPN to test.</i>"
+               if changed else " <i>Already in that state.</i>"))
 
     def ports_screen(self):
         _result, text = self._capture(self.mg.ports_report)
@@ -1835,6 +1861,10 @@ class Panel:
             return self.status_screen(), None, False
         if action == "system":
             return self.system_screen(), None, False
+        if action == "quic":
+            if len(parts) > 1 and parts[1] in ("enable", "disable"):
+                return self.do_quic(parts[1]), None, True
+            return self.quic_screen(), None, False
         if action == "ports":
             return self.ports_screen(), None, False
         if action == "speedtest":
