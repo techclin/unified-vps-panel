@@ -213,9 +213,14 @@ log "Installing distro packages"
 apt-get -o DPkg::Lock::Timeout=600 update -y
 apt-get -o DPkg::Lock::Timeout=600 install -y \
     ca-certificates curl wget unzip jq openssl python3 ssl-cert \
-    nginx certbot haproxy dropbear openvpn easy-rsa stunnel4 \
+    nginx certbot haproxy dropbear openvpn stunnel4 \
     dante-server iodine rclone vnstat fail2ban chrony haveged sysstat \
     iptables iproute2 bind9-dnsutils cron ufw logrotate rsyslog
+# easy-rsa Recommends opensc, which Recommends pcscd (smart-card daemon):
+# nothing here uses a smart card, and pcscd's setup failure is the one
+# red herring in an otherwise clean install log. easy-rsa only Depends
+# on openssl (already installed above), so install it without Recommends.
+apt-get -o DPkg::Lock::Timeout=600 install -y --no-install-recommends easy-rsa
 
 systemctl enable --now chrony haveged rsyslog
 # sysstat ships with collection switched off in its defaults file.
