@@ -841,7 +841,36 @@ if [[ -n "$EMAIL" ]]; then
 else
     CERTBOT_ARGS+=(--register-unsafely-without-email)
 fi
-certbot "${CERTBOT_ARGS[@]}"
+# Certbot's own output is shown and logged as before, and kept just long
+# enough to name the common failure plainly. Rebuilding a VPS a few times
+# with the same domain hits Let's Encrypt's duplicate-certificate limit
+# (5 for the same name in 7 days); without this, the operator who missed
+# two lines of Certbot output opens the menu, sees every TLS service red,
+# and reasonably concludes the script is broken. It is not finished, which
+# is a different thing, and a rerun is the whole fix.
+CERTBOT_OUT="$(mktemp)"
+if ! certbot "${CERTBOT_ARGS[@]}" 2>&1 | tee "$CERTBOT_OUT"; then
+    if grep -qiE 'too many (certificates|failed|new orders|accounts)|rate.?limit' "$CERTBOT_OUT"; then
+        CERTBOT_RETRY="$(sed -nE 's/.*retry after ([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} UTC).*/\1/p' "$CERTBOT_OUT" | awk 'NR == 1')"
+        rm -f "$CERTBOT_OUT"
+        die "Let's Encrypt rate limit for $DOMAIN${CERTBOT_RETRY:+; retry after $CERTBOT_RETRY}.
+This is not a broken install: Let's Encrypt will not issue another
+certificate for this domain yet (its message above says which limit;
+rebuilding a VPS repeatedly with the same domain is the usual cause).
+The install stopped before the TLS services, so the menu will show them
+red or amber until it finishes. Rerun the same install command after the
+retry time -- packages, accounts and state are kept, so it picks up where
+it left off -- or use a different subdomain pointed at this server.
+Retrying before then will not help."
+    fi
+    rm -f "$CERTBOT_OUT"
+    die "certbot failed for $DOMAIN; its message is above.
+Check the domain's A record is this server and port 80 is reachable from
+the internet, then rerun the same install command: packages, accounts and
+state are kept. Nothing after the TLS stage has run yet, so the menu will
+show those services red or amber until the install finishes."
+fi
+rm -f "$CERTBOT_OUT"
 [[ -s "/etc/letsencrypt/live/$DOMAIN/fullchain.pem" && -s "/etc/letsencrypt/live/$DOMAIN/privkey.pem" ]] \
     || die "certbot finished but the certificate or its key is missing/empty; stopping here"
 "$LIB_DIR/tls-refresh.sh" "$DOMAIN"
