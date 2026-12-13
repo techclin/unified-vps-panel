@@ -1370,6 +1370,21 @@ if(sp){var misses=0;
    if(n&&misses>=3)n.textContent='Lost contact with the panel — the test may still be running on the server. Retrying…';
    setTimeout(pollSpeedtest,3000)})}
  setTimeout(pollSpeedtest,500)}
+var sj=document.querySelector('[data-system-job-running]');
+if(sj){var jobMisses=0;
+ function pollJob(){
+  fetch(window.location.pathname+'/status',{headers:{'Accept':'application/json'},credentials:'same-origin'})
+  .then(function(r){if(!r.ok||(r.headers.get('content-type')||'').indexOf('application/json')<0)throw new Error('status');return r.json()})
+  .then(function(d){jobMisses=0;
+   if(d.state!=='running'){window.location.reload();return}
+   var log=document.getElementById('system-job-log');if(log)log.textContent=d.log_tail||'';
+   var el=document.getElementById('system-job-elapsed');if(el)el.textContent=d.elapsed;
+   setTimeout(pollJob,2000)})
+  .catch(function(){jobMisses++;
+   var n=document.getElementById('system-job-note');
+   if(n&&jobMisses>=2)n.textContent='Lost contact with the panel — it may be restarting. The detached job keeps running on the server; log in again and open System & Tools for its result. Retrying…';
+   setTimeout(pollJob,4000)})}
+ setTimeout(pollJob,2000)}
 """
 
 
@@ -1511,8 +1526,8 @@ def page(session, title, body, active="", state=None, eyebrow="VPS Autoscript",
               for p, spec in PROTOCOLS.items()]
     tools = [nav_link("/dnstt", "dnstt", "DNSTT setup", "dnstt-setup"),
              nav_link("/banner", "banner", "Banner", "banner"),
-             nav_link("/system", "system", "System", "system"),
-             nav_link("/speedtest", "speedtest", "Speedtest", "speedtest"),
+             nav_link("/system", "system", "System & Tools", "system"),
+             nav_link("/speedtest", "speedtest", "Speedtest (Ookla)", "speedtest"),
              nav_link("/backup", "backup", "Backup", "backup"),
              nav_link("/settings", "settings", "Settings", "settings")]
     tabs = [("/", "dashboard", "Home", "dashboard"),
@@ -2298,25 +2313,318 @@ nothing until these records exist and have propagated.</p></div>
     return page(session, "DNSTT setup", body, "dnstt-setup", state)
 
 
+def _system_tool_url(tool_id):
+    return "/speedtest" if tool_id == "speedtest" else f"/system/tools/{tool_id}"
+
+
 def system_page(session, state):
-    states = manage._service_states(state)
-    _r, services_text = capture(manage.service_status)
-    _r, ports_text = capture(manage.ports_report)
-    _r, info_text = capture(manage.system_info, state)
-    services = "".join(
-        f'<div class="service"><span class="dot {e(v or "")}"></span>{e(k)}</div>'
-        for k, v in states.items())
-    body = f"""<div class="card"><div class="cardhead"><div><h2>Services</h2>
-<div class="muted">Functional checks: units active and key ports listening.</div>
-</div><form method="post" action="/system/restart"
- data-confirm="Restart the tunnel services? Live connections drop briefly.">
-{csrf_field(session)}<button class="btn danger">Restart services</button>
-</form></div><div class="services">{services}</div></div>
-<div class="grid cols2 section">
-<div class="card"><h2>System information</h2><pre>{e(info_text.strip())}</pre></div>
-<div class="card"><h2>Units</h2><pre>{e(services_text.strip())}</pre></div></div>
-<div class="card section"><h2>Ports</h2><pre>{e(ports_text.strip())}</pre></div>"""
-    return page(session, "System", body, "system", state)
+    """The canonical hub: manage.SYSTEM_TOOLS, all 19, in terminal order."""
+    parts = []
+    job = manage.latest_system_job()
+    if job:
+        parts.append(
+            f'<div class="card"><div class="cardhead"><div>'
+            f'<h2>{e(job["label"])}</h2><div class="muted">Latest system '
+            f'job: <b>{e(job["state"])}</b>. Its record and log survive a '
+            f'panel restart.</div></div>'
+            f'<a class="btn" href="/system/jobs/{e(job["id"])}">'
+            f'Job status / result</a></div></div>')
+    cards = []
+    for number, (tid, label, hint, _kind) in enumerate(
+            manage.SYSTEM_TOOLS, 1):
+        cards.append(
+            f'<a class="card proto" href="{e(_system_tool_url(tid))}">'
+            f'<div class="label">{number}</div><h2>{number}. {e(label)}</h2>'
+            f'<p>{e(hint) if hint else "&nbsp;"}</p></a>')
+    parts.append('<div class="grid cols3 section">' + "".join(cards)
+                 + "</div>")
+    return page(session, "System & Tools", "".join(parts), "system", state,
+                lede="The terminal menu's 19 options, in the same order, "
+                     "running the same manage.py backends.")
+
+
+def _system_heading(tool_id):
+    number, _tid, label, hint, _kind = manage.system_tool(tool_id)
+    return (f"{number}. {label}", hint)
+
+
+def _system_card(session, state, tool_id, body):
+    title, hint = _system_heading(tool_id)
+    return page(session, title,
+                body + '<p class="section"><a class="btn" href="/system">'
+                       '⬅ System &amp; Tools</a></p>',
+                "system", state, lede=hint)
+
+
+def _system_form(session, tool_id, inner, confirm=""):
+    data = f' data-confirm="{e(confirm)}"' if confirm else ""
+    return (f'<form method="post" action="/system/tools/{e(tool_id)}"{data}>'
+            f'{csrf_field(session)}{inner}</form>')
+
+
+def _job_confirm_body(session, tool_id, extra="", logout=False,
+                      button="Yes, start it"):
+    return (f'<div class="card"><p>{e(manage.SYSTEM_TOOL_DETAILS[tool_id])}'
+            f'</p>{extra}'
+            + ('<p><b>This panel will restart and you will be logged '
+               'out.</b> The job itself is detached, so that cannot stop '
+               'it halfway; log in again and its result is in System '
+               '&amp; Tools.</p>' if logout else
+               '<p class="muted">This runs as a detached job on the '
+               'server; the result stays in System &amp; Tools.</p>')
+            + _system_form(session, tool_id,
+                           '<input type="hidden" name="action" value="start">'
+                           f'<div class="actions"><button class="btn danger">'
+                           f'{e(button)}</button>'
+                           '<a class="btn" href="/system">Cancel</a></div>')
+            + "</div>")
+
+
+def system_tool_page(session, state, tool_id):
+    manage.system_tool(tool_id)       # whitelist, from the registry
+    if tool_id == "service-status":
+        states = manage._service_states(state)
+        _r, text = capture(manage.service_status)
+        dots = "".join(
+            f'<div class="service"><span class="dot {e(v or "")}"></span>'
+            f'{e(k)}</div>' for k, v in states.items())
+        body = (f'<div class="card"><div class="muted">Functional checks: '
+                f'units active and key ports listening.</div>'
+                f'<div class="services">{dots}</div></div>'
+                f'<div class="card section"><h2>Units</h2>'
+                f'<pre>{e(text.strip())}</pre></div>')
+    elif tool_id == "ports":
+        _r, text = capture(manage.ports_report)
+        body = f'<div class="card"><pre>{e(text.strip())}</pre></div>'
+    elif tool_id == "system-information":
+        _r, text = capture(manage.system_info, state)
+        body = f'<div class="card"><pre>{e(text.strip())}</pre></div>'
+    elif tool_id == "bandwidth":
+        summary = ""
+        traffic = manage._vnstat_totals()
+        if traffic:
+            summary = ('<div class="grid cols2">'
+                       f'<div class="card"><div class="label">Today</div>'
+                       f'<div class="stat">↓ {e(manage.format_bytes(traffic[0]))}'
+                       f'</div><div class="muted">↑ '
+                       f'{e(manage.format_bytes(traffic[1]))}</div></div>'
+                       f'<div class="card"><div class="label">Month</div>'
+                       f'<div class="stat">↓ {e(manage.format_bytes(traffic[2]))}'
+                       f'</div><div class="muted">↑ '
+                       f'{e(manage.format_bytes(traffic[3]))}</div></div></div>')
+        _r, text = capture(manage.bandwidth)
+        body = (summary + f'<div class="card section"><pre>{e(text.strip())}'
+                f'</pre></div>')
+    elif tool_id == "speedtest-history":
+        body = _speedtest_history_html()
+    elif tool_id == "restart-services":
+        body = _job_confirm_body(session, tool_id, logout=True,
+                                 button="Restart services")
+    elif tool_id in ("fix-tls-certificate", "renew-tls-certificate"):
+        days = manage._cert_days()
+        extra = kv_rows([("Domain", state["domain"]),
+                         ("Certificate", "unknown" if days is None
+                          else f"{days} day(s) left")])
+        body = _job_confirm_body(session, tool_id, extra, logout=True)
+    elif tool_id in ("clear-cache", "clear-logs"):
+        body = _job_confirm_body(session, tool_id)
+    elif tool_id == "change-domain":
+        body = (f'<div class="card"><p>Current domain: '
+                f'<b>{e(state["domain"])}</b></p>'
+                f'<p>{e(manage.SYSTEM_TOOL_DETAILS[tool_id])}</p>'
+                + _system_form(
+                    session, tool_id,
+                    '<input type="hidden" name="action" value="check">'
+                    + field("New domain", "domain", required=True,
+                            hint="Its A record must already point at this "
+                                 "server; that is checked before you "
+                                 "confirm.",
+                            attrs='autocomplete="off"')
+                    + '<button class="btn primary">Check the new domain'
+                      '</button>')
+                + "</div>")
+    elif tool_id == "cloudflare-dns":
+        body = (f'<div class="card"><p>Record: <b>{e(state["domain"])}</b> '
+                f'A, DNS only</p>'
+                f'<p>{e(manage.SYSTEM_TOOL_DETAILS[tool_id])}</p>'
+                + _system_form(
+                    session, tool_id,
+                    '<input type="hidden" name="action" value="start">'
+                    + field("Cloudflare API token (Zone DNS edit)", "token",
+                            kind="password", required=True,
+                            hint="Used for this one run only; never stored, "
+                                 "logged or shown again.",
+                            attrs='autocomplete="off"')
+                    + '<button class="btn primary">Point the A record here'
+                      '</button>')
+                + "</div>")
+    elif tool_id == "speed-limit":
+        _r, text = capture(manage.limit_speed, state, "status")
+        body = (f'<div class="card"><p>{e(manage.SYSTEM_TOOL_DETAILS[tool_id])}'
+                f'</p><pre>{e(text.strip())}</pre>'
+                + _system_form(
+                    session, tool_id,
+                    '<input type="hidden" name="action" value="set">'
+                    + field("Mbit/s, each way", "mbps", kind="number",
+                            required=True, hint="e.g. 50",
+                            attrs='min="0" step="any"')
+                    + '<button class="btn primary">Set the limit</button>')
+                + _system_form(
+                    session, tool_id,
+                    '<input type="hidden" name="action" value="clear">'
+                    '<div class="actions section"><button class="btn">'
+                    'Clear the limit</button></div>',
+                    confirm="Clear the whole-interface speed limit?")
+                + "</div>")
+    elif tool_id == "autokill-multi-login":
+        try:
+            _r, text = capture(manage.autokill_settings, "status")
+        except Exception as exc:
+            text = str(exc)
+        body = (f'<div class="card"><p>{e(manage.AUTOKILL_NOTE)}</p>'
+                f'<pre>{e(text.strip())}</pre><div class="actions">'
+                + _system_form(session, tool_id,
+                               '<input type="hidden" name="action" '
+                               'value="enable"><button class="btn primary">'
+                               '🟢 Enable</button>')
+                + _system_form(session, tool_id,
+                               '<input type="hidden" name="action" '
+                               'value="disable"><button class="btn danger">'
+                               '🔴 Disable</button>',
+                               confirm="Disable the whole enforce timer, "
+                                       "not only multi-login?")
+                + "</div></div>")
+    elif tool_id == "quic-block":
+        on = bool(state.get("block_quic"))
+        body = (f'<div class="card"><p>Current status: '
+                f'<span class="pill {"good" if on else "dim"}">'
+                f'{"🟢 ON" if on else "🔴 OFF"}</span> Xray UDP 443</p>'
+                f'<p class="muted">{e(manage.QUIC_NOTE)}</p>'
+                + _system_form(
+                    session, tool_id,
+                    '<div class="actions">'
+                    f'<button class="btn primary" name="action" '
+                    f'value="enable">🟢 ON{" ✅" if on else ""}</button>'
+                    f'<button class="btn danger" name="action" '
+                    f'value="disable">🔴 OFF{"" if on else " ✅"}</button>'
+                    '</div>')
+                + "</div>")
+    elif tool_id == "slowdns":
+        status = manage.slowdns_status(state)
+        _r, text = capture(manage.slowdns, state, "status")
+        body = f'<div class="card"><pre>{e(text.strip())}</pre>'
+        if status["setup_possible"]:
+            body += ('<p>Legacy iodine setup. DNS delegation is yours to '
+                     'create; this cannot create those records.</p>'
+                     + _system_form(
+                         session, tool_id,
+                         '<input type="hidden" name="action" value="setup">'
+                         + field("Delegated NS subdomain", "ns",
+                                 required=True, attrs='autocomplete="off"')
+                         + field("iodine password", "password",
+                                 kind="password", required=True,
+                                 hint="1-32 characters of A-Za-z0-9._-",
+                                 attrs='autocomplete="off"')
+                         + '<button class="btn primary">Set up SlowDNS'
+                           '</button>'))
+        else:
+            body += (f'<div class="flash warn">{e(status["refusal"])}</div>'
+                     '<p><a class="btn" href="/dnstt">DNSTT setup</a></p>')
+        body += "</div>"
+    elif tool_id == "update-script":
+        body = (f'<div class="card"><p>{e(manage.SYSTEM_TOOL_DETAILS[tool_id])}'
+                f'</p>'
+                + _system_form(
+                    session, tool_id,
+                    '<input type="hidden" name="action" value="download">'
+                    '<button class="btn primary">Download only</button>')
+                + "</div>")
+    elif tool_id == "uninstall":
+        body = (f'<div class="card"><p>{e(manage.SYSTEM_TOOL_DETAILS[tool_id])}'
+                f'</p><p><b>This panel will stop. There will be no '
+                f'completion page.</b> Log afterwards: '
+                f'<code>{e(manage.UNINSTALL_LOG_PATH)}</code></p>'
+                '<p><a class="btn" href="/backup">Backup first</a></p>'
+                + _system_form(
+                    session, tool_id,
+                    '<input type="hidden" name="action" value="start">'
+                    + field("Type DELETE to go ahead", "confirm",
+                            required=True, attrs='autocomplete="off"')
+                    + field("Current panel password", "current_password",
+                            kind="password", required=True,
+                            attrs='autocomplete="current-password"')
+                    + '<button class="btn danger">Uninstall</button>')
+                + "</div>")
+    else:
+        raise ValueError("no such page")
+    return _system_card(session, state, tool_id, body)
+
+
+def _change_domain_confirm_page(session, state, old, new):
+    extra = (f'<p><b>{e(old)}</b> → <b>{e(new)}</b></p>'
+             f'<p>New web panel: <a href="{e(panel_url(new))}">'
+             f'{e(panel_url(new))}</a></p>'
+             '<p><b>This panel will restart on the new domain and you will '
+             'be logged out.</b> The job is detached, so that cannot stop '
+             'it halfway.</p>')
+    body = (f'<div class="card"><p>'
+            f'{e(manage.SYSTEM_TOOL_DETAILS["change-domain"])}</p>{extra}'
+            + _system_form(
+                session, "change-domain",
+                '<input type="hidden" name="action" value="start">'
+                f'<input type="hidden" name="domain" value="{e(new)}">'
+                '<div class="actions"><button class="btn danger">'
+                'Yes, change the domain</button>'
+                '<a class="btn" href="/system">Cancel</a></div>')
+            + "</div>")
+    return _system_card(session, state, "change-domain", body)
+
+
+def _update_download_page(session, state, info):
+    body = ('<div class="card"><p>Downloaded, and <b>nothing has run</b>.'
+            '</p>'
+            + kv_rows([("From", info["url"]), ("Bytes", info["bytes"]),
+                       ("SHA-256", info["sha256"])])
+            + '<p>Installing reruns the installer for the current domain, '
+              'keeps accounts and settings, and restarts most services. '
+              '<b>This panel will be unavailable for a few minutes and '
+              'you will be logged out;</b> the detached job\'s result is '
+              'in System &amp; Tools afterwards.</p>'
+            + _system_form(
+                session, "update-script",
+                '<input type="hidden" name="action" value="run">'
+                f'<input type="hidden" name="sha256" '
+                f'value="{e(info["sha256"])}">'
+                + field("Type RUN to install that exact file", "confirm",
+                        required=True, attrs='autocomplete="off"')
+                + '<div class="actions"><button class="btn danger">'
+                  'Install the update</button>'
+                  '<a class="btn" href="/system">Cancel</a></div>')
+            + "</div>")
+    return _system_card(session, state, "update-script", body)
+
+
+def system_job_page(session, state, job_id, secret=False):
+    record = (manage.secret_tool_status(job_id) if secret
+              else manage.system_job(job_id))
+    running = record["state"] == "running"
+    marker = ' data-system-job-running="1"' if running else ""
+    body = (f'<div class="card"{marker}>'
+            f'<p>State: <b id="system-job-state">{e(record["state"])}</b> · '
+            f'<span id="system-job-elapsed">{e(record["elapsed"])}</span>s</p>'
+            '<p class="muted" id="system-job-note">'
+            + ("This page updates itself. If the panel restarts, log in "
+               "again — the job and its log are on the server, not in "
+               "this session." if running and not secret else
+               "Running in this panel; a panel restart forgets "
+               "secret-bearing work on purpose." if running else "")
+            + "</p>"
+            + (f'<div class="flash error">{e(record["error"])}</div>'
+               if record.get("error") else "")
+            + f'<pre id="system-job-log">{e(record.get("log_tail") or "")}'
+              f'</pre>'
+              f'<p><a class="btn" href="">Refresh</a></p></div>')
+    return _system_card(session, state, record["tool"], body)
 
 
 def _gauge_html(kind, label, value, live_key=None):
@@ -2420,7 +2728,7 @@ def _speedtest_history_html():
                 '<th>Upload Mbps</th><th>Result</th></tr></thead>'
                 f'<tbody>{"".join(cells)}</tbody></table></div>')
     return (f'<div class="card section"><div class="cardhead"><div>'
-            f'<h2>History</h2><div class="muted">Earlier tests, newest '
+            f'<h2>7. Speedtest history</h2><div class="muted">Earlier tests, newest '
             f'first — up to 20, from every panel.</div></div></div>'
             f'{body}</div>')
 
@@ -2526,7 +2834,7 @@ this server, about 30 seconds, with live numbers.</div></div>
 <div class="gaugescale">{e(SPEEDTEST_SCALE)}</div></div>""")
     parts.append(_speedtest_history_html())
     parts.append(f'<p class="terms">{e(SPEEDTEST_TERMS)}</p>')
-    return page(session, "Speedtest", "".join(parts), "speedtest", state,
+    return page(session, "6. Speedtest (Ookla)", "".join(parts), "speedtest", state,
                 lede="Official Ookla Speedtest, measured on this server.")
 
 
@@ -2704,14 +3012,9 @@ blank to change only the username. Every other panel session is logged out.</p>
 <p class="muted">There is no default password and no password recovery in
 the browser. Locked out? Run <code>web_panel.py set-password</code> on the
 server.</p></div>
-<div class="card"><h2>QUIC block</h2>
-<p>Current status: <span class="pill {'good' if state.get('block_quic') else 'dim'}">{'🟢 ON' if state.get('block_quic') else '🔴 OFF'}</span>
- Xray UDP 443</p>
-<p class="muted">{e(manage.QUIC_NOTE)}</p>
-<form method="post" action="/settings/quic"><div class="actions">{csrf_field(session)}
-<button class="btn primary" name="action" value="enable">🟢 ON{' ✅' if state.get('block_quic') else ''}</button>
-<button class="btn danger" name="action" value="disable">🔴 OFF{'' if state.get('block_quic') else ' ✅'}</button>
-</div></form></div></div>"""
+<div class="card"><h2>16. QUIC block</h2>
+<p class="muted">Xray streaming. This lives in System &amp; Tools now, in its terminal position — one toggle, not two.</p>
+<a class="btn" href="/system/tools/quic-block">16. QUIC block</a></div></div>"""
     return page(session, "Settings", body, "settings", state)
 
 
@@ -2934,6 +3237,24 @@ class PanelHandler(BaseHTTPRequestHandler):
                 return self.send_html(dnstt_page(session, state))
             if path == "/system":
                 return self.send_html(system_page(session, state))
+            if len(parts) == 3 and parts[:2] == ["system", "tools"]:
+                if parts[2] == "speedtest":
+                    return self.redirect("/speedtest")
+                return self.send_html(system_tool_page(
+                    session, state, parts[2]))
+            if len(parts) in (3, 4) and parts[0] == "system" \
+                    and parts[1] in ("jobs", "secret"):
+                secret = parts[1] == "secret"
+                if len(parts) == 4 and parts[3] == "status":
+                    record = (manage.secret_tool_status(parts[2]) if secret
+                              else manage.system_job(parts[2]))
+                    return self.send_json({
+                        k: record.get(k) for k in
+                        ("id", "tool", "label", "state", "elapsed",
+                         "error", "log_tail")})
+                if len(parts) == 3:
+                    return self.send_html(system_job_page(
+                        session, state, parts[2], secret=secret))
             if path == "/speedtest":
                 return self.send_html(speedtest_page(session, state))
             if path == "/backup":
@@ -3225,27 +3546,8 @@ class PanelHandler(BaseHTTPRequestHandler):
                 self.flash(session, "ok", "DNSTT disabled. Key kept; "
                            "Hysteria on UDP 53 keeps working.")
             return self.redirect("/dnstt")
-        if path == "/system/restart":
-            if manage.TEST_MODE:
-                _r, text = capture(manage.restart_services)
-                self.flash(session, "ok", " ".join(text.split())
-                           or "Services restarted.")
-            else:
-                # restart_services restarts this panel's own unit when it is
-                # active, so it cannot run before the response: answer
-                # first, restart a second later, and say plainly that the
-                # panel (and this in-memory session) goes with it.
-                def later():
-                    time.sleep(1)
-                    try:
-                        capture(manage.restart_services)
-                    except Exception:
-                        traceback.print_exc()
-                threading.Thread(target=later, daemon=True).start()
-                self.flash(session, "warn", "Restarting the services now, "
-                           "this panel included — give it a few seconds, "
-                           "then log in again.")
-            return self.redirect("/system")
+        if len(parts) == 3 and parts[:2] == ["system", "tools"]:
+            return self._system_action(session, parts[2], form)
         if path == "/speedtest/run":
             # CSRF and auth were checked in do_POST. This only starts
             # the thread; the page it redirects to polls the status.
@@ -3263,19 +3565,101 @@ class PanelHandler(BaseHTTPRequestHandler):
             return self.redirect("/backup")
         if path == "/backup/download":
             return self._backup_download()
-        if path == "/settings/quic":
-            action = form.get("action") or ""
-            if action not in ("enable", "disable"):
-                raise ValueError("no such action")
-            state = manage.load_state()
+        if path == "/settings":
+            return self._settings(token, session, form)
+        raise ValueError("no such action")
+
+    def _system_action(self, session, tool_id, form):
+        """One System & Tools POST. Auth and CSRF were checked in
+        do_POST; every backend is manage.py's, state reloaded here."""
+        manage.system_tool(tool_id)
+        action = form.get("action") or ""
+        state = manage.load_state()
+        if tool_id in ("restart-services", "fix-tls-certificate",
+                       "renew-tls-certificate", "clear-cache",
+                       "clear-logs") and action == "start":
+            record = manage.start_system_job(tool_id, surface="web")
+            return self.redirect(f"/system/jobs/{record['id']}")
+        if tool_id == "change-domain" and action in ("check", "start"):
+            new = (form.get("domain") or "").strip()
+            old = manage.check_new_domain(state, new)
+            if action == "check":
+                return self.send_html(_change_domain_confirm_page(
+                    session, state, old, new))
+            record = manage.start_system_job(
+                tool_id, {"domain": new}, surface="web")
+            return self.redirect(f"/system/jobs/{record['id']}")
+        if tool_id == "cloudflare-dns" and action == "start":
+            token = (form.get("token") or "").strip()
+            if not token:
+                raise ValueError("no Cloudflare token given")
+            record = manage.start_secret_tool(
+                tool_id,
+                lambda token=token: manage.cloudflare_dns(
+                    manage.load_state(), token=token, quiet=True))
+            return self.redirect(f"/system/secret/{record['id']}")
+        if tool_id == "speed-limit" and action in ("set", "clear"):
+            rate = None
+            if action == "set":
+                try:
+                    rate = float((form.get("mbps") or "").strip())
+                except ValueError:
+                    raise ValueError("Mbit/s must be a number")
+            with manage.system_mutation_lock():
+                _r, text = capture(manage.limit_speed, state, action, rate)
+            self.flash(session, "ok", " ".join(text.split()))
+            return self.redirect("/system/tools/speed-limit")
+        if tool_id == "autokill-multi-login" and action in ("enable",
+                                                            "disable"):
+            with manage.system_mutation_lock():
+                _r, text = capture(manage.autokill_settings, action)
+            self.flash(session, "ok", " ".join(text.split()))
+            return self.redirect("/system/tools/autokill-multi-login")
+        if tool_id == "quic-block" and action in ("enable", "disable"):
             changed = bool(state.get("block_quic")) != (action == "enable")
-            on = quiet(manage.quic_block, state, action)
+            with manage.system_mutation_lock():
+                on = quiet(manage.quic_block, state, action)
             self.flash(session, "ok", f"QUIC block {'ON' if on else 'OFF'}."
                        + (" Xray restarted; reconnect the VPN to test."
                           if changed else " Already in that state."))
-            return self.redirect("/settings")
-        if path == "/settings":
-            return self._settings(token, session, form)
+            return self.redirect("/system/tools/quic-block")
+        if tool_id == "slowdns" and action == "setup":
+            ns = (form.get("ns") or "").strip()
+            password = form.get("password") or ""
+            record = manage.start_secret_tool(
+                tool_id,
+                lambda password=password: manage.slowdns(
+                    manage.load_state(), "setup", ns=ns,
+                    password=password))
+            return self.redirect(f"/system/secret/{record['id']}")
+        if tool_id == "update-script" and action == "download":
+            return self.send_html(_update_download_page(
+                session, state, manage.download_update()))
+        if tool_id == "update-script" and action == "run":
+            if (form.get("confirm") or "") != "RUN":
+                raise ValueError("update cancelled: type RUN to install "
+                                 "that exact file")
+            record = manage.start_system_job(
+                tool_id, {"sha256": (form.get("sha256") or "").strip()},
+                surface="web")
+            return self.redirect(f"/system/jobs/{record['id']}")
+        if tool_id == "uninstall" and action == "start":
+            if (form.get("confirm") or "") != "DELETE":
+                raise ValueError("uninstall cancelled: type DELETE to "
+                                 "go ahead")
+            if not check_credentials(session.get("username") or "",
+                                     form.get("current_password") or ""):
+                raise ValueError("current password is wrong")
+            manage.start_system_job(tool_id, surface="web")
+            # Rendered, not redirected: in a few seconds there is no
+            # panel to redirect to.
+            return self.send_html(_system_card(
+                session, state, tool_id,
+                '<div class="card"><p><b>Uninstalling now.</b> This '
+                'panel will stop and there will be no completion page. '
+                'Root SSH and packages stay.</p>'
+                f'<p>Log on the server: '
+                f'<code>{e(manage.UNINSTALL_LOG_PATH)}</code></p></div>'))
         raise ValueError("no such action")
 
     def _backup_download(self):

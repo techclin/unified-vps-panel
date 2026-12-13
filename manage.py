@@ -51,6 +51,7 @@ state/config logic can be unit-tested in a temp directory.
 """
 import argparse
 import base64
+import contextlib
 import datetime
 import fcntl
 import getpass
@@ -260,6 +261,90 @@ ACCOUNT_DEFAULTS = {"quota_bytes": 0, "ip_limit": 0, "used_bytes": 0,
                     "last_counter": 0, "disabled": False,
                     "disabled_reason": ""}
 GB = 1024 ** 3  # quotas are sold in "GB"; count 1 GB as 1024 MiB, openly
+
+# --- System & Tools: one registry for every surface -------------------
+# (stable untranslated id, exact terminal label, exact terminal hint, kind)
+# Order is the terminal numbering. Panels render this list, never a copy,
+# so names and order cannot drift between surfaces.
+SYSTEM_TOOLS = (
+    ("service-status", "Service status", "", "read"),
+    ("restart-services", "Restart services", "", "job"),
+    ("ports", "Ports", "", "read"),
+    ("system-information", "System information", "", "read"),
+    ("bandwidth", "Bandwidth", "vnstat", "read"),
+    ("speedtest", "Speedtest (Ookla)", "official", "speedtest"),
+    ("speedtest-history", "Speedtest history", "last 20", "read"),
+    ("change-domain", "Change domain", "", "job"),
+    ("fix-tls-certificate", "Fix TLS certificate", "", "job"),
+    ("renew-tls-certificate", "Renew TLS certificate", "", "job"),
+    ("cloudflare-dns", "Cloudflare DNS", "your token", "secret"),
+    ("clear-cache", "Clear cache", "", "job"),
+    ("clear-logs", "Clear logs", "", "job"),
+    ("speed-limit", "Speed limit", "tc", "action"),
+    ("autokill-multi-login", "Autokill multi-login", "", "action"),
+    ("quic-block", "QUIC block", "Xray streaming", "action"),
+    ("slowdns", "SlowDNS", "status/setup", "action"),
+    ("update-script", "Update script", "from GitHub", "job"),
+    ("uninstall", "Uninstall", "danger", "danger"),
+)
+SYSTEM_JOBS_DIR = os.environ.get("VPS_AUTOSCRIPT_SYSTEM_JOBS",
+                                 f"{ETC_DIR}/system-jobs")
+UNINSTALL_LOG_PATH = os.environ.get(
+    "VPS_AUTOSCRIPT_UNINSTALL_LOG", "/root/vps-autoscript-uninstall.log")
+AUTOKILL_NOTE = ("This is the whole enforce timer, not only multi-login: "
+                 "it also accounts traffic, disables expired and "
+                 "over-quota accounts, enforces Xray IP, Hysteria device, "
+                 "OpenVPN and SOCKS limits, and repairs the speed limit. "
+                 "The separate SSH session watcher keeps running.")
+# Shared consequence wording, so a confirmation says the same thing on
+# every panel. Panels add only what is true of their own medium (a web
+# session ending, a bot going quiet).
+SYSTEM_TOOL_DETAILS = {
+    "restart-services": ("Restart the tunnel services? Live connections "
+                         "drop briefly."),
+    "change-domain": ("A certificate for the new domain is issued first, "
+                      "then the proxies, Xray, Hysteria and OpenVPN client "
+                      "files are repointed. Every client link changes with "
+                      "the domain, so reissue them. A DNSTT zone under the "
+                      "old domain is left alone."),
+    "fix-tls-certificate": ("Force a fresh Let's Encrypt certificate, even "
+                            "if the current one is fine. This spends "
+                            "Let's Encrypt rate-limit budget, so it is for a "
+                            "broken certificate, not routine renewal. "
+                            "Proxies reload and TLS services restart."),
+    "renew-tls-certificate": ("Ask Certbot to renew what is near expiry "
+                              "(usually nothing), then refresh the TLS "
+                              "bundle and reload the proxies either way."),
+    "cloudflare-dns": ("Point this server's domain A record at this "
+                       "server, DNS only (not proxied, which would break "
+                       "most of these protocols), TTL 120. The token is "
+                       "used for this one run only and is never stored or "
+                       "logged. Use a scoped Zone DNS edit token."),
+    "clear-cache": ("Clean the apt cache, vacuum the journal to 7 days and "
+                    "drop the page cache. Dropping the page cache is "
+                    "cosmetic: the kernel would reclaim that memory on "
+                    "demand, and the next reads are slower."),
+    "clear-logs": ("Truncate this project's logs and vacuum the journal to "
+                   "1 day. That is the evidence needed when something is "
+                   "wrong, and the Xray access log also feeds online and "
+                   "IP-limit checks. System logs are not erased."),
+    "speed-limit": ("A tc cap on the whole network interface, both ways, "
+                    "not per account: it also caps the panels, updates and "
+                    "Speedtest. A very low value can make SSH and the "
+                    "panels painful."),
+    "autokill-multi-login": AUTOKILL_NOTE,
+    "update-script": ("Download this project's own installer from GitHub "
+                      "first and check its size and SHA-256. Nothing runs "
+                      "until you type RUN for that exact file. Installing "
+                      "reruns the installer for the current domain, "
+                      "keeping accounts and settings, and restarts most "
+                      "services."),
+    "uninstall": ("This deletes every account, the state and this "
+                  "project's configs and units. Packages and root SSH "
+                  "stay, as do UFW rules and the Let's Encrypt "
+                  "certificate. Backups under the config directory go "
+                  "with it, so download a backup first if you want one."),
+}
 
 
 class ManageError(Exception):
@@ -3613,9 +3698,16 @@ def service_status():
 
 def restart_services():
     units = []
+    own_stunnel = unit_exists("vps-autoscript-stunnel")
     for svc in SERVICES + OPTIONAL_SERVICES:
         if svc.endswith(".timer") or svc == "vps-autoscript-telegram":
             continue  # restarting the stack must not kill the bot asking
+        if own_stunnel and svc in ("stunnel4", "stunnel"):
+            # The package's legacy unit, left disabled by the installer:
+            # starting it too puts a second stunnel on 445/777, the LSB
+            # start times out after five minutes because our config is
+            # foreground, and its orphan keeps the ports from our unit.
+            continue
         if svc == WEB_PANEL_UNIT and not _unit_active(WEB_PANEL_UNIT):
             continue  # switched off: a stack restart
             # must never be what turns the panel on
@@ -3871,7 +3963,9 @@ def _update_ovpn_remotes(new):
     return changed
 
 
-def change_domain(state, new, skip_dns_check=False, email=None):
+def check_new_domain(state, new, skip_dns_check=False):
+    """The one new-domain validator: panels check before confirming,
+    change_domain checks again inside the job."""
     if not DOMAIN_RE.match(new or ""):
         die(f"that does not look like a domain: {new}")
     old = state["domain"]
@@ -3890,6 +3984,11 @@ def change_domain(state, new, skip_dns_check=False, email=None):
                 f"not this server ({mine}). Fix DNS and let it propagate, "
                 f"or use --skip-dns-check if the server is behind NAT and "
                 f"you know better. TLS issuance will fail until DNS is right")
+    return old
+
+
+def change_domain(state, new, skip_dns_check=False, email=None):
+    old = check_new_domain(state, new, skip_dns_check)
     cmd = ["certbot", "certonly", "--webroot", "-w", WEBROOT, "-d", new,
            "--cert-name", new, "--non-interactive", "--agree-tos",
            "--key-type", "ecdsa", "--elliptic-curve", "secp384r1"]
@@ -4831,6 +4930,7 @@ def ports_report():
 
 def bandwidth():
     if shutil.which("vnstat") and not TEST_MODE:
+        shown = False
         for args in (["vnstat"], ["vnstat", "-m"]):
             try:
                 result = subprocess.run(args, capture_output=True, text=True,
@@ -4838,7 +4938,11 @@ def bandwidth():
             except (OSError, subprocess.TimeoutExpired):
                 break
             if result.stdout.strip():
+                shown = True
                 print(result.stdout.strip() + "\n")
+        if not shown:
+            print("vnstat has no data yet; it needs a little time on a "
+                  "fresh server")
         return
     print("vnstat not available; interface counters since boot:")
     try:
@@ -5943,9 +6047,16 @@ def limit_speed(state, action, mbps=None):
         return 0
     if action != "set":
         die("limit-speed takes set, clear, status or apply")
-    if not mbps or float(mbps) <= 0:
+    try:
+        rate = float(mbps)
+    except (TypeError, ValueError):
+        rate = 0
+    # Finite and positive; no ceiling beyond that, so the terminal's
+    # accepted range is unchanged apart from inf/nan, which tc and the
+    # JSON state file could never honestly hold.
+    if not math.isfinite(rate) or rate <= 0:
         die("give a positive rate, e.g. limit-speed set 50")
-    state["speed_limit_mbps"] = float(mbps) if float(mbps) % 1 else int(mbps)
+    state["speed_limit_mbps"] = rate if rate % 1 else int(rate)
     save_state(state)
     return apply_speed_limit(state)
 
@@ -6000,6 +6111,9 @@ def auto_backup(state, keep=7, rclone_required=False):
 
 
 def _timer_control(candidates, action, label):
+    if action not in ("enable", "disable", "status"):
+        # Never guess: a typo here used to mean "disable".
+        die(f"{label} takes enable, disable or status")
     unit = next((u for u in candidates if TEST_MODE or unit_exists(u)), None)
     if unit is None:
         die(f"no {label} timer unit found ({' or '.join(candidates)}); "
@@ -6055,7 +6169,8 @@ def rclone_backup(state, remote=None, clear=False):
 def autokill_settings(action):
     """The multi-login killer is the minutely enforce timer: IP limits for
     Xray, newest-session termination for SSH. This switches that timer."""
-    _timer_control(["vps-autoscript-enforce.timer"], action, "autokill/enforce")
+    return _timer_control(["vps-autoscript-enforce.timer"], action,
+                          "autokill/enforce")
 
 
 QUIC_NOTE = ("Forces YouTube and similar apps from QUIC to TCP inside "
@@ -6343,7 +6458,8 @@ def _cloudflare(token, method, path, payload=None, opener=None):
     return body.get("result")
 
 
-def cloudflare_dns(state, domain=None, ip=None, proxied=False):
+def cloudflare_dns(state, domain=None, ip=None, proxied=False,
+                   token=None, quiet=False):
     """Point an A record at this server with the operator's own token.
 
     The token comes from $CLOUDFLARE_API_TOKEN or a hidden prompt, is used
@@ -6357,8 +6473,12 @@ def cloudflare_dns(state, domain=None, ip=None, proxied=False):
     if not ip or ipaddress.ip_address(ip).is_private:
         die(f"this server's route address is {ip or 'unknown'}, which is "
             f"not a public A record; give --ip with the public address")
-    token = os.environ.get("CLOUDFLARE_API_TOKEN") or getpass.getpass(
-        "Cloudflare API token (Zone DNS edit): ").strip()
+    # Explicit parameter (a panel, in memory only), then the
+    # environment, then the hidden terminal prompt.
+    token = token or os.environ.get("CLOUDFLARE_API_TOKEN")
+    if not token:
+        token = getpass.getpass("Cloudflare API token (Zone DNS edit): ")
+    token = token.strip()
     if not token:
         die("no Cloudflare token given")
     zone = None
@@ -6380,21 +6500,30 @@ def cloudflare_dns(state, domain=None, ip=None, proxied=False):
         _cloudflare(token, "PUT",
                     f"/zones/{zone['id']}/dns_records/{records[0]['id']}",
                     payload)
-        print(f"updated A record {domain} -> {ip} in zone {zone['name']} "
-              f"({'proxied' if proxied else 'DNS only'})")
+        action = "updated"
     else:
         _cloudflare(token, "POST", f"/zones/{zone['id']}/dns_records", payload)
-        print(f"created A record {domain} -> {ip} in zone {zone['name']} "
-              f"({'proxied' if proxied else 'DNS only'})")
+        action = "created"
+    others = max(0, len(records or []) - 1)
+    message = (f"{action} A record {domain} -> {ip} in zone "
+               f"{zone['name']} ({'proxied' if proxied else 'DNS only'})"
+               + (f"; {others} other A record(s) for that name were left "
+                  f"alone" if others else ""))
+    if not quiet:   # a panel thread must not print into a capture
+        print(message)
+    # Secret-free by construction: panels show this, never the token.
+    return {"action": action, "domain": domain, "ip": ip,
+            "zone": zone["name"], "proxied": bool(proxied),
+            "other_records": others, "message": message}
 
 
-def update_script(state, yes=False):
-    """Fetch this project's own installer and, only with --yes, run it.
+def download_update():
+    """Download this project's installer to a shared root-only place.
 
-    Without --yes it downloads, shows the size and sha256, and stops:
-    piping the internet into bash unseen is how the old scripts got their
-    reputation. The installer itself hash-checks the components it fetches
-    and keeps existing accounts.
+    Under the system-jobs directory, never /tmp: the Telegram unit has
+    PrivateTmp=yes, so a detached job could not see a bot's mkstemp
+    file. The name carries the SHA-256, and run_update re-verifies it,
+    so RUN installs the exact file that was shown.
     """
     url = f"{REPO_RAW}/install.sh"
     with urllib.request.urlopen(url, timeout=60) as response:
@@ -6407,20 +6536,72 @@ def update_script(state, yes=False):
         die(f"{url} did not return a plausible installer "
             f"({len(script)} bytes); refusing it")
     digest = hashlib.sha256(script).hexdigest()
-    fd, path = tempfile.mkstemp(prefix="vps-autoscript-install-",
-                                suffix=".sh")
-    with os.fdopen(fd, "wb") as fh:
-        fh.write(script)
-    os.chmod(path, 0o700)
-    print(f"downloaded {url}\n  {len(script)} bytes, sha256 {digest}\n"
-          f"  saved to {path}")
+    directory = os.path.join(_ensure_system_jobs_dir(), "downloads")
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    path = os.path.join(directory, f"install-{digest}.sh")
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".install-")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(script)
+        os.chmod(tmp, 0o700)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+    return {"url": url, "bytes": len(script), "sha256": digest,
+            "path": path}
+
+
+def _downloaded_update(digest):
+    if not re.fullmatch(r"[0-9a-f]{64}", str(digest or "")):
+        die("update needs the SHA-256 of a downloaded installer")
+    path = os.path.join(SYSTEM_JOBS_DIR, "downloads",
+                        f"install-{digest}.sh")
+    try:
+        with open(path, "rb") as fh:
+            script = fh.read()
+    except OSError:
+        die("that downloaded installer is no longer here; download it again")
+    if hashlib.sha256(script).hexdigest() != digest:
+        die("the downloaded installer no longer matches its SHA-256; "
+            "refusing to run it")
+    return path
+
+
+def run_update(state, digest):
+    """Run one already-downloaded, hash-reverified installer."""
+    path = _downloaded_update(digest)
+    bot_active = _unit_active("vps-autoscript-telegram")
+    system_run(["bash", path, "--domain", state["domain"],
+                "--skip-dns-check"])
+    if bot_active:
+        # The installer restarts the stack but not the bot, which would
+        # otherwise keep running the old code from memory. Active only:
+        # an update never switches a bot on.
+        system_run(["systemctl", "restart", "vps-autoscript-telegram"],
+                   check=False)
+        print("Telegram bot restarted on the new code")
+
+
+def update_script(state, yes=False):
+    """Fetch this project's own installer and, only with --yes, run it.
+
+    Without --yes it downloads, shows the size and sha256, and stops:
+    piping the internet into bash unseen is how the old scripts got their
+    reputation. The installer itself hash-checks the components it fetches
+    and keeps existing accounts.
+    """
+    info = download_update()
+    print(f"downloaded {info['url']}\n  {info['bytes']} bytes, "
+          f"sha256 {info['sha256']}\n  saved to {info['path']}")
     if not yes:
         print("not run. Read it, then: menu update --yes   "
               f"(it reruns the installer for {state['domain']}, keeping "
               f"accounts)")
-        return
-    system_run(["bash", path, "--domain", state["domain"],
-                "--skip-dns-check"])
+        return info
+    run_update(state, info["sha256"])
+    return info
 
 
 # --- DNSTT (DNS tunnel to Dropbear) and the UDP 53 multiplexer ------------------
@@ -6673,33 +6854,73 @@ def dnstt(state, action, ns=None, tns=None):
     _print_dnstt_records(ns, tns, ip, pubkey)
 
 
-def slowdns(state, action, extra=()):
-    if action == "setup":
-        if unit_exists(UDP53_UNIT):
-            die("UDP 53 is the Hysteria/DNSTT multiplexer on this server, "
-                "so iodine cannot have the port as well. Use DNSTT "
-                "(menu dnstt setup) for a DNS tunnel, or remove the "
-                "multiplexer on purpose first")
-        if not os.access(SLOWDNS_SETUP, os.X_OK):
-            die(f"{SLOWDNS_SETUP} is not present; SlowDNS (iodine) is an "
-                f"optional installer extra and needs an NS delegation for "
-                f"a subdomain as well, so there is nothing honest to run")
-        env = {**os.environ, "DOMAIN": state["domain"]}
-        system_run([SLOWDNS_SETUP, *extra], env=env)
-        return
-    ports = listening_ports()
-    print(f"setup script: {'present' if os.path.isfile(SLOWDNS_SETUP) else 'absent'} "
-          f"({SLOWDNS_SETUP})")
-    print(f"UDP 53: {'listening' if 53 in ports['udp'] else 'not listening'}")
+SLOWDNS_NOTE = ("SlowDNS here is iodine, and it is not DNSTT. Where the "
+                "UDP 53 multiplexer is installed the port is Hysteria "
+                "plus DNSTT, so iodine stays off; see: menu dnstt status")
+
+
+def slowdns_status(state):
+    """Real SlowDNS status, including whether setup can honestly run."""
+    if unit_exists(UDP53_UNIT):
+        refusal = ("UDP 53 is the Hysteria/DNSTT multiplexer on this "
+                   "server, so iodine cannot have the port as well. Use "
+                   "DNSTT (menu dnstt setup) for a DNS tunnel, or remove "
+                   "the multiplexer on purpose first")
+    elif not os.access(SLOWDNS_SETUP, os.X_OK):
+        refusal = (f"{SLOWDNS_SETUP} is not present; SlowDNS (iodine) is "
+                   f"an optional installer extra and needs an NS "
+                   f"delegation for a subdomain as well, so there is "
+                   f"nothing honest to run")
+    else:
+        refusal = None
+    units = {}
     for unit in ("iodine", "vps-autoscript-slowdns", DNSTT_UNIT, UDP53_UNIT):
         if unit_exists(unit):
             result = subprocess.run(["systemctl", "is-active", unit],
                                     capture_output=True, text=True)
-            print(f"{unit}: {result.stdout.strip()}")
-    print("SlowDNS here is iodine, and it is not DNSTT. Where the UDP 53 "
-          "multiplexer is installed the port is Hysteria plus DNSTT, so "
-          "iodine stays off; see: menu dnstt status")
+            units[unit] = result.stdout.strip() or "unknown"
+    return {"script_present": os.path.isfile(SLOWDNS_SETUP),
+            "script_path": SLOWDNS_SETUP,
+            "udp53_listening": 53 in listening_ports()["udp"],
+            "units": units, "setup_possible": refusal is None,
+            "refusal": refusal, "note": SLOWDNS_NOTE}
 
+
+def slowdns(state, action, extra=(), ns=None, password=None):
+    if action == "setup":
+        status = slowdns_status(state)
+        if status["refusal"]:
+            die(status["refusal"])
+        env = {**os.environ, "DOMAIN": state["domain"]}
+        if ns is not None or password is not None:
+            # A panel form: the same rules the setup script enforces,
+            # the password by environment only, never argv or a file
+            # here, and its output captured for the panel.
+            if not DOMAIN_RE.match(ns or ""):
+                die(f"that does not look like a domain: {ns}")
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,32}", password or ""):
+                die("password must be 1-32 characters of A-Za-z0-9._-")
+            env["SLOWDNS_PASSWORD"] = password
+            result = system_run([SLOWDNS_SETUP, "--ns", ns], env=env,
+                                check=False, capture_output=True, text=True,
+                                timeout=180)
+            output = ((result.stdout or "") + (result.stderr or "")
+                      ).replace(password, "<password>").strip()
+            if result.returncode != 0:
+                die(output[-1000:] or "SlowDNS setup failed")
+            return output or "SlowDNS setup done"
+        system_run([SLOWDNS_SETUP, *extra], env=env)
+        return
+    status = slowdns_status(state)
+    print(f"setup script: "
+          f"{'present' if status['script_present'] else 'absent'} "
+          f"({status['script_path']})")
+    print(f"UDP 53: "
+          f"{'listening' if status['udp53_listening'] else 'not listening'}")
+    for unit, value in status["units"].items():
+        print(f"{unit}: {value}")
+    print(status["note"])
+    return status
 
 def udp_status():
     ports = listening_ports()
@@ -6733,6 +6954,421 @@ def udp_status():
           "multiplexer and by port hopping, DNSTT to SSH if it was set "
           "up, badvpn-udpgw through the SSH tunnel, and OpenVPN and "
           "Shadowsocks UDP")
+
+
+
+# --------------------------------------------------------------------------
+# Detached System & Tools jobs, and in-memory secret tools
+#
+# Change domain, TLS work, update and uninstall restart or delete the
+# panel asking, so they must never run in a panel process, thread or
+# child: systemd's default KillMode=control-group would kill all of
+# those halfway. Each job is a transient systemd unit in its own
+# cgroup, running the hidden `system-job run <id>` entry point. The job
+# id is the only argument; parameters (never secrets) live in a
+# root-only record, and the worker's stdout and stderr are the job log
+# at file-descriptor level, so Certbot, apt, systemctl and installer
+# output is captured as well as this file's own prints. Panels poll the
+# record, so an outcome survives a panel restart, a domain change and a
+# full update. Speedtest keeps its own long-standing thread and flock;
+# it restarts nothing and this lock does not change its behaviour.
+# --------------------------------------------------------------------------
+
+_SYSTEM_JOB_TOOLS = ("restart-services", "change-domain",
+                     "fix-tls-certificate", "renew-tls-certificate",
+                     "clear-cache", "clear-logs", "update-script",
+                     "uninstall")
+_SYSTEM_JOB_TIMEOUTS = {"restart-services": 600, "change-domain": 900,
+                        "fix-tls-certificate": 900,
+                        "renew-tls-certificate": 900, "clear-cache": 600,
+                        "clear-logs": 600, "update-script": 3600,
+                        "uninstall": 900}
+_SYSTEM_JOB_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+_SECRET_TOOLS = {}
+_SECRET_TOOLS_LOCK = threading.Lock()
+
+
+def system_tool(tool_id):
+    """(number, id, label, hint, kind) for a registry id, or die."""
+    for number, (tid, label, hint, kind) in enumerate(SYSTEM_TOOLS, 1):
+        if tid == tool_id:
+            return number, tid, label, hint, kind
+    die(f"no such system tool: {tool_id}")
+
+
+def _boot_id():
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def _ensure_system_jobs_dir():
+    os.makedirs(SYSTEM_JOBS_DIR, mode=0o700, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(SYSTEM_JOBS_DIR, 0o700)
+    return SYSTEM_JOBS_DIR
+
+
+def _system_job_paths(job_id):
+    if not _SYSTEM_JOB_ID_RE.match(str(job_id or "")):
+        die("that is not a system job id")
+    return (os.path.join(SYSTEM_JOBS_DIR, f"{job_id}.json"),
+            os.path.join(SYSTEM_JOBS_DIR, f"{job_id}.log"))
+
+
+def _write_system_job(record):
+    _ensure_system_jobs_dir()
+    path, _log = _system_job_paths(record["id"])
+    atomic_write(path, json.dumps(record, indent=2) + "\n", 0o600)
+
+
+def _job_interrupted(record):
+    if record.get("state") != "running":
+        return False
+    boot = _boot_id()
+    if boot and record.get("boot_id") and record["boot_id"] != boot:
+        return True
+    timeout = _SYSTEM_JOB_TIMEOUTS.get(record.get("tool"), 900)
+    return time.time() - float(record.get("created") or 0) > timeout + 600
+
+
+def _read_system_job(job_id):
+    path, _log = _system_job_paths(job_id)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            record = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict) or record.get("id") != job_id:
+        return None
+    if _job_interrupted(record):
+        record["state"] = "interrupted"
+        record["error"] = ("the server rebooted, or the job outlived its "
+                           "timeout, before it could report")
+        record["finished"] = record.get("finished") or time.time()
+        with contextlib.suppress(OSError):
+            _write_system_job(record)
+    return record
+
+
+def system_jobs(limit=20):
+    """Job records, newest first. Reading never takes the lock."""
+    try:
+        names = os.listdir(SYSTEM_JOBS_DIR)
+    except OSError:
+        return []
+    records = []
+    for name in names:
+        if name.endswith(".json") and _SYSTEM_JOB_ID_RE.match(name[:-5]):
+            record = _read_system_job(name[:-5])
+            if record:
+                records.append(record)
+    records.sort(key=lambda r: float(r.get("created") or 0), reverse=True)
+    return records[:limit]
+
+
+def running_system_job():
+    return next((r for r in system_jobs() if r.get("state") == "running"),
+                None)
+
+
+def latest_system_job():
+    jobs = system_jobs(limit=1)
+    return jobs[0] if jobs else None
+
+
+def system_job(job_id, log_chars=12000):
+    """One record plus a capped log tail, for a panel job screen."""
+    record = _read_system_job(job_id)
+    if record is None:
+        die("that system job is no longer on record")
+    _path, log = _system_job_paths(job_id)
+    if record.get("tool") == "uninstall":
+        log = UNINSTALL_LOG_PATH
+    try:
+        with open(log, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - log_chars * 4))
+            tail = fh.read().decode("utf-8", "replace")
+    except OSError:
+        tail = ""
+    record = dict(record)
+    record["log_tail"] = tail[-log_chars:]
+    record["elapsed"] = max(
+        0, int((record.get("finished") or time.time())
+               - float(record.get("created") or time.time())))
+    return record
+
+
+@contextlib.contextmanager
+def system_mutation_lock():
+    """One mutating system operation at a time, across every surface.
+
+    The flock covers synchronous and secret-bearing work; a detached
+    job's running record covers the job after its starter lets go.
+    Reads and status views never come here.
+    """
+    _ensure_system_jobs_dir()
+    fh = open(os.path.join(SYSTEM_JOBS_DIR, ".lock"), "a+",
+              encoding="utf-8")
+    try:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            die("another system operation is already running; "
+                "wait for it to finish")
+        running = running_system_job()
+        if running:
+            die(f"{running.get('label') or running.get('tool')} is already "
+                f"running (started "
+                f"{time.strftime('%H:%M:%S', time.localtime(float(running.get('created') or 0)))}); "
+                f"one system operation at a time")
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fh, fcntl.LOCK_UN)
+        fh.close()
+
+
+def _validate_system_job(tool_id, params):
+    """Whitelisted tool, whitelisted parameter shape. Re-run in the
+    worker, because a button or a record is never proof by itself."""
+    if tool_id not in _SYSTEM_JOB_TOOLS:
+        die(f"{tool_id} does not run as a detached system job")
+    params = dict(params or {})
+    if tool_id == "change-domain":
+        if set(params) != {"domain"} or not DOMAIN_RE.match(
+                str(params.get("domain") or "")):
+            die("change domain needs one valid new domain")
+        return {"domain": str(params["domain"])}
+    if tool_id == "update-script":
+        digest = str(params.get("sha256") or "")
+        if set(params) != {"sha256"} or not re.fullmatch(
+                r"[0-9a-f]{64}", digest):
+            die("update needs the SHA-256 of a downloaded installer")
+        return {"sha256": digest}
+    if params:
+        die(f"{tool_id} takes no parameters")
+    return {}
+
+
+def _prune_system_jobs(keep=20):
+    for record in system_jobs(limit=1000)[keep:]:
+        if record.get("state") == "running":
+            continue
+        for path in _system_job_paths(record["id"]):
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+
+
+def start_system_job(tool_id, params=None, surface="panel"):
+    """Record one job and start it as a transient systemd unit.
+
+    A short delay in the worker lets the panel deliver its answer
+    before a restart or uninstall takes the panel away. No secret may
+    be a parameter: the validator above accepts a domain, an installer
+    hash, or nothing.
+    """
+    _number, tid, label, _hint, _kind = system_tool(tool_id)
+    params = _validate_system_job(tid, params)
+    if tid == "change-domain":
+        check_new_domain(load_state(), params["domain"])
+    if tid == "update-script":
+        _downloaded_update(params["sha256"])   # exists, hash still matches
+    with system_mutation_lock():
+        record = {"id": secrets.token_hex(8), "tool": tid, "label": label,
+                  "params": params,
+                  "surface": surface if surface in ("terminal", "telegram",
+                                                    "web") else "panel",
+                  "state": "running", "created": time.time(),
+                  "finished": None, "error": "", "boot_id": _boot_id(),
+                  "delay": 5 if tid == "uninstall" else 2}
+        _write_system_job(record)
+        # --no-block is load-bearing: without it systemd-run waits for
+        # the oneshot to finish, so the panel request blocks for the
+        # whole job (and dies with the panel on a restart, or times
+        # out below on an update) instead of answering at once.
+        cmd = ["systemd-run", "--no-block",
+               f"--unit=vps-autoscript-system-job-{record['id']}",
+               "--collect", "--service-type=oneshot"]
+        # Path overrides only, never a secret, so a non-default layout
+        # still finds its own records and state.
+        for name in ("VPS_AUTOSCRIPT_ETC_DIR", "VPS_AUTOSCRIPT_STATE",
+                     "VPS_AUTOSCRIPT_SYSTEM_JOBS",
+                     "VPS_AUTOSCRIPT_UNINSTALL_LOG"):
+            if os.environ.get(name):
+                cmd.append(f"--setenv={name}={os.environ[name]}")
+        cmd += [sys.executable, os.path.abspath(__file__),
+                "system-job", "run", record["id"]]
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True,
+                                    timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            record.update(state="failed", finished=time.time(),
+                          error=f"could not start the detached job: {exc}")
+            _write_system_job(record)
+            die(record["error"])
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip()[-500:]
+            record.update(state="failed", finished=time.time(),
+                          error="could not start the detached job"
+                                + (f": {detail}" if detail else ""))
+            _write_system_job(record)
+            die(record["error"])
+        _prune_system_jobs()
+        return record
+
+
+def _run_system_job_tool(record):
+    tool_id = record["tool"]
+    params = _validate_system_job(tool_id, record.get("params"))
+    if tool_id == "restart-services":
+        restart_services()
+        print("\nAfter restart:")
+        service_status()
+    elif tool_id == "clear-cache":
+        clear_cache()
+    elif tool_id == "clear-logs":
+        clear_logs()
+    elif tool_id == "change-domain":
+        change_domain(load_state(), params["domain"])
+    elif tool_id in ("fix-tls-certificate", "renew-tls-certificate"):
+        before = _cert_days()
+        print("certificate days left before: "
+              + ("unknown" if before is None else str(before)))
+        (fix_cert if tool_id == "fix-tls-certificate"
+         else cert_renew)(load_state())
+        after = _cert_days()
+        print("certificate days left after: "
+              + ("unknown" if after is None else str(after)))
+    elif tool_id == "update-script":
+        run_update(load_state(), params["sha256"])
+    elif tool_id == "uninstall":
+        uninstall(load_state(), yes=True)
+
+
+def run_system_job(job_id):
+    """The transient unit's entry point. State is reloaded here, never
+    trusted from button-tap time, and the log is this process's real
+    stdout/stderr so child tools are captured too."""
+    record = _read_system_job(job_id)
+    if record is None or record.get("state") != "running":
+        die("that system job is not waiting to run")
+    _path, log_path = _system_job_paths(job_id)
+    if record["tool"] == "uninstall":
+        # Outside every tree the uninstall removes; there will be no
+        # panel left to report to, so this file is the report.
+        log_path = UNINSTALL_LOG_PATH
+    os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
+    time.sleep(max(0, min(10, float(record.get("delay") or 0))))
+    saved = (os.dup(1), os.dup(2), sys.stdout, sys.stderr)
+    error = ""
+    try:
+        fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.dup2(fd, 1)
+            os.dup2(fd, 2)
+        finally:
+            os.close(fd)
+        sys.stdout = open(1, "w", buffering=1, closefd=False)
+        sys.stderr = open(2, "w", buffering=1, closefd=False)
+        print(f"{record['label']} — started "
+              f"{time.strftime('%Y-%m-%d %H:%M:%S')}")
+        timeout = _SYSTEM_JOB_TIMEOUTS.get(record["tool"], 900)
+        if threading.current_thread() is threading.main_thread():
+            def _timed_out(_signum, _frame):
+                raise ManageError(
+                    f"{record['label']} timed out after {timeout} seconds")
+            signal.signal(signal.SIGALRM, _timed_out)
+            signal.setitimer(signal.ITIMER_REAL, timeout)
+        try:
+            _run_system_job_tool(record)
+        finally:
+            if threading.current_thread() is threading.main_thread():
+                signal.setitimer(signal.ITIMER_REAL, 0)
+        print(f"{record['label']} — done")
+    except BaseException as exc:      # the record must say what happened
+        if isinstance(exc, subprocess.CalledProcessError):
+            error = (f"command failed ({exc.returncode}): "
+                     f"{' '.join(map(str, exc.cmd))}")
+        else:
+            error = str(exc) or exc.__class__.__name__
+        with contextlib.suppress(Exception):
+            print(f"{record['label']} — failed: {error}")
+    finally:
+        with contextlib.suppress(Exception):
+            sys.stdout.flush()
+            sys.stderr.flush()
+        os.dup2(saved[0], 1)
+        os.dup2(saved[1], 2)
+        os.close(saved[0])
+        os.close(saved[1])
+        sys.stdout, sys.stderr = saved[2], saved[3]
+    record.update(state="failed" if error else "done",
+                  finished=time.time(), error=error)
+    # A successful uninstall deleted its own job directory on purpose;
+    # never recreate a piece of the project to say it is gone.
+    if record["tool"] != "uninstall" or os.path.isdir(SYSTEM_JOBS_DIR):
+        _write_system_job(record)
+        _prune_system_jobs()
+    return 1 if error else 0
+
+
+def start_secret_tool(tool_id, fn):
+    """Run a secret-bearing tool in this process, in a thread.
+
+    Cloudflare and legacy SlowDNS restart no panel, so their token or
+    password stays in memory only: no job file, no log, no argv, no
+    stored result beyond the backend's own secret-free sentence. The
+    mutating lock is taken before the thread starts, so a refusal is
+    immediate, and held until the thread finishes.
+    """
+    _number, tid, label, _hint, _kind = system_tool(tool_id)
+    lock = system_mutation_lock()
+    lock.__enter__()
+    job_id = secrets.token_hex(8)
+    record = {"id": job_id, "tool": tid, "label": label, "state": "running",
+              "created": time.time(), "finished": None, "error": "",
+              "result": ""}
+    with _SECRET_TOOLS_LOCK:
+        finished = [k for k, v in _SECRET_TOOLS.items()
+                    if v["state"] != "running"]
+        for key in finished[:-20]:
+            _SECRET_TOOLS.pop(key, None)
+        _SECRET_TOOLS[job_id] = record
+
+    def worker():
+        try:
+            result = fn()
+            record["result"] = (result.get("message", "")
+                                if isinstance(result, dict)
+                                else str(result or ""))
+            record["state"] = "done"
+        except BaseException as exc:
+            record["error"] = str(exc) or exc.__class__.__name__
+            record["state"] = "failed"
+        finally:
+            record["finished"] = time.time()
+            lock.__exit__(None, None, None)
+
+    threading.Thread(target=worker, name=f"system-{tid}",
+                     daemon=True).start()
+    return dict(record)
+
+
+def secret_tool_status(job_id):
+    with _SECRET_TOOLS_LOCK:
+        record = _SECRET_TOOLS.get(str(job_id or ""))
+        record = dict(record) if record else None
+    if record is None:
+        die("that operation is no longer in memory; a panel restart "
+            "forgets secret-bearing work on purpose")
+    record["elapsed"] = max(
+        0, int((record.get("finished") or time.time()) - record["created"]))
+    record["log_tail"] = record.get("result") or ""
+    return record
 
 
 # --------------------------------------------------------------------------
@@ -7135,33 +7771,32 @@ def _system_menu(state):
         elif choice not in ("0", "status", "back"):
             print("  cancelled — choose 1 for ON or 2 for OFF")
 
-    entries = [
-        ("Service status", "", service_status),
-        ("Restart services", "", restart_services),
-        ("Ports", "", ports_report),
-        ("System information", "", lambda: system_info(state)),
-        ("Bandwidth", "vnstat", bandwidth),
-        ("Speedtest (Ookla)", "official", lambda: speedtest()),
-        ("Speedtest history", "last 20",
-         lambda: show_speedtest_history()),
-        ("Change domain", "", lambda: change_domain(
-            state, _ask("new domain"))),
-        ("Fix TLS certificate", "", lambda: fix_cert(state)),
-        ("Renew TLS certificate", "", lambda: cert_renew(state)),
-        ("Cloudflare DNS", "your token", lambda: cloudflare_dns(state)),
-        ("Clear cache", "", clear_cache),
-        ("Clear logs", "", clear_logs),
-        ("Speed limit", "tc", speed_prompt),
-        ("Autokill multi-login", "", lambda: autokill_settings(
-            _ask("enable/disable/status", "status").lower())),
-        ("QUIC block", "Xray streaming", quic_prompt),
-        ("SlowDNS", "status/setup", lambda: slowdns(
-            state, _ask("setup/status", "status").lower())),
-        ("Update script", "from GitHub", lambda: update_script(
-            state, yes=_ask("download only, or type RUN to install")
-            == "RUN")),
-        ("Uninstall", "danger", uninstall_prompt),
-    ]
+    functions = {
+        "service-status": service_status,
+        "restart-services": restart_services,
+        "ports": ports_report,
+        "system-information": lambda: system_info(state),
+        "bandwidth": bandwidth,
+        "speedtest": lambda: speedtest(),
+        "speedtest-history": lambda: show_speedtest_history(),
+        "change-domain": lambda: change_domain(state, _ask("new domain")),
+        "fix-tls-certificate": lambda: fix_cert(state),
+        "renew-tls-certificate": lambda: cert_renew(state),
+        "cloudflare-dns": lambda: cloudflare_dns(state),
+        "clear-cache": clear_cache,
+        "clear-logs": clear_logs,
+        "speed-limit": speed_prompt,
+        "autokill-multi-login": lambda: autokill_settings(
+            _ask("enable/disable/status", "status").lower()),
+        "quic-block": quic_prompt,
+        "slowdns": lambda: slowdns(
+            state, _ask("setup/status", "status").lower()),
+        "update-script": lambda: update_script(
+            state, yes=_ask("download only, or type RUN to install") == "RUN"),
+        "uninstall": uninstall_prompt,
+    }
+    entries = [(label, hint, functions[tid])
+               for tid, label, hint, _kind in SYSTEM_TOOLS]
     _submenu(state, "SYSTEM & TOOLS", entries)
 
 
@@ -7512,6 +8147,9 @@ def build_parser():
     p.add_argument("--yes", action="store_true",
                    help="clear without the typed-YES confirmation")
     p = sub.add_parser("uninstall"); p.add_argument("--yes", action="store_true")
+    # Hidden in practice: the transient unit start_system_job launches.
+    p = sub.add_parser("system-job")
+    p.add_argument("action", choices=("run",)); p.add_argument("job_id")
     return parser
 
 
@@ -7538,6 +8176,8 @@ def main(argv=None):
         # Independent of the account state; the installer ensures it.
         reboot_settings(args.action, args.time, args.interval)
         return 0
+    if args.command == "system-job":
+        return run_system_job(args.job_id)   # reloads state itself
     state = load_state()
     command = {"check-login": "online", "quota": "check-limit",
                "xp": "expired", "tendang": "kick",

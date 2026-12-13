@@ -20,8 +20,11 @@ No script password, no licence check, all the code is in this repo.
 
 - `https://your-domain:2083`, with your server's real Let's Encrypt certificate
 - Live dashboard with CPU, RAM and network charts
-- Every account, Auto Reboot, settings and the official Ookla Speedtest,
-  from any browser or phone
+- Every account, Auto Reboot, settings, the official Ookla Speedtest and
+  **all 19 System & Tools options in terminal order** — on the web panel
+  and Telegram alike, from service status to change domain, update and
+  uninstall (SlowDNS shows its real status and the terminal's refusal
+  where UDP 53 belongs to Hysteria2/DNSTT)
 - Glass design, no CDN, nothing loaded from anywhere else
 - **No default password** — first visit creates your admin account
 

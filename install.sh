@@ -60,16 +60,16 @@ REPO_RAW="${VPS_AUTOSCRIPT_RAW:-https://raw.githubusercontent.com/techclin/unifi
 # sha256 of the component files in this repo; update these in the same
 # commit whenever manage.py, ssh_ws_proxy.py, ssh_payload_proxy.py,
 # telegram_bot.py, udp53_mux.py or web_panel.py changes.
-MANAGE_SHA256="c447c5b6d27df57d66f3f8e36aab9d689708ca79e7f4893c1c3395c8bfa6ce23"
+MANAGE_SHA256="abf222563d6f65b8e5c016e695ba7e1a83d8abcb0b4bc49548684e093e7aeda1"
 WS_SHA256="a8163f8178a98b9fb6c966114fbb0c688e9651799e1b993e351aff82f372a9f7"
-TELEGRAM_SHA256="179410e93e828311a50ef8c14ff52c9ca24d966fef3ae75b15a121de08a4dfcc"
+TELEGRAM_SHA256="3ab996eed0e7b5a756040ecfef20338d8417dfdec2eca33a62a78f8065edbd74"
 UDP53_SHA256="cef5f7b6b66160de36517c90513b182b452503f9018b4f874161fce25b814680"
 PAYLOAD_SHA256="3a06758ebbd6e164ed4297f4284a792bb660cb12c78337d850a7e2c802b8aeec"
 # PLACEHOLDER, all zeros on purpose: fetch_component requires an exact
 # pin, so the install refuses web_panel.py until this is set to the real
 # sha256 of the web_panel.py in this repo. Update it in the same commit
 # as any web_panel.py change, like every other pin above.
-PANEL_SHA256="05c7ac2a23da92b6e123e46469e0d56e3d02aa4a59f085df75fd1bd48b245b64"
+PANEL_SHA256="13b7f75a86e3991e1ce19178a319b5693181f3eb74bb3330221c0aab3bf0ed76"
 
 # Upstream tunnel daemons, pinned exactly. Hysteria2 v2.14.0 (MIT), the
 # plain linux-amd64 asset (not the AVX build, which older VPS CPUs cannot
