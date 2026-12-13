@@ -57,19 +57,24 @@
 set -Eeuo pipefail
 
 REPO_RAW="${VPS_AUTOSCRIPT_RAW:-https://raw.githubusercontent.com/techclin/unified-vps-panel/main}"
+# The one place this edition's version is written (see RELEASING.md).
+# manage.py reads these two lines back out of a downloaded installer
+# before offering it, so keep them exactly this shape, once each.
+SCRIPT_EDITION="unified-vps-panel"
+SCRIPT_VERSION="1.0.0"
 # sha256 of the component files in this repo; update these in the same
 # commit whenever manage.py, ssh_ws_proxy.py, ssh_payload_proxy.py,
 # telegram_bot.py, udp53_mux.py or web_panel.py changes.
-MANAGE_SHA256="abf222563d6f65b8e5c016e695ba7e1a83d8abcb0b4bc49548684e093e7aeda1"
+MANAGE_SHA256="c2d9f0d428a745c8f6042677230d9ab7a79d413b6bb6ae22de467d214e1ca9d5"
 WS_SHA256="a8163f8178a98b9fb6c966114fbb0c688e9651799e1b993e351aff82f372a9f7"
-TELEGRAM_SHA256="3ab996eed0e7b5a756040ecfef20338d8417dfdec2eca33a62a78f8065edbd74"
+TELEGRAM_SHA256="fb6413dfea83f5392de998ad913f4dfd34d202f96c79e03118baf2dd2b99d5ae"
 UDP53_SHA256="cef5f7b6b66160de36517c90513b182b452503f9018b4f874161fce25b814680"
 PAYLOAD_SHA256="3a06758ebbd6e164ed4297f4284a792bb660cb12c78337d850a7e2c802b8aeec"
 # PLACEHOLDER, all zeros on purpose: fetch_component requires an exact
 # pin, so the install refuses web_panel.py until this is set to the real
 # sha256 of the web_panel.py in this repo. Update it in the same commit
 # as any web_panel.py change, like every other pin above.
-PANEL_SHA256="13b7f75a86e3991e1ce19178a319b5693181f3eb74bb3330221c0aab3bf0ed76"
+PANEL_SHA256="84e9e9ceccbb43284b166ee001a7fd9cb47a6b1f12982534775877f739b281af"
 
 # Upstream tunnel daemons, pinned exactly. Hysteria2 v2.14.0 (MIT), the
 # plain linux-amd64 asset (not the AVX build, which older VPS CPUs cannot
@@ -123,6 +128,36 @@ on_error() {
     printf 'Nothing after this point ran. Full log: %s\n' "$LOG_FILE" >&2
 }
 trap 'on_error "$LINENO" "$BASH_COMMAND"' ERR
+
+# --- Version marker -------------------------------------------------------
+# The hash is taken now, of the exact file running, before anything is
+# changed. Run from stdin or a pipe there is no such file, and the
+# marker says null rather than inventing a hash. The marker itself is
+# written only after verification passes, atomically: a failed install
+# never claims a version, and a reader never sees half a file.
+_installer_sha256() {
+    local source_path="${BASH_SOURCE[0]:-}" hash=""
+    if [[ -n "$source_path" && -f "$source_path" ]]; then
+        hash="$(sha256sum -- "$source_path" 2>/dev/null | awk '{print $1}')" \
+            || hash=""
+    fi
+    [[ "$hash" =~ ^[0-9a-f]{64}$ ]] && printf '%s' "$hash"
+    return 0
+}
+INSTALLER_SHA256="$(_installer_sha256)"
+write_version_marker() {
+    local tmp hash_json="null"
+    [[ "${INSTALLER_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] \
+        && hash_json="\"$INSTALLER_SHA256\""
+    tmp="$(mktemp "$STATE_DIR/.version.json.XXXXXX")"
+    # Every value is a checked constant or a date, so printf is honest
+    # JSON here and needs no jq to have survived the install.
+    printf '{\n  "edition": "%s",\n  "version": "%s",\n  "installer_sha256": %s,\n  "installed_at": "%s"\n}\n' \
+        "$SCRIPT_EDITION" "$SCRIPT_VERSION" "$hash_json" \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$tmp"
+    chmod 600 "$tmp"
+    mv -f "$tmp" "$STATE_DIR/version.json"
+}
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -2117,6 +2152,9 @@ else
 fi
 [[ $FAILED -eq 0 ]] || die "verification failed above; the install is NOT complete. See: systemctl --failed, and $LOG_FILE"
 
+# Only a verified install claims its version.
+write_version_marker
+
 # --- Web panel first visit. The one-time setup code goes to /dev/tty
 # --- only, never the install log; menu 14 can show it again until used.
 if [[ ! -s "$PANEL_AUTH" ]] && have_tty; then
@@ -2149,6 +2187,7 @@ else
                then run: menu dnstt setup"
 fi
 cat <<EOF
+Version:       $SCRIPT_EDITION v$SCRIPT_VERSION
 Domain:        $DOMAIN  ($SERVER_IPV4)
 Xray WS TLS:   443, 8443, 2096, 2087   /vmess /vless /trojan /ss
 Xray WS plain: 80, 8080, 8880          same paths

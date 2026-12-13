@@ -44,7 +44,8 @@ VPS_AUTOSCRIPT_XRAY_ACCESS_LOG, VPS_AUTOSCRIPT_ETC_DIR,
 VPS_AUTOSCRIPT_DOWNLOAD_TOKEN, VPS_AUTOSCRIPT_TELEGRAM_ENV,
 VPS_AUTOSCRIPT_WEBROOT, VPS_AUTOSCRIPT_SYSTEMD_DIR, VPS_AUTOSCRIPT_SHADOW,
 VPS_AUTOSCRIPT_AUTO_REBOOT, VPS_AUTOSCRIPT_LOCALTIME,
-VPS_AUTOSCRIPT_TIMEZONE_FILE,
+VPS_AUTOSCRIPT_TIMEZONE_FILE, VPS_AUTOSCRIPT_VERSION_FILE,
+VPS_AUTOSCRIPT_RAW_BASE, VPS_AUTOSCRIPT_VERSIONS_URL,
 and VPS_AUTOSCRIPT_TEST=1, which drops the root requirement and skips
 system-mutating commands (systemctl, useradd, certbot and friends) so the
 state/config logic can be unit-tested in a temp directory.
@@ -111,9 +112,29 @@ OPENVPN_MGMT = {"tcp": 10020, "udp": 10021}
 SLOWDNS_SETUP = os.environ.get(
     "VPS_AUTOSCRIPT_SLOWDNS_SETUP",
     "/usr/local/lib/vps-autoscript/slowdns-setup.sh")
-REPO_RAW = os.environ.get(
-    "VPS_AUTOSCRIPT_RAW",
-    "https://raw.githubusercontent.com/techclin/unified-vps-panel/main")
+# Versioning. SCRIPT_VERSION itself lives only in install.sh; this file
+# knows the edition, reads the marker the installer writes after its
+# verification passes, and resolves releases through versions.json on
+# main (see RELEASING.md). A release download is always REPO_RAW_BASE
+# plus the exact commit the manifest names, never a branch and never
+# client input; VPS_AUTOSCRIPT_RAW is the installer's own override,
+# set for it in run_update.
+EDITION = "unified-vps-panel"
+STATE_VERSION = 2
+VERSION_FILE = os.environ.get("VPS_AUTOSCRIPT_VERSION_FILE",
+                              f"{ETC_DIR}/version.json")
+REPO_RAW_BASE = os.environ.get(
+    "VPS_AUTOSCRIPT_RAW_BASE",
+    "https://raw.githubusercontent.com/techclin/unified-vps-panel"
+).rstrip("/")
+VERSIONS_URL = os.environ.get("VPS_AUTOSCRIPT_VERSIONS_URL",
+                              f"{REPO_RAW_BASE}/main/versions.json")
+ROLLBACK_WARNING = (
+    "Rollback reruns that version's installer, keeping accounts, "
+    "settings and certificates. It is not a snapshot: Ubuntu packages "
+    "are not downgraded, newer files or units may remain, and an old "
+    "installer may refuse a newer Ubuntu. An automatic backup is taken "
+    "first, and nothing runs if that backup fails.")
 OPENVPN_STATUS_LOGS = os.environ.get(
     "VPS_AUTOSCRIPT_OPENVPN_STATUS",
     "/var/log/openvpn-tcp-status.log,/var/log/openvpn-udp-status.log").split(",")
@@ -287,6 +308,50 @@ SYSTEM_TOOLS = (
     ("update-script", "Update script", "from GitHub", "job"),
     ("uninstall", "Uninstall", "danger", "danger"),
 )
+# The same 19 in four short groups, on every panel: (stable id, label,
+# icon, first option, last option). Numbers stay the terminal's.
+SYSTEM_TOOL_GROUPS = (
+    ("status-performance", "Status & performance", "📊", 1, 7),
+    ("domain-tls", "Domain & TLS", "🌐", 8, 11),
+    ("maintenance-controls", "Maintenance & controls", "🧰", 12, 17),
+    ("script-danger", "Script & danger", "⚠️", 18, 19),
+)
+SYSTEM_TOOL_ICONS = {
+    "service-status": "📈", "restart-services": "🔁", "ports": "🔌",
+    "system-information": "🖥", "bandwidth": "📊",
+    "speedtest": "🚀", "speedtest-history": "🕘",
+    "change-domain": "🌐", "fix-tls-certificate": "🔐",
+    "renew-tls-certificate": "♻️", "cloudflare-dns": "☁️",
+    "clear-cache": "🧹", "clear-logs": "🗒", "speed-limit": "🐢",
+    "autokill-multi-login": "🛡", "quic-block": "🎬",
+    "slowdns": "📡", "update-script": "⬆️", "uninstall": "🗑",
+}
+
+
+def system_tool_group(group):
+    """(index 1-4, id, label, icon, first, last) by index or id, or die."""
+    for index, entry in enumerate(SYSTEM_TOOL_GROUPS, 1):
+        if group in (index, entry[0], str(index)):
+            return (index,) + entry
+    die(f"no such system group: {group}")
+
+
+def system_group_tools(group):
+    """[(number, id, label, hint, kind)] for one group, registry order."""
+    _i, _gid, _label, _icon, first, last = system_tool_group(group)
+    return [(number,) + SYSTEM_TOOLS[number - 1]
+            for number in range(first, last + 1)]
+
+
+def system_group_for_tool(tool_id):
+    """The group tuple (as system_tool_group) holding one tool."""
+    for index, entry in enumerate(SYSTEM_TOOL_GROUPS, 1):
+        if any(tid == tool_id
+               for _n, tid, *_r in system_group_tools(index)):
+            return (index,) + entry
+    die(f"no such system tool: {tool_id}")
+
+
 SYSTEM_JOBS_DIR = os.environ.get("VPS_AUTOSCRIPT_SYSTEM_JOBS",
                                  f"{ETC_DIR}/system-jobs")
 UNINSTALL_LOG_PATH = os.environ.get(
@@ -333,11 +398,15 @@ SYSTEM_TOOL_DETAILS = {
                     "Speedtest. A very low value can make SSH and the "
                     "panels painful."),
     "autokill-multi-login": AUTOKILL_NOTE,
-    "update-script": ("Download this project's own installer from GitHub "
-                      "first and check its size and SHA-256. Nothing runs "
-                      "until you type RUN for that exact file. Installing "
-                      "reruns the installer for the current domain, "
-                      "keeping accounts and settings, and restarts most "
+    "update-script": ("Check this project's released versions on GitHub, "
+                      "update or repair to a released installer, or roll "
+                      "back to a previous one. The installer is downloaded "
+                      "at the exact commit the release manifest names and "
+                      "verified by edition, version and SHA-256; nothing "
+                      "runs until you type RUN (or ROLLBACK) for that exact "
+                      "file. Installing reruns the installer for the "
+                      "current domain, keeping accounts and settings, "
+                      "takes an automatic backup first, and restarts most "
                       "services."),
     "uninstall": ("This deletes every account, the state and this "
                   "project's configs and units. Packages and root SSH "
@@ -734,12 +803,12 @@ def _banner(width=None):
     width = width or _term_width()
     if width < 64:
         rows = [_head("UNIFIED · VPS PANEL"),
-                _dim("premium tunnel panel · Ubuntu 22.04/24.04/26.04")]
+                _dim(f"{version_label()} · Ubuntu 22.04/24.04/26.04")]
         return _box("", rows, width, style="double")
     side = ["", _head("U N I F I E D  P A N E L"),
             _accent("premium tunnel panel"),
             _dim("Xray · SSH · Hysteria2 · DNSTT"),
-            _dim("no script password"), ""]
+            _dim(f"{version_label()} · no script password"), ""]
     rows = []
     for art, text in zip(_BANNER_ART, side):
         rows.append("  " + _paint(_pad(art, 27), 1, 36) + "  " + text)
@@ -966,6 +1035,34 @@ def _service_states(state=None):
     _UI_CACHE["services"], _UI_CACHE["services_at"] = states, time.time()
     return states
 
+
+def service_status_data(state=None):
+    """Functional service groups as data, for a styled panel screen.
+
+    Only _service_states' groups: DNSTT appears only when enabled, the
+    web panel only when configured or running, and SSH-SSL is the one
+    stunnel that counts — so an optional tunnel never set up, a panel
+    switched off, or the package's disabled legacy stunnel4 is never
+    reported as a failure here. The terminal's service_status keeps
+    printing raw units, unchanged.
+    """
+    states = _service_states(state)
+    services = [{"label": label, "state": value}
+                for label, value in states.items()]
+    return {
+        "services": services,
+        "active": [s for s in services if s["state"] == "green"],
+        "attention": [s for s in services
+                      if s["state"] in ("amber", "red")],
+        "unknown": [s for s in services if s["state"] is None],
+        "counts": {name: sum(1 for s in services if s["state"] == value)
+                   for name, value in (("active", "green"),
+                                       ("amber", "amber"), ("red", "red"),
+                                       ("unknown", None))},
+        "total": len(services),
+    }
+
+
 def _account_counts(state):
     counts = {"ssh": len(state["ssh"]),
               "hysteria": len(state.get("hysteria", []))}
@@ -1117,7 +1214,7 @@ def _dashboard(state, width=None):
 def _mini_header(state, title, width=None, note=""):
     width = width or _term_width()
     rows = [_head(title) + (_dim(f"   {note}") if note else "")]
-    rows.append(_dim(_clip(f"{state['domain']}  ·  "
+    rows.append(_dim(_clip(f"{state['domain']}  ·  {version_label()}  ·  "
                            f"{server_ipv4() or ''}  ·  "
                            f"{datetime.datetime.now():%a %d %b · %H:%M}",
                            width - 4)))
@@ -1180,7 +1277,7 @@ def migrate_state(state):
     state.setdefault("rclone_remote", "")
     state.setdefault("telegram_notify", True)
     state["block_quic"] = bool(state.get("block_quic", False))
-    state["version"] = 2
+    state["version"] = STATE_VERSION
     return state
 
 
@@ -3748,6 +3845,63 @@ def listening_ports(proc_root="/proc"):
     return found
 
 
+def system_info_data(state):
+    """System information as data, for a styled panel screen.
+
+    The same reads system_info prints, plus the CPU model the terminal
+    dashboard already reads from /proc/cpuinfo — nothing invented, and
+    no vnstat table (bandwidth has its own screen). system_info itself
+    is unchanged.
+    """
+    os_release = _read_kv_file("/etc/os-release", "=")
+    mem = {}
+    for key, value in _read_kv_file("/proc/meminfo").items():
+        try:
+            mem[key] = int(value.split()[0]) * 1024
+        except (ValueError, IndexError):
+            pass
+    disk = shutil.disk_usage("/")
+    ports = listening_ports()
+    marker = installed_version()
+    return {
+        "domain": state["domain"], "edition": EDITION,
+        "marker": marker, "version_label": version_label(marker),
+        "os": os_release.get("PRETTY_NAME", "unknown"),
+        "kernel": os.uname().release, "arch": os.uname().machine,
+        "cpu": _cpu_model(), "cpu_count": os.cpu_count() or 1,
+        "ram_total": mem.get("MemTotal", 0),
+        "ram_available": mem.get("MemAvailable", 0),
+        "swap_total": mem.get("SwapTotal", 0),
+        "disk_total": disk.total, "disk_used": disk.used,
+        "disk_free": disk.free, "uptime": _human_uptime(),
+        "load": tuple(round(n, 2) for n in os.getloadavg()),
+        "cert_days": _cert_days(),
+        "accounts": {
+            "ssh": len(state["ssh"]), "xray": len(state["xray"]),
+            "hysteria": len(state.get("hysteria", [])),
+            "disabled": sum(1 for a in state["xray"]
+                            + state.get("hysteria", [])
+                            if a.get("disabled"))},
+        "tcp_listening": [p for p in EXPECTED_TCP_PORTS
+                          if p in ports["tcp"]],
+        "tcp_missing": [p for p in EXPECTED_TCP_PORTS
+                        if p not in ports["tcp"]],
+        "udp_listening": [p for p in (443, 1194, 8388, 10053)
+                          if p in ports["udp"]],
+        "hysteria_unit": _unit_state(HYSTERIA_UNIT),
+        "udp53_unit": _unit_state(UDP53_UNIT),
+        "dnstt_unit": _unit_state(DNSTT_UNIT),
+        "dnstt_domain": (state.get("dnstt", {}).get("domain")
+                         if state.get("dnstt", {}).get("enabled") else None),
+        "hopping": _hopping_redirect(),
+        "web_panel": {"url": _web_panel_url(state),
+                      "configured": _web_panel_configured(),
+                      "unit": _unit_state(WEB_PANEL_UNIT),
+                      "port": WEB_PANEL_PORT,
+                      "listening": WEB_PANEL_PORT in ports["tcp"]},
+    }
+
+
 def system_info(state):
     os_release = {}
     try:
@@ -3773,6 +3927,12 @@ def system_info(state):
         uptime = "unknown"
     disk = shutil.disk_usage("/")
     print(f"domain:  {state['domain']}")
+    marker = installed_version()
+    print(f"script:  {EDITION} {version_label(marker)}"
+          + (f", installed {marker['installed_at']}"
+             if marker["installed_at"] else "")
+          + ("" if marker["known"]
+             else " (no usable version marker; check for an update)"))
     print(f"OS:      {os_release.get('PRETTY_NAME', 'unknown')}  "
           f"kernel {os.uname().release}  {os.uname().machine}")
     if meminfo:
@@ -4894,8 +5054,14 @@ def _hopping_redirect():
                and "443" in line for line in result.stdout.splitlines())
 
 
-def ports_report():
+def ports_data():
+    """The port table as data: proto, ports, what, the exact
+    mark the terminal prints, and up / attention / off /
+    unknown. DNSTT off and a web panel off or awaiting
+    setup are off, never failures; a core port off or
+    missing is attention."""
     listening = listening_ports()
+    rows = []
     for proto, ports, what in PORT_TABLE:
         numbers = [int(n) for n in re.findall(
             r"\b(\d{2,5})\b", ports.replace("127.0.0.1", "")) if int(n) > 20]
@@ -4925,26 +5091,41 @@ def ports_report():
                     and WEB_PANEL_PORT in listening["tcp"] else "off"
                     if _web_panel_configured()
                     else "awaiting first-visit setup: menu 14")
-        print(f"{proto:<7} {ports:<28} {what}  [{mark}]")
+        if mark in ("up", "redirect present"):
+            status = "up"
+        elif what.startswith(("DNSTT server", "Web panel")):
+            status = "off"
+        elif mark == "not checked":
+            status = "unknown"
+        else:
+            status = "attention"
+        rows.append({"proto": proto, "ports": ports, "what": what,
+                     "mark": mark, "status": status})
+    return rows
 
 
-def bandwidth():
-    if shutil.which("vnstat") and not TEST_MODE:
-        shown = False
+def ports_report():
+    for row in ports_data():
+        print(f"{row['proto']:<7} {row['ports']:<28} {row['what']}  "
+              f"[{row['mark']}]")
+
+
+def bandwidth_data():
+    """Bandwidth as data: vnstat totals first, interfaces, and the
+    vnstat tables only as a detail string a panel may truncate."""
+    totals = _vnstat_totals()
+    detail = []
+    vnstat = bool(shutil.which("vnstat")) and not TEST_MODE
+    if vnstat:
         for args in (["vnstat"], ["vnstat", "-m"]):
             try:
-                result = subprocess.run(args, capture_output=True, text=True,
-                                        timeout=15)
+                result = subprocess.run(args, capture_output=True,
+                                        text=True, timeout=15)
             except (OSError, subprocess.TimeoutExpired):
                 break
             if result.stdout.strip():
-                shown = True
-                print(result.stdout.strip() + "\n")
-        if not shown:
-            print("vnstat has no data yet; it needs a little time on a "
-                  "fresh server")
-        return
-    print("vnstat not available; interface counters since boot:")
+                detail.append(result.stdout.strip())
+    interfaces = []
     try:
         with open("/proc/net/dev", encoding="utf-8") as fh:
             rows = fh.read().splitlines()[2:]
@@ -4954,9 +5135,66 @@ def bandwidth():
         name, _, rest = row.partition(":")
         fields = rest.split()
         if len(fields) >= 9 and name.strip() != "lo":
-            print(f"{name.strip()}: received {format_bytes(int(fields[0]))}, "
-                  f"sent {format_bytes(int(fields[8]))}")
+            with contextlib.suppress(ValueError):
+                interfaces.append({"name": name.strip(),
+                                   "received": int(fields[0]),
+                                   "sent": int(fields[8])})
+    return {
+        "vnstat": vnstat,
+        "totals": ({"today_down": totals[0], "today_up": totals[1],
+                    "month_down": totals[2], "month_up": totals[3]}
+                   if totals else None),
+        "interfaces": interfaces, "detail": "\n\n".join(detail),
+    }
 
+
+def speed_limit_data(state):
+    """The stored whole-interface limit, interface and tc detail."""
+    iface = default_interface()
+    detail = []
+    if iface and shutil.which("tc") and not TEST_MODE:
+        for args in (["tc", "qdisc", "show", "dev", iface],
+                     ["tc", "class", "show", "dev", iface]):
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                result = subprocess.run(args, capture_output=True,
+                                        text=True, timeout=10)
+                if result.stdout.strip():
+                    detail.append(result.stdout.strip())
+    return {"stored_mbps": state.get("speed_limit_mbps") or 0,
+            "interface": iface, "detail": "\n".join(detail)}
+
+
+def autokill_data():
+    """The enforce timer as data; unknown stays unknown."""
+    unit = "vps-autoscript-enforce.timer"
+    if not TEST_MODE and not unit_exists(unit):
+        return {"unit": None, "enabled": None, "active": None,
+                "error": f"no autokill/enforce timer unit found ({unit}); "
+                         f"the installer provides it"}
+    values = {}
+    for key, query in (("enabled", "is-enabled"), ("active", "is-active")):
+        values[key] = None
+        if not TEST_MODE:
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                result = subprocess.run(["systemctl", query, unit],
+                                        capture_output=True, text=True,
+                                        timeout=10)
+                values[key] = result.stdout.strip() or "unknown"
+    return {"unit": unit, "error": "", **values}
+
+
+def bandwidth():
+    data = bandwidth_data()
+    if data["vnstat"]:
+        print(data["detail"] + "\n" if data["detail"] else
+              "vnstat has no data yet; it needs a little time on a "
+              "fresh server")
+        return
+    print("vnstat not available; interface counters since boot:")
+    for iface in data["interfaces"]:
+        print(f"{iface['name']}: received "
+              f"{format_bytes(iface['received'])}, sent "
+              f"{format_bytes(iface['sent'])}")
 
 def clear_cache():
     """Package cache, old journal, and the page cache. Nothing else.
@@ -6517,27 +6755,388 @@ def cloudflare_dns(state, domain=None, ip=None, proxied=False,
             "other_records": others, "message": message}
 
 
-def download_update():
-    """Download this project's installer to a shared root-only place.
+# --- Versioning, update checking and rollback ------------------------------
+# install.sh is the only place SCRIPT_VERSION is written. After its
+# verification passes (and only then) it records /etc/vps-autoscript/
+# version.json; versions.json on main lists released versions with the
+# exact commit and installer SHA-256 for each (RELEASING.md). A panel
+# client may select a version and one of the three actions below, and
+# nothing else: no URL, ref or commit ever comes from a client. This
+# backend re-resolves the manifest, checks the action means what it
+# says against the installed marker, downloads install.sh at the
+# manifest's exact commit, and verifies edition, SCRIPT_VERSION and
+# SHA-256 before the file is even offered for a typed confirmation.
 
-    Under the system-jobs directory, never /tmp: the Telegram unit has
-    PrivateTmp=yes, so a detached job could not see a bot's mkstemp
-    file. The name carries the SHA-256, and run_update re-verifies it,
-    so RUN installs the exact file that was shown.
+RELEASE_ACTIONS = ("update", "repair", "rollback")
+_VERSION_RE = re.compile(
+    r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_INSTALLER_MAX = 2 * 1024 * 1024
+_MANIFEST_MAX = 1024 * 1024
+
+
+def version_tuple(value):
+    """(1, 10, 0) for "1.10.0" or "v1.10.0", else None.
+
+    Numeric, so 1.10 sorts after 1.9. Input may carry the v people
+    type; storage never does (see _stored_version).
     """
-    url = f"{REPO_RAW}/install.sh"
-    with urllib.request.urlopen(url, timeout=60) as response:
-        script = response.read()
-    # unified-vps-panel by name, not vps-autoscript: both installers
-    # carry the shared /etc/vps-autoscript paths, and updating this
-    # server with the other script's installer would drop the panel.
-    # The installer hash-checks web_panel.py with every other component.
-    if len(script) < 1000 or b"unified-vps-panel" not in script:
-        die(f"{url} did not return a plausible installer "
-            f"({len(script)} bytes); refusing it")
-    digest = hashlib.sha256(script).hexdigest()
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if text[:1] in ("v", "V"):
+        text = text[1:]
+    match = _VERSION_RE.match(text)
+    return tuple(int(part) for part in match.groups()) if match else None
+
+
+def _stored_version(value):
+    """A stored X.Y.Z exactly as written, or None: no v, no spaces,
+    no leading zeros, no suffixes."""
+    return value if isinstance(value, str) and _VERSION_RE.match(value) \
+        else None
+
+
+def _input_version(value):
+    parts = version_tuple(value)
+    return ".".join(str(part) for part in parts) if parts else None
+
+
+def installed_version():
+    """The version marker, always a dict and never an exception.
+
+    Missing (an install from before versioning), corrupt, another
+    edition's, or a version that is not stored X.Y.Z all read as
+    unknown with a plain reason. A missing or unusable installer hash
+    (the installer ran from stdin, say) keeps the version and says
+    the hash is unknown, which is exactly what it is.
+    """
+    marker = {"edition": EDITION, "version": None,
+              "installer_sha256": None, "installed_at": None,
+              "known": False, "error": ""}
+    try:
+        with open(VERSION_FILE, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        marker["error"] = ("no version marker on this server (installed "
+                           "before versioning, or the marker was removed)")
+        return marker
+    except (OSError, ValueError):
+        marker["error"] = "the version marker is unreadable or not JSON"
+        return marker
+    if not isinstance(data, dict) or data.get("edition") != EDITION:
+        marker["error"] = "the version marker is not this edition's"
+        return marker
+    version = _stored_version(data.get("version"))
+    if version is None:
+        marker["error"] = "the version marker holds no plain X.Y.Z version"
+        return marker
+    marker["version"] = version
+    marker["known"] = True
+    digest = data.get("installer_sha256")
+    if isinstance(digest, str) and _SHA256_RE.match(digest):
+        marker["installer_sha256"] = digest
+    stamp = data.get("installed_at")
+    if isinstance(stamp, str) and re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", stamp):
+        marker["installed_at"] = stamp
+    return marker
+
+
+def version_label(marker=None):
+    marker = installed_version() if marker is None else marker
+    return f"v{marker['version']}" if marker.get("version") \
+        else "version unknown"
+
+
+def validate_versions_manifest(data):
+    """A strict, normalised manifest, or a plain ManageError.
+
+    Edition must be this one, versions stored X.Y.Z with no dupes,
+    commits and hashes exact lowercase hex, a real release date and
+    a sane state version. Unknown extra fields are dropped rather
+    than refused, so a future manifest still reads on an old install.
+    Versions come back oldest first, sorted numerically.
+    """
+    if not isinstance(data, dict):
+        die("the release manifest is not a JSON object; refusing it")
+    if data.get("edition") != EDITION:
+        die(f"the release manifest is for {data.get('edition')!r}, not "
+            f"{EDITION}; refusing it")
+    entries = data.get("versions")
+    if not isinstance(entries, list):
+        die("the release manifest holds no versions list; refusing it")
+    clean, seen, commits = [], set(), set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            die("the release manifest holds a version that is not an "
+                "object; refusing it")
+        version = _stored_version(entry.get("version"))
+        if version is None:
+            die(f"the release manifest holds a bad version "
+                f"{entry.get('version')!r} (plain X.Y.Z, no v); refusing it")
+        if version in seen:
+            die(f"the release manifest lists {version} twice; refusing it")
+        seen.add(version)
+        commit = entry.get("commit")
+        if not isinstance(commit, str) or not _COMMIT_RE.match(commit):
+            die(f"the release manifest's {version} commit is not a full "
+                f"40-character commit; refusing it")
+        if commit in commits:
+            die("the release manifest gives two versions one commit; "
+                "refusing it")
+        commits.add(commit)
+        digest = entry.get("installer_sha256")
+        if not isinstance(digest, str) or not _SHA256_RE.match(digest):
+            die(f"the release manifest's {version} installer SHA-256 is "
+                f"not a SHA-256; refusing it")
+        released = entry.get("released")
+        try:
+            day = datetime.date.fromisoformat(released)
+        except (TypeError, ValueError):
+            day = None
+        if day is None or not re.fullmatch(r"\d{4}-\d{2}-\d{2}",
+                                           str(released)):
+            die(f"the release manifest's {version} release date is not "
+                f"YYYY-MM-DD; refusing it")
+        state_version = entry.get("state_version")
+        if isinstance(state_version, bool) \
+                or not isinstance(state_version, int) \
+                or not 1 <= state_version <= 1000:
+            die(f"the release manifest's {version} state version is not "
+                f"a sane whole number; refusing it")
+        clean.append({"version": version, "commit": commit,
+                      "installer_sha256": digest, "released": released,
+                      "state_version": state_version})
+    clean.sort(key=lambda e: version_tuple(e["version"]))
+    return {"edition": EDITION, "versions": clean}
+
+
+def _fetch(url, limit, what):
+    try:
+        with urllib.request.urlopen(url, timeout=60) as response:
+            body = response.read(limit + 1)
+    except (urllib.error.URLError, OSError) as exc:
+        die(f"could not download {what} from GitHub ({exc}); check this "
+            f"server's network and try again. Nothing was changed")
+    if len(body) > limit:
+        die(f"{what} came back implausibly large ({len(body)} bytes); "
+            f"refusing it")
+    return body
+
+
+def fetch_versions():
+    """versions.json from main, validated. Network and manifest
+    failures are one plain sentence each, never a traceback."""
+    body = _fetch(VERSIONS_URL, _MANIFEST_MAX, "the release manifest")
+    try:
+        data = json.loads(body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        die("the release manifest on GitHub is not valid JSON; refusing "
+            "it. Nothing was changed")
+    return validate_versions_manifest(data)
+
+
+def _current_state_version(state):
+    value = (state or {}).get("version")
+    return value if isinstance(value, int) \
+        and not isinstance(value, bool) and value >= 1 else STATE_VERSION
+
+
+def _state_refusal(entry, current):
+    if entry["state_version"] < current:
+        return (f"v{entry['version']} expects state version "
+                f"{entry['state_version']}, and this server's state is "
+                f"already version {current}; refusing, because that "
+                f"installer could lose or misread accounts")
+    return ""
+
+
+def update_status(state=None, manifest=None):
+    """Installed marker against the released manifest.
+
+    status is one of no-releases, unknown, latest, modified,
+    update-available or newer; message says it plainly. update and
+    repair are the actionable entries (or None), previous is every
+    rollback target newest first, and each entry carries installable
+    plus a plain refusal when its state version is too old.
+    """
+    if state is None:
+        try:
+            state = load_state()
+        except ManageError:
+            state = {}
+    manifest = fetch_versions() if manifest is None \
+        else validate_versions_manifest(manifest)
+    current = _current_state_version(state)
+    entries = []
+    for entry in manifest["versions"]:
+        entry = dict(entry)
+        entry["refusal"] = _state_refusal(entry, current)
+        entry["installable"] = not entry["refusal"]
+        entries.append(entry)
+    marker = installed_version()
+    latest = entries[-1] if entries else None
+    status = {"edition": EDITION, "installed": marker,
+              "versions": entries, "latest": latest, "previous": [],
+              "update": None, "repair": None,
+              "current_state_version": current,
+              "status": "no-releases", "message": ""}
+    if not entries:
+        status["message"] = (
+            f"Installed: {version_label(marker)}. No released versions "
+            f"are in the manifest yet, so there is nothing to update or "
+            f"roll back to.")
+        return status
+    if not marker["known"]:
+        status.update(
+            status="unknown", update=latest,
+            previous=list(reversed(entries[:-1])),
+            message=(f"Installed version unknown: {marker['error']}. "
+                     f"The latest release is v{latest['version']} "
+                     f"({latest['released']}); installing it is the "
+                     f"safe way to get a known version. Previous "
+                     f"versions below it are offered with that warning "
+                     f"in mind."))
+        return status
+    mine = version_tuple(marker["version"])
+    own = next((e for e in entries if e["version"] == marker["version"]),
+               None)
+    status["previous"] = [e for e in reversed(entries)
+                          if version_tuple(e["version"]) < mine]
+    hash_note = ""
+    if own is not None and marker["installer_sha256"] != \
+            own["installer_sha256"]:
+        hash_note = ("its installer hash is unknown"
+                     if marker["installer_sha256"] is None else
+                     "its installer hash does not match the release")
+    if mine > version_tuple(latest["version"]):
+        status.update(
+            status="newer",
+            message=(f"Installed v{marker['version']} is newer than the "
+                     f"latest release v{latest['version']} — an "
+                     f"unreleased or modified build. No update is "
+                     f"offered; previous releases can still be rolled "
+                     f"back to."))
+    elif mine == version_tuple(latest["version"]):
+        status["repair"] = own
+        if hash_note:
+            status.update(
+                status="modified",
+                message=(f"Installed v{marker['version']}, the latest "
+                         f"version, but {hash_note} — modified or "
+                         f"unreleased. Repair reinstalls the exact "
+                         f"released v{latest['version']}."))
+        else:
+            status.update(
+                status="latest",
+                message=(f"Already on the latest release, "
+                         f"v{latest['version']} ({latest['released']}), "
+                         f"installer hash matching."))
+    else:
+        status.update(status="update-available", update=latest,
+                      repair=own if hash_note else None)
+        note = (f" Installed v{marker['version']} is not a released "
+                f"version." if own is None else
+                f" Note: {hash_note} — modified or unreleased; repair "
+                f"reinstalls the exact released v{marker['version']} "
+                f"instead." if hash_note else "")
+        status["message"] = (
+            f"Update available: v{marker['version']} → "
+            f"v{latest['version']} ({latest['released']})." + note)
+    return status
+
+
+def _check_release_action(status, entry, action):
+    """The action must mean what it says for this server, checked
+    here from the marker and manifest, never trusted from a client."""
+    marker, latest = status["installed"], status["latest"]
+    target = version_tuple(entry["version"])
+    if action == "update":
+        ok = latest is not None and entry["version"] == latest["version"] \
+            and (not marker["known"]
+                 or version_tuple(marker["version"]) < target)
+        why = "an update is the latest release, newer than this server"
+    elif action == "repair":
+        ok = marker["known"] and entry["version"] == marker["version"]
+        why = "a repair is the released installer of the installed version"
+    else:
+        ok = target < (version_tuple(marker["version"]) if marker["known"]
+                       else version_tuple(latest["version"]))
+        why = ("a rollback is a release older than this server"
+               if marker["known"] else
+               "with the installed version unknown, a rollback is a "
+               "release below the latest")
+    if not ok:
+        die(f"v{entry['version']} is not a {action} for this server "
+            f"({version_label(marker)}): {why}")
+
+
+def _installer_markers(script):
+    found = {}
+    for name in ("SCRIPT_EDITION", "SCRIPT_VERSION"):
+        values = re.findall(rb"(?m)^" + name.encode() + rb'="([^"\n]+)"$',
+                            script)
+        found[name] = values[0].decode("utf-8", "replace") \
+            if len(values) == 1 else None
+    return found
+
+
+def _verify_installer(script, version, digest, what):
+    if len(script) < 1000:
+        die(f"{what} is only {len(script)} bytes; refusing it")
+    markers = _installer_markers(script)
+    if markers["SCRIPT_EDITION"] != EDITION \
+            or EDITION.encode() not in script:
+        die(f"{what} is not a {EDITION} installer "
+            f"(edition {markers['SCRIPT_EDITION']!r}); refusing it")
+    if markers["SCRIPT_VERSION"] != version:
+        die(f"{what} says SCRIPT_VERSION "
+            f"{markers['SCRIPT_VERSION']!r}, not {version}; refusing it")
+    if hashlib.sha256(script).hexdigest() != digest:
+        die(f"{what} does not match its manifest SHA-256; refusing it")
+
+
+def download_release(version, action, state=None, manifest=None):
+    """One verified release installer, in the shared root-only place.
+
+    The caller chose only a version and an action; the commit, URL
+    and hash come from the manifest here. Under the system-jobs
+    directory, never /tmp: the Telegram unit has PrivateTmp=yes, so
+    a detached job could not see a bot's mkstemp file, and no
+    component files sit beside the installer, so it fetches its own
+    pinned components. The name carries the SHA-256, a metadata
+    sidecar records what it is, and run_update re-verifies both.
+    """
+    if action not in RELEASE_ACTIONS:
+        die(f"that is not a release action: {action!r}")
+    wanted = _input_version(version)
+    if wanted is None:
+        die(f"that is not a version: {version!r} (for example 1.0.0)")
+    status = update_status(state, manifest)
+    entry = next((e for e in status["versions"]
+                  if e["version"] == wanted), None)
+    if entry is None:
+        die(f"v{wanted} is not a released {EDITION} version"
+            + ("; no versions are released yet"
+               if not status["versions"] else
+               "; released: " + ", ".join(
+                   "v" + e["version"] for e in status["versions"])))
+    _check_release_action(status, entry, action)
+    if entry["refusal"]:
+        die(entry["refusal"])
+    url = f"{REPO_RAW_BASE}/{entry['commit']}/install.sh"
+    script = _fetch(url, _INSTALLER_MAX,
+                    f"the v{entry['version']} installer")
+    _verify_installer(script, entry["version"],
+                      entry["installer_sha256"],
+                      f"the downloaded v{entry['version']} installer")
+    digest = entry["installer_sha256"]
     directory = os.path.join(_ensure_system_jobs_dir(), "downloads")
     os.makedirs(directory, mode=0o700, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(directory, 0o700)
     path = os.path.join(directory, f"install-{digest}.sh")
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=".install-")
     try:
@@ -6549,32 +7148,78 @@ def download_update():
         if os.path.exists(tmp):
             os.unlink(tmp)
         raise
-    return {"url": url, "bytes": len(script), "sha256": digest,
-            "path": path}
+    meta = {"version": entry["version"], "commit": entry["commit"],
+            "action": action, "edition": EDITION, "url": url}
+    atomic_write(os.path.join(directory, f"install-{digest}.json"),
+                 json.dumps(meta, indent=2) + "\n", 0o600)
+    return dict(meta, bytes=len(script), sha256=digest, path=path,
+                released=entry["released"],
+                state_version=entry["state_version"],
+                confirm="ROLLBACK" if action == "rollback" else "RUN")
 
 
-def _downloaded_update(digest):
-    if not re.fullmatch(r"[0-9a-f]{64}", str(digest or "")):
+def downloaded_release(digest):
+    """A downloaded installer re-verified with its sidecar: file,
+    hash, edition and version markers, and metadata that agrees
+    with this edition's raw base and its own commit. A button, a
+    form field or a job record is never proof by itself."""
+    if not _SHA256_RE.match(str(digest or "")):
         die("update needs the SHA-256 of a downloaded installer")
-    path = os.path.join(SYSTEM_JOBS_DIR, "downloads",
-                        f"install-{digest}.sh")
+    directory = os.path.join(SYSTEM_JOBS_DIR, "downloads")
+    path = os.path.join(directory, f"install-{digest}.sh")
     try:
         with open(path, "rb") as fh:
             script = fh.read()
-    except OSError:
-        die("that downloaded installer is no longer here; download it again")
-    if hashlib.sha256(script).hexdigest() != digest:
-        die("the downloaded installer no longer matches its SHA-256; "
-            "refusing to run it")
-    return path
+        with open(os.path.join(directory, f"install-{digest}.json"),
+                  encoding="utf-8") as fh:
+            meta = json.load(fh)
+    except (OSError, ValueError):
+        die("that downloaded installer is no longer here, or its "
+            "metadata is unreadable; check for an update again")
+    if not isinstance(meta, dict) or meta.get("edition") != EDITION \
+            or _stored_version(meta.get("version")) is None \
+            or not _COMMIT_RE.match(str(meta.get("commit") or "")) \
+            or meta.get("action") not in RELEASE_ACTIONS \
+            or meta.get("url") != \
+            f"{REPO_RAW_BASE}/{meta.get('commit')}/install.sh":
+        die("that downloaded installer's metadata does not agree with "
+            "this edition; refusing to run it")
+    _verify_installer(script, meta["version"], digest,
+                      "the downloaded installer")
+    return dict(meta, bytes=len(script), sha256=digest, path=path,
+                confirm="ROLLBACK" if meta["action"] == "rollback"
+                else "RUN")
+
+
+def _downloaded_update(digest):
+    return downloaded_release(digest)["path"]
 
 
 def run_update(state, digest):
-    """Run one already-downloaded, hash-reverified installer."""
-    path = _downloaded_update(digest)
+    """Run one already-downloaded, re-verified release installer.
+
+    An automatic backup comes first and a failed backup stops the
+    whole thing. VPS_AUTOSCRIPT_RAW points at the release's exact
+    commit, so the components the installer fetches are that
+    commit's, checked against that commit's pins — never main's.
+    system_run passes env straight to subprocess.run (a no-op in
+    test mode), so the rest of this process's environment rides
+    along unchanged.
+    """
+    info = downloaded_release(digest)
+    print(f"{info['action']}: {EDITION} v{info['version']} "
+          f"(commit {info['commit']}, sha256 {digest})")
+    try:
+        saved = backup(state)
+    except Exception as exc:
+        die(f"the automatic backup before the {info['action']} failed "
+            f"({exc}); nothing was installed")
+    print(f"automatic backup first: {saved}")
     bot_active = _unit_active("vps-autoscript-telegram")
-    system_run(["bash", path, "--domain", state["domain"],
-                "--skip-dns-check"])
+    env = dict(os.environ,
+               VPS_AUTOSCRIPT_RAW=f"{REPO_RAW_BASE}/{info['commit']}")
+    system_run(["bash", info["path"], "--domain", state["domain"],
+                "--skip-dns-check"], env=env)
     if bot_active:
         # The installer restarts the stack but not the bot, which would
         # otherwise keep running the old code from memory. Active only:
@@ -6582,26 +7227,170 @@ def run_update(state, digest):
         system_run(["systemctl", "restart", "vps-autoscript-telegram"],
                    check=False)
         print("Telegram bot restarted on the new code")
-
-
-def update_script(state, yes=False):
-    """Fetch this project's own installer and, only with --yes, run it.
-
-    Without --yes it downloads, shows the size and sha256, and stops:
-    piping the internet into bash unseen is how the old scripts got their
-    reputation. The installer itself hash-checks the components it fetches
-    and keeps existing accounts.
-    """
-    info = download_update()
-    print(f"downloaded {info['url']}\n  {info['bytes']} bytes, "
-          f"sha256 {info['sha256']}\n  saved to {info['path']}")
-    if not yes:
-        print("not run. Read it, then: menu update --yes   "
-              f"(it reruns the installer for {state['domain']}, keeping "
-              f"accounts)")
-        return info
-    run_update(state, info["sha256"])
     return info
+
+
+def _run_release_here(state, digest):
+    """Terminal and CLI installs, under the same one-at-a-time lock as
+    every other system operation. A detached job's worker calls
+    run_update directly: its running record is already that lock."""
+    with system_mutation_lock():
+        return run_update(state, digest)
+
+
+def version_report():
+    marker = installed_version()
+    print(f"edition:   {EDITION}")
+    print(f"version:   {marker['version'] or 'unknown'}")
+    print(f"installer: {marker['installer_sha256'] or 'hash unknown'}")
+    print(f"installed: {marker['installed_at'] or 'unknown'}")
+    if not marker["known"]:
+        print(marker["error"])
+    return marker
+
+
+def _status_manifest(status):
+    return {"edition": EDITION, "versions": status["versions"]}
+
+
+def _print_download(info):
+    print(f"downloaded and verified v{info['version']} "
+          f"({info['action']})\n  {info['url']}\n"
+          f"  {info['bytes']} bytes, sha256 {info['sha256']}\n"
+          f"  saved to {info['path']}")
+
+
+def update_script(state, yes=False, repair=False):
+    """menu update: check, then update (or repair a modified latest).
+
+    Without --yes the verified installer is downloaded, shown and
+    not run. Already on the latest release is a no-op unless
+    --repair reinstalls that exact release.
+    """
+    status = update_status(state)
+    print(status["message"])
+    if repair:
+        entry = next((e for e in status["versions"]
+                      if e["version"] == status["installed"]["version"]),
+                     None)
+        if entry is None:
+            die("there is no released installer of the installed "
+                "version to repair with")
+        action = "repair"
+    elif status["update"] is not None:
+        entry, action = status["update"], "update"
+    elif status["status"] == "modified":
+        entry, action = status["repair"], "repair"
+    else:
+        return {"status": status, "download": None, "ran": False}
+    info = download_release(entry["version"], action, state,
+                            _status_manifest(status))
+    _print_download(info)
+    if not yes:
+        print("not run. Read it, then: menu update --yes"
+              + (" --repair" if repair else "")
+              + f"   (it backs up first, then reruns the v"
+                f"{info['version']} installer for {state['domain']}, "
+                f"keeping accounts)")
+        return {"status": status, "download": info, "ran": False}
+    _run_release_here(state, info["sha256"])
+    return {"status": status, "download": info, "ran": True}
+
+
+def rollback_script(state, version=None, yes=False):
+    """menu rollback [version]: list previous releases, or go to one."""
+    status = update_status(state)
+    print(status["message"])
+    print(ROLLBACK_WARNING)
+    if version is None:
+        if not status["previous"]:
+            print("no previous released versions to roll back to")
+        for entry in status["previous"]:
+            print(f"  v{entry['version']}  {entry['released']}"
+                  + (f"  — refused: {entry['refusal']}"
+                     if entry["refusal"] else ""))
+        if status["previous"]:
+            print("roll back with: menu rollback VERSION --yes")
+        return {"status": status, "download": None, "ran": False}
+    info = download_release(version, "rollback", state,
+                            _status_manifest(status))
+    _print_download(info)
+    if not yes:
+        print(f"not run. Read it, then: menu rollback "
+              f"{info['version']} --yes")
+        return {"status": status, "download": info, "ran": False}
+    _run_release_here(state, info["sha256"])
+    return {"status": status, "download": info, "ran": True}
+
+
+def _terminal_release(state, status, entry, action):
+    info = download_release(entry["version"], action, state,
+                            _status_manifest(status))
+    _print_download(info)
+    if action == "rollback":
+        print(ROLLBACK_WARNING)
+    print("An automatic backup is taken first; accounts and settings "
+          "are kept and most services restart.")
+    if _ask(f"type {info['confirm']} to install that exact file, "
+            f"anything else cancels") != info["confirm"]:
+        print("cancelled; the download was not run")
+        return None
+    return _run_release_here(state, info["sha256"])
+
+
+def _terminal_choice(options):
+    """A 1-based choice among (label, ...) options, or None for 0."""
+    for number, option in enumerate(options, 1):
+        print(f"  [{number}] {option[0]}")
+    print("  [0] Back")
+    answer = _ask("choose", "0")
+    if answer.isdigit() and 1 <= int(answer) <= len(options):
+        return options[int(answer) - 1]
+    return None
+
+
+def update_menu(state):
+    """System & Tools 18 in the terminal: installed version, check,
+    previous versions. Checking is the only network call, and only
+    when asked for."""
+    marker = installed_version()
+    print(f"Installed: {EDITION} {version_label(marker)}"
+          + (f" ({marker['installed_at']})" if marker["installed_at"]
+             else ""))
+    if not marker["known"]:
+        print(marker["error"])
+    chosen = _terminal_choice([("Check for update", "check"),
+                               ("Previous versions / Rollback",
+                                "previous")])
+    if chosen is None:
+        return
+    status = update_status(state)
+    print(status["message"])
+    if chosen[1] == "previous":
+        print(ROLLBACK_WARNING)
+        if not status["previous"]:
+            print("no previous released versions to roll back to")
+            return
+        options = [(f"v{e['version']}  {e['released']}"
+                    + ("  — refused, state too old" if e["refusal"]
+                       else ""), e, "rollback")
+                   for e in status["previous"]]
+    else:
+        # Already-latest lands here with repair as its one offer.
+        options = []
+        if status["update"] is not None:
+            entry = status["update"]
+            options.append((f"Update to v{entry['version']} "
+                            f"({entry['released']})", entry, "update"))
+        if status["repair"] is not None:
+            entry = status["repair"]
+            options.append((f"Repair / reinstall the released "
+                            f"v{entry['version']}", entry, "repair"))
+        if not options:
+            return
+    chosen = _terminal_choice(options)
+    if chosen is not None:
+        _terminal_release(state, status, chosen[1], chosen[2])
 
 
 # --- DNSTT (DNS tunnel to Dropbear) and the UDP 53 multiplexer ------------------
@@ -7197,6 +7986,9 @@ def start_system_job(tool_id, params=None, surface="panel"):
         # still finds its own records and state.
         for name in ("VPS_AUTOSCRIPT_ETC_DIR", "VPS_AUTOSCRIPT_STATE",
                      "VPS_AUTOSCRIPT_SYSTEM_JOBS",
+                     "VPS_AUTOSCRIPT_VERSION_FILE",
+                     "VPS_AUTOSCRIPT_RAW_BASE",
+                     "VPS_AUTOSCRIPT_VERSIONS_URL",
                      "VPS_AUTOSCRIPT_UNINSTALL_LOG"):
             if os.environ.get(name):
                 cmd.append(f"--setenv={name}={os.environ[name]}")
@@ -7743,24 +8535,350 @@ def _accounts_menu(state):
     _submenu(state, "ALL ACCOUNTS", entries)
 
 
+# --- System & Tools in the terminal: four groups, styled results ----------
+# Interactive only. The CLI commands keep their plain, scriptable output;
+# these screens render the same structured data the panels use.
+
+def _dot(state):
+    return {"green": _good("●"), "amber": _warn("●"), "red": _bad("●"),
+            "up": _good("●"), "attention": _bad("●")}.get(state, _dim("○"))
+
+
+def _system_nav_rows(width, left, right):
+    column = (width - 6) // 2
+    return _pad(left, column) + _dim("│ ") + right
+
+
+def _system_index_lines(state, width=None, notice=""):
+    width = width or _term_width()
+    lines = _mini_header(state, "SYSTEM & TOOLS", width,
+                         note="19 options · 4 groups")
+    rows = []
+    if notice:
+        rows += [_warn(notice), None]
+    job = latest_system_job()
+    if job:
+        rows += [f"{_accent('Latest job')}  {job['label']} · "
+                 f"{job['state']}", None]
+    for index, (_gid, label, _icon, first, last) in enumerate(
+            SYSTEM_TOOL_GROUPS, 1):
+        rows.append(f"{_num(index)}  {_head(label)}"
+                    + _dim(f"  {first}–{last}"))
+    rows += [None]
+    rows.append(_system_nav_rows(
+        width, f"{_num('J')}  Job status / result" if job else "",
+        f"{_num('M')}  Main menu"))
+    return lines + _box("GROUPS", rows, width)
+
+
+def _system_group_lines(state, group, width=None, notice=""):
+    width = width or _term_width()
+    index, _gid, label, _icon, first, last = system_tool_group(group)
+    lines = _mini_header(state, label.upper(), width,
+                         note=f"group {index}/4 · {first}–{last}")
+    rows = [_warn(notice), None] if notice else []
+    for number, _tid, name, hint, _kind in system_group_tools(index):
+        text = f"{_num(str(number).rjust(2))}  {_head(name)}"
+        if hint and _vlen(text) + 2 + len(hint) <= width - 4:
+            text += _dim(f"  {hint}")
+        rows.append(text)
+    rows += [None,
+             _system_nav_rows(width, f"{_num('P')}  Previous",
+                              f"{_num('N')}  Next"),
+             _system_nav_rows(width, f"{_num('0')}  Back",
+                              f"{_num('M')}  Main menu")]
+    return lines + _box(f"{index}/4", rows, width)
+
+
+def _terminal_service_lines(state, width=None):
+    width = width or _term_width()
+    try:
+        data = service_status_data(state)
+    except Exception as exc:
+        return _box("1. SERVICE STATUS",
+                    [_warn("Could not read service status"), str(exc)], width)
+    c = data["counts"]
+    rows = [f"{_dot('green')} {c['active']} active   "
+            f"{_dot('amber')} {c['amber']} partly up   "
+            f"{_dot('red')} {c['red']} down"
+            + (f"   {_dot(None)} {c['unknown']} unknown"
+               if c["unknown"] else "")
+            + _dim(f"  of {data['total']}")]
+    if data["attention"]:
+        rows += [None, _warn("NEEDS ATTENTION")]
+        rows += [f"{_dot(s['state'])} {_head(s['label'])} — "
+                 + ("partly up" if s["state"] == "amber" else "down")
+                 for s in data["attention"]]
+    elif data["active"]:
+        rows += [None, _good("All functional services are active.")]
+    if data["active"]:
+        rows += [None, _accent("ACTIVE")]
+        labels = [s["label"] for s in data["active"]]
+        per = 2 if width < 64 else 3
+        rows += [" · ".join(f"{_dot('green')} {x}" for x in labels[i:i + per])
+                 for i in range(0, len(labels), per)]
+    if data["unknown"]:
+        rows += [None, _dim("UNKNOWN"),
+                 " · ".join(s["label"] for s in data["unknown"])]
+    rows += [None, "Green: units active and key ports listening. "
+                   "Optional or switched-off things are not failures."]
+    return _box("1. SERVICE STATUS", rows, width)
+
+
+def _terminal_ports_lines(width=None):
+    width = width or _term_width()
+    try:
+        data = ports_data()
+    except Exception as exc:
+        return _box("3. PORTS", [_warn("Could not read ports"), str(exc)],
+                    width)
+    counts = {n: sum(1 for r in data if r["status"] == n)
+              for n in ("up", "attention", "off", "unknown")}
+    rows = [f"{_dot('up')} {counts['up']} up   "
+            f"{_dot('attention')} {counts['attention']} need attention   "
+            f"{_dot(None)} {counts['off'] + counts['unknown']} off/unknown"]
+
+    def add(heading, mine):
+        if not mine:
+            return
+        rows.extend([None, heading])
+        for r in mine:
+            mark = "" if r["status"] == "up" and r["mark"] == "up" \
+                else f"  [{r['mark']}]"
+            rows.append(f"{_dot(r['status'])} {r['proto']:<7} "
+                        f"{r['ports']}{mark}")
+            rows.append(f"    {r['what']}")
+
+    add(_warn("NEEDS ATTENTION"),
+        [r for r in data if r["status"] == "attention"])
+    for heading, keep in (
+            ("PUBLIC", lambda r: "127.0.0.1" not in r["ports"]
+             and not r["proto"].startswith("udp")),
+            ("UDP", lambda r: "127.0.0.1" not in r["ports"]
+             and r["proto"].startswith("udp")),
+            ("LOOPBACK", lambda r: "127.0.0.1" in r["ports"])):
+        add(_accent(heading),
+            [r for r in data if r["status"] == "up" and keep(r)])
+    add(_dim("OFF OR NOT CHECKED"),
+        [r for r in data if r["status"] in ("off", "unknown")])
+    return _box("3. PORTS", rows, width)
+
+
+def _terminal_system_lines(state, width=None):
+    width = width or _term_width()
+    try:
+        d = system_info_data(state)
+    except Exception as exc:
+        return _box("4. SYSTEM INFORMATION",
+                    [_warn("Could not read system information"), str(exc)],
+                    width)
+    marker = d["marker"]
+    server = [_kv("Domain", d["domain"], 13),
+              _kv("Script", f"{d['edition']} {d['version_label']}", 13)]
+    if marker.get("installed_at"):
+        server.append(_kv("Installed", marker["installed_at"], 13))
+    if not marker.get("known"):
+        server.append(_warn(marker.get("error") or "version unknown"))
+    server += [_kv("OS", d["os"], 13), _kv("Kernel", d["kernel"], 13),
+               _kv("Arch", d["arch"], 13)]
+    ram_used = d["ram_total"] - d["ram_available"]
+    resources = [
+        _kv("CPU", f"{d['cpu']} ×{d['cpu_count']}", 13),
+        _kv("RAM", f"{format_bytes(ram_used)} / "
+                   f"{format_bytes(d['ram_total'])} · "
+                   f"{format_bytes(d['ram_available'])} available", 13),
+        _kv("Disk /", f"{format_bytes(d['disk_used'])} / "
+                      f"{format_bytes(d['disk_total'])} "
+                      f"({format_bytes(d['disk_free'])} free)", 13),
+        _kv("Uptime", d["uptime"], 13),
+        _kv("Load", " · ".join(f"{n:.2f}" for n in d["load"]), 13)]
+    if d["swap_total"]:
+        resources.insert(2, _kv("Swap", format_bytes(d["swap_total"]), 13))
+    accounts = [_kv("SSH", d["accounts"]["ssh"], 13),
+                _kv("Xray", d["accounts"]["xray"], 13),
+                _kv("Hysteria2", d["accounts"]["hysteria"], 13),
+                _kv("Disabled", d["accounts"]["disabled"], 13)]
+    network = [_kv("TCP up", " ".join(str(p) for p in d["tcp_listening"])
+                   or "none", 13)]
+    if d["tcp_missing"]:
+        network.append(_bad("TCP missing  ")
+                       + " ".join(str(p) for p in d["tcp_missing"]))
+    network += [
+        _kv("UDP up", " ".join(str(p) for p in d["udp_listening"]) or "none",
+            13),
+        _kv("Hysteria2", f"{d['hysteria_unit']} · mux {d['udp53_unit']}", 13),
+        _kv("DNSTT", d["dnstt_unit"]
+            + (f" · {d['dnstt_domain']}" if d["dnstt_domain"] else ""), 13),
+        _kv("Hopping", "redirect present" if d["hopping"]
+            else "not checked" if d["hopping"] is None
+            else "redirect MISSING", 13),
+        _kv("Certificate", "unknown" if d["cert_days"] is None
+            else f"{d['cert_days']} day(s) left" if d["cert_days"] >= 0
+            else "EXPIRED", 13),
+        _kv("Web panel", d["web_panel"]["url"], 13),
+        _kv("Panel", f"{d['web_panel']['unit']} · "
+                     + ("listening" if d["web_panel"]["listening"]
+                        else "not listening")
+            if d["web_panel"]["configured"]
+            else "awaiting first-visit setup", 13)]
+    return (_box("4. SYSTEM INFORMATION", server, width)
+            + _box("RESOURCES", resources, width)
+            + _box("ACCOUNTS", accounts, width)
+            + _box("NETWORK", network, width))
+
+
+def _terminal_bandwidth_lines(width=None):
+    width = width or _term_width()
+    try:
+        d = bandwidth_data()
+    except Exception as exc:
+        return _box("5. BANDWIDTH", [_warn("Could not read bandwidth"),
+                                     str(exc)], width)
+    rows = []
+    if d["totals"]:
+        t = d["totals"]
+        rows += [_accent("TODAY"),
+                 f"↓ {_head(format_bytes(t['today_down']))} down   "
+                 f"↑ {_head(format_bytes(t['today_up']))} up",
+                 None, _accent("THIS MONTH"),
+                 f"↓ {_head(format_bytes(t['month_down']))} down   "
+                 f"↑ {_head(format_bytes(t['month_up']))} up"]
+    else:
+        rows.append(_warn("No vnstat totals yet — it needs a little time "
+                          "on a fresh server."))
+    if d["interfaces"]:
+        rows += [None, _accent("INTERFACES SINCE BOOT")]
+        rows += [f"{i['name']:<12} ↓ {format_bytes(i['received'])}   "
+                 f"↑ {format_bytes(i['sent'])}" for i in d["interfaces"]]
+    if d["detail"]:
+        rows += [None, _dim("VNSTAT DETAIL (TRUNCATED)")]
+        rows += d["detail"].splitlines()[:20]
+    return _box("5. BANDWIDTH", rows, width)
+
+
+def _system_heading(tool_id, detail=True, width=None):
+    width = width or _term_width()
+    number, _tid, label, hint, _kind = system_tool(tool_id)
+    rows = []
+    if detail and SYSTEM_TOOL_DETAILS.get(tool_id):
+        rows.append(SYSTEM_TOOL_DETAILS[tool_id])
+    elif hint:
+        rows.append(_dim(hint))
+    print("\n".join(_box(f"{number}. {label.upper()}", rows or [""],
+                         width)))
+
+
+def _system_input(prompt):
+    """One key/number, or None for Ctrl-C. EOF leaves the menu."""
+    try:
+        return input(f"\n  {_accent('›')} {prompt}: ").strip()
+    except KeyboardInterrupt:
+        print()
+        return None
+
+
+def _system_result_nav():
+    while True:
+        answer = _system_input("Enter/0 Back · M Main menu")
+        if answer is None or answer in ("", "0"):
+            return "back"
+        if answer.lower() == "m":
+            return "main"
+        print(_warn(f"  {answer!r} is not Enter, 0 or M"))
+
+
+def _run_system_action(fn):
+    _clear()
+    try:
+        fn()
+    except (ManageError, ValueError, OSError,
+            subprocess.CalledProcessError) as exc:
+        print("\n".join(_box("THAT DID NOT WORK",
+                             [f"{_bad('✗')} {exc}"], _term_width())))
+    except KeyboardInterrupt:
+        print(_warn("\n  cancelled"))
+    return _system_result_nav()
+
+
+def _terminal_job_lines(record, width=None):
+    width = width or _term_width()
+    rows = [_kv("Job", record.get("label", ""), 10),
+            _kv("State", record.get("state", ""), 10),
+            _kv("Elapsed", f"{record.get('elapsed', 0)}s", 10)]
+    if record.get("error"):
+        rows += [None, _warn("ERROR"), str(record["error"])]
+    if record.get("log_tail"):
+        rows += [None, _dim("LOG (TAIL, TRUNCATED)")]
+        rows += str(record["log_tail"])[-2600:].splitlines()[-30:]
+    return _box("JOB STATUS / RESULT", rows, width)
+
+
 def _system_menu(state):
+    def headed(tool_id, fn, detail=True):
+        def run():
+            _system_heading(tool_id, detail)
+            return fn()
+        return run
+
     def speed_prompt():
+        _system_heading("speed-limit")
+        d = speed_limit_data(state)
+        print("\n".join(_box("CURRENT", [
+            _kv("Stored", f"{d['stored_mbps']} Mbit/s each way"
+                if d["stored_mbps"] else "none", 12),
+            _kv("Interface", d["interface"] or "unknown", 12)],
+            _term_width())))
         action = _ask("set/clear/status", "status").lower()
-        limit_speed(state, action,
-                    _ask_float("Mbit/s", 0) if action == "set" else None)
+        if action != "status":
+            limit_speed(state, action,
+                        _ask_float("Mbit/s", 0) if action == "set" else None)
+
+    def autokill_prompt():
+        _system_heading("autokill-multi-login")
+        d = autokill_data()
+        rows = [_warn(d["error"])] if d["error"] else [
+            _kv("Timer", d["unit"], 12),
+            _kv("Enabled", d["enabled"] or "unknown", 12),
+            _kv("Active", d["active"] or "unknown", 12)]
+        print("\n".join(_box("CURRENT", rows, _term_width())))
+        action = _ask("enable/disable/status", "status").lower()
+        if action != "status":
+            autokill_settings(action)
+
+    def slowdns_prompt():
+        _system_heading("slowdns", detail=False)
+        d = slowdns_status(state)
+        rows = [_kv("UDP 53", "listening" if d["udp53_listening"]
+                    else "not listening", 14),
+                _kv("Setup script", "present" if d["script_present"]
+                    else "absent", 14),
+                _kv("Path", d["script_path"], 14)]
+        rows += [f"{_dot('green' if v == 'active' else 'red' if v == 'failed' else None)} {u} — {v}"
+                 for u, v in d["units"].items()]
+        rows += [None, d["note"]]
+        if d["refusal"]:
+            rows += [None, _warn("SETUP REFUSED"), d["refusal"]]
+        print("\n".join(_box("CURRENT", rows, _term_width())))
+        if d["setup_possible"] \
+                and _ask("setup/status", "status").lower() == "setup":
+            slowdns(state, "setup")
 
     def uninstall_prompt():
-        print("  This deletes every account, the state and this project's")
-        print("  configs and units. Packages and root SSH stay.")
+        _system_heading("uninstall")
         if _ask("type DELETE to go ahead") == "DELETE":
             uninstall(state, yes=True)
             raise SystemExit(0)
         print("  cancelled")
 
     def quic_prompt():
-        on = quic_block(state, "status")
-        print(f"  [1] 🟢 ON{'  (current)' if on else ''}")
-        print(f"  [2] 🔴 OFF{'' if on else '  (current)'}")
+        _system_heading("quic-block", detail=False)
+        on = bool(state.get("block_quic"))
+        print("\n".join(_box("CURRENT", [
+            f"{_dot('green' if on else 'red')} "
+            f"{_head('ON' if on else 'OFF')} · Xray UDP 443",
+            None, QUIC_NOTE], _term_width())))
+        print(f"  [1] ON{'  (current)' if on else ''}")
+        print(f"  [2] OFF{'' if on else '  (current)'}")
         print("  [0] Back")
         choice = _ask("choose 1/2/0", "0").lower()
         action = {"1": "enable", "on": "enable", "enable": "enable",
@@ -7771,33 +8889,94 @@ def _system_menu(state):
         elif choice not in ("0", "status", "back"):
             print("  cancelled — choose 1 for ON or 2 for OFF")
 
+    def tls(tool_id, fn):
+        def run():
+            _system_heading(tool_id)
+            days = _cert_days()
+            print("\n".join(_box("CURRENT", [
+                _kv("Domain", state["domain"], 14),
+                _kv("Certificate", "unknown" if days is None
+                    else "EXPIRED" if days < 0
+                    else f"{days} day(s) left", 14)], _term_width())))
+            return fn(state)
+        return run
+
     functions = {
-        "service-status": service_status,
-        "restart-services": restart_services,
-        "ports": ports_report,
-        "system-information": lambda: system_info(state),
-        "bandwidth": bandwidth,
+        "service-status": lambda: print("\n".join(
+            _terminal_service_lines(state))),
+        "restart-services": headed("restart-services", restart_services),
+        "ports": lambda: print("\n".join(_terminal_ports_lines())),
+        "system-information": lambda: print("\n".join(
+            _terminal_system_lines(state))),
+        "bandwidth": lambda: print("\n".join(_terminal_bandwidth_lines())),
         "speedtest": lambda: speedtest(),
         "speedtest-history": lambda: show_speedtest_history(),
-        "change-domain": lambda: change_domain(state, _ask("new domain")),
-        "fix-tls-certificate": lambda: fix_cert(state),
-        "renew-tls-certificate": lambda: cert_renew(state),
-        "cloudflare-dns": lambda: cloudflare_dns(state),
-        "clear-cache": clear_cache,
-        "clear-logs": clear_logs,
+        "change-domain": headed(
+            "change-domain",
+            lambda: change_domain(state, _ask("new domain"))),
+        "fix-tls-certificate": tls("fix-tls-certificate", fix_cert),
+        "renew-tls-certificate": tls("renew-tls-certificate", cert_renew),
+        "cloudflare-dns": headed("cloudflare-dns",
+                                 lambda: cloudflare_dns(state)),
+        "clear-cache": headed("clear-cache", clear_cache),
+        "clear-logs": headed("clear-logs", clear_logs),
         "speed-limit": speed_prompt,
-        "autokill-multi-login": lambda: autokill_settings(
-            _ask("enable/disable/status", "status").lower()),
+        "autokill-multi-login": autokill_prompt,
         "quic-block": quic_prompt,
-        "slowdns": lambda: slowdns(
-            state, _ask("setup/status", "status").lower()),
-        "update-script": lambda: update_script(
-            state, yes=_ask("download only, or type RUN to install") == "RUN"),
+        "slowdns": slowdns_prompt,
+        "update-script": headed("update-script",
+                                lambda: update_menu(state), detail=False),
         "uninstall": uninstall_prompt,
     }
-    entries = [(label, hint, functions[tid])
-               for tid, label, hint, _kind in SYSTEM_TOOLS]
-    _submenu(state, "SYSTEM & TOOLS", entries)
+    # Registry order is the contract; a missing function is a loud bug.
+    assert set(functions) == {tid for tid, *_r in SYSTEM_TOOLS}
+
+    def group_menu(index):
+        notice = ""
+        while True:
+            _clear()
+            print("\n".join(_system_group_lines(state, index,
+                                                notice=notice)))
+            notice = ""
+            _i, _gid, _label, _icon, first, last = system_tool_group(index)
+            answer = _system_input(
+                f"Select {first}–{last} · P Previous · N Next · "
+                f"0 Back · M Main menu")
+            if answer is None or answer == "0":
+                return "index"
+            key = answer.lower()
+            if key == "m":
+                return "main"
+            if key == "p":
+                index = (index - 2) % 4 + 1
+            elif key == "n":
+                index = index % 4 + 1
+            elif answer.isdigit() and first <= int(answer) <= last:
+                tool_id = SYSTEM_TOOLS[int(answer) - 1][0]
+                if _run_system_action(functions[tool_id]) == "main":
+                    return "main"
+            else:
+                notice = (f"{answer!r} is not on this page — pick "
+                          f"{first}–{last}, P, N, 0 or M")
+
+    notice = ""
+    while True:
+        _clear()
+        print("\n".join(_system_index_lines(state, notice=notice)))
+        notice = ""
+        answer = _system_input("Select 1–4 · J Job · 0/M Main menu")
+        if answer is None or answer == "0" or answer.lower() == "m":
+            return
+        if answer.isdigit() and 1 <= int(answer) <= 4:
+            if group_menu(int(answer)) == "main":
+                return
+        elif answer.lower() == "j" and latest_system_job():
+            job = latest_system_job()
+            if _run_system_action(lambda: print("\n".join(
+                    _terminal_job_lines(system_job(job["id"]))))) == "main":
+                return
+        else:
+            notice = f"{answer!r} is not on this page — pick 1–4, J, 0 or M"
 
 
 def _backup_menu(state):
@@ -8107,7 +9286,16 @@ def build_parser():
     p = sub.add_parser("cloudflare-dns")
     p.add_argument("domain", nargs="?"); p.add_argument("--ip")
     p.add_argument("--proxied", action="store_true")
+    sub.add_parser("version")
     p = sub.add_parser("update"); p.add_argument("--yes", action="store_true")
+    p.add_argument("--repair", action="store_true",
+                   help="reinstall the exact released installer of the "
+                        "installed version, even when already latest")
+    p = sub.add_parser("rollback")
+    p.add_argument("version", nargs="?",
+                   help="a previous released version, e.g. 1.0.0 "
+                        "(omitted = list them)")
+    p.add_argument("--yes", action="store_true")
     p = sub.add_parser("slowdns")
     p.add_argument("action", choices=("setup", "status"))
     p.add_argument("extra", nargs=argparse.REMAINDER)
@@ -8175,6 +9363,9 @@ def main(argv=None):
     if args.command in ("auto-reboot", "autoreboot", "reboot-settings"):
         # Independent of the account state; the installer ensures it.
         reboot_settings(args.action, args.time, args.interval)
+        return 0
+    if args.command == "version":  # the marker only, no state, no network
+        version_report()
         return 0
     if args.command == "system-job":
         return run_system_job(args.job_id)   # reloads state itself
@@ -8272,7 +9463,9 @@ def main(argv=None):
     elif command == "cloudflare-dns":
         cloudflare_dns(state, args.domain, args.ip, args.proxied)
     elif command == "update":
-        update_script(state, args.yes)
+        update_script(state, args.yes, repair=args.repair)
+    elif command == "rollback":
+        rollback_script(state, args.version, args.yes)
     elif command == "slowdns":
         slowdns(state, args.action, args.extra)
     elif command == "udp-status":

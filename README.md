@@ -42,6 +42,11 @@ apt-get update -y && apt-get install -y wget && wget -O install.sh https://raw.g
 The installer asks for your domain. Rerunning it is safe and keeps your
 accounts and settings. When it finishes, type `menu`.
 
+Versions: `menu version` shows what is installed, and **System & Tools →
+Update script** (terminal, Telegram or web) checks released versions,
+updates, repairs, or rolls back to a previous one — verified, backed up
+first, and only when you say so. See [CHANGELOG.md](CHANGELOG.md).
+
 ## First visit
 
 Open `https://your-domain:2083` and create your admin account. You need the

@@ -4,6 +4,7 @@ Nothing here restarts, updates, uninstalls, touches TLS or talks to a
 network. The one real child process is `python3 -c print(...)`, to prove
 a detached job's log captures child output as well as manage.py's own.
 """
+import hashlib
 import importlib.util
 import json
 import os
@@ -117,7 +118,8 @@ class RegistryAndValidators(Base):
 
     def test_terminal_menu_uses_registry(self):
         source = (ROOT / "manage.py").read_text()
-        self.assertIn("for tid, label, hint, _kind in SYSTEM_TOOLS", source)
+        self.assertIn("system_group_tools(index)", source)
+        self.assertIn("{tid for tid, *_r in SYSTEM_TOOLS}", source)
 
     def test_autokill_typo_never_disables(self):
         with mock.patch.object(manage, "system_run") as run:
@@ -261,21 +263,35 @@ class JobRunner(Base):
                 pass
 
     def test_update_two_step_same_file_and_bot_restart(self):
-        script = b"#!/bin/bash\n# unified-vps-panel vps-autoscript\n" \
-            + b"# padding\n" * 200
+        # A fake released v1.0.0 in a fake manifest, the way the real
+        # check resolves one: exact commit, verified hash, sidecar.
+        script = (b"#!/bin/bash\n# unified-vps-panel vps-autoscript\n"
+                  b'SCRIPT_EDITION="unified-vps-panel"\n'
+                  b'SCRIPT_VERSION="1.0.0"\n' + b"# padding\n" * 200)
+        manifest = {"edition": "unified-vps-panel", "versions": [
+            {"version": "1.0.0", "commit": "a" * 40,
+             "installer_sha256": hashlib.sha256(script).hexdigest(),
+             "released": "2026-12-13", "state_version": 2}]}
         response = mock.MagicMock()
         response.read.return_value = script
         response.__enter__ = lambda s: s
         response.__exit__ = lambda *a: False
         with mock.patch.object(manage.urllib.request, "urlopen",
-                               return_value=response):
-            info = manage.download_update()
+                               return_value=response) as urlopen:
+            info = manage.download_release("1.0.0", "update",
+                                           manage.load_state(), manifest)
+        self.assertTrue(urlopen.call_args[0][0].endswith(
+            "/" + "a" * 40 + "/install.sh"))
         self.assertIn(manage.SYSTEM_JOBS_DIR, info["path"])
         with mock.patch.object(manage, "system_run") as run, \
+                mock.patch.object(manage, "backup",
+                                  return_value="/root/backup.json"), \
                 mock.patch.object(manage, "_unit_active", return_value=True):
             manage.run_update(manage.load_state(), info["sha256"])
         self.assertEqual(run.call_args_list[0][0][0][:2],
                          ["bash", info["path"]])
+        self.assertTrue(run.call_args_list[0][1]["env"]
+                        ["VPS_AUTOSCRIPT_RAW"].endswith("/" + "a" * 40))
         self.assertIn("vps-autoscript-telegram",
                       run.call_args_list[1][0][0])
         pathlib.Path(info["path"]).write_bytes(b"tampered")
@@ -307,19 +323,29 @@ class TelegramPanel(Base):
         self.addCleanup(lambda: [p.stop() for p in self.patches])
         self.panel = telegram.Panel(mg=manage)
 
-    def test_hub_lists_19_in_order_callbacks_fit(self):
+    def test_hub_is_four_groups_and_groups_list_19_in_order(self):
         screen = self.panel.system_tools_screen()
-        tool_buttons = [b for b in buttons(screen)
-                        if b.get("callback_data", "").startswith("st|")]
-        self.assertEqual([b["callback_data"][3:] for b in tool_buttons],
-                         [t for t, _l, _h in EXPECTED])
+        self.assertEqual(
+            [b["callback_data"] for b in buttons(screen)
+             if b.get("callback_data", "").startswith("st|g|")],
+            [f"st|g|{i}" for i in range(1, 5)])
+        seen = []
+        for group in range(1, 5):
+            page = self.panel.system_group_screen(group)
+            tools = [b for b in buttons(page)
+                     if b.get("callback_data", "").startswith("st|")
+                     and not b["callback_data"].startswith("st|g|")]
+            seen += tools
+            for b in buttons(page):
+                self.assertLessEqual(
+                    len(b.get("callback_data", "").encode()), 64)
+        self.assertEqual([b["callback_data"][3:] for b in seen],
+                         [x for x, _l, _h in EXPECTED])
         for number, (button, (_t, label, hint)) in enumerate(
-                zip(tool_buttons, EXPECTED), 1):
-            self.assertTrue(button["text"].startswith(f"{number}. {label}"))
+                zip(seen, EXPECTED), 1):
+            self.assertIn(f"{number}. {label}", button["text"])
             if hint:
                 self.assertIn(hint, button["text"])
-        for b in buttons(screen):
-            self.assertLessEqual(len(b.get("callback_data", "").encode()), 64)
 
     def test_every_tool_screen_opens_on_shared_backend(self):
         for tid, _label, _hint in EXPECTED:
@@ -331,7 +357,7 @@ class TelegramPanel(Base):
 
     def test_confirm_cancel_and_one_time_token(self):
         screen = self.panel.system_tool_screen("restart-services")
-        self.assertIn("system", [b.get("callback_data")
+        self.assertIn("st|g|1", [b.get("callback_data")
                                  for b in buttons(screen)])
         token = [b["callback_data"] for b in buttons(screen)
                  if b.get("callback_data", "").startswith("st|confirm|")][0]
@@ -422,14 +448,19 @@ class WebPanel(Base):
             handler.result.append(("html", status, text))
         return handler
 
-    def test_hub_lists_19_in_order(self):
+    def test_hub_is_four_groups_and_groups_list_19_in_order(self):
         html = web.system_page(self.session, self.state)
-        found = re.findall(r"<h2>(\d+)\. ([^<]+)</h2>", html)
+        self.assertEqual(html.count('/system/groups/'), 4)
+        self.assertNotIn('/system/tools/', html)
+        found = []
+        for group in range(1, 5):
+            page = web.system_group_page(self.session, self.state, group)
+            found += re.findall(r" (\d+)\. ([^<]+)</h2>", page)
+            for _n, _t, _l, hint, _k in manage.system_group_tools(group):
+                if hint:
+                    self.assertIn(hint, page)
         self.assertEqual(found, [(str(i), label) for i, (_t, label, _h)
                                  in enumerate(EXPECTED, 1)])
-        for _t, _l, hint in EXPECTED:
-            if hint:
-                self.assertIn(hint, html)
 
     def test_every_tool_page_and_quic_moved(self):
         for tid, _label, _hint in EXPECTED:
