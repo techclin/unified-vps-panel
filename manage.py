@@ -120,6 +120,11 @@ SLOWDNS_SETUP = os.environ.get(
 # client input; VPS_AUTOSCRIPT_RAW is the installer's own override,
 # set for it in run_update.
 EDITION = "unified-vps-panel"
+# Display names only. EDITION, repo, state, service, file, unit and
+# environment names, and update/rollback logic, keep their old spelling.
+BRAND = "© TECHCLIN"
+DISPLAY_NAME = "UNIFIED VPS"
+PROTOCOL_LINE = "Xray · SSH · Hysteria2 · DNSTT"
 STATE_VERSION = 2
 VERSION_FILE = os.environ.get("VPS_AUTOSCRIPT_VERSION_FILE",
                               f"{ETC_DIR}/version.json")
@@ -212,9 +217,10 @@ if not 1 <= WEB_PANEL_PORT <= 65535:
 # terminal) gets banner.plain.txt instead, the same text with the tags
 # stripped, regenerated on every banner change. A rerun never
 # overwrites an operator's own banner; only the exact old defaults
-# (the one-liner and the boxed one, by hash) are upgraded.
-DEFAULT_BANNER = """<font color="#00E5FF"><b>✦ VPS-AUTOSCRIPT ✦</b></font><br>
-<font color="#B388FF"><b>Premium Tunnel Server · techclin</b></font><br>
+# (the one-liner, the boxed one and the pre-branding premium one,
+# the latter two by hash) are upgraded.
+DEFAULT_BANNER = f"""<font color="#00E5FF"><b>✦ {BRAND} ✦</b></font><br>
+<font color="#B388FF"><b>{DISPLAY_NAME} · Premium Tunnel Server</b></font><br>
 <font color="#00E5FF">━━━━━━━━━━━━━━━━━━━━</font><br>
 <font color="#00E676"><b>✓ Welcome — you are connected!</b></font><br>
 <br>
@@ -235,6 +241,10 @@ DEFAULT_BANNER = """<font color="#00E5FF"><b>✦ VPS-AUTOSCRIPT ✦</b></font><b
 OLD_DEFAULT_BANNER = "Authorised tunnel accounts only.\n"
 OLD_BOXED_BANNER_SHA256 = (
     "855f78afba61b423aec06c52162478ad2c57b9faf35722e2f8bebfb1b27cb01d")
+# The exact v1.0.0 premium default (VPS-AUTOSCRIPT heading), so an
+# untouched banner migrates while any operator edit stays untouched.
+OLD_PRE_BRANDING_BANNER_SHA256 = (
+    "1f2565c58f2e2cbb3fe0d76bf404029ca78a2c8249dad7852252a64eecb313aa")
 
 SS_METHOD = "aes-256-gcm"
 # Xray protocols only. Hysteria2 is a separate daemon with its own
@@ -565,8 +575,9 @@ def banner_plain(text):
 
 
 def _is_old_default_banner(text):
-    return (text == OLD_DEFAULT_BANNER or hashlib.sha256(
-        text.encode("utf-8")).hexdigest() == OLD_BOXED_BANNER_SHA256)
+    return text == OLD_DEFAULT_BANNER or hashlib.sha256(
+        text.encode("utf-8")).hexdigest() in (
+            OLD_BOXED_BANNER_SHA256, OLD_PRE_BRANDING_BANNER_SHA256)
 
 
 def ensure_banner():
@@ -799,19 +810,41 @@ _BANNER_ART = [
 ]
 
 
+_TECHCLIN_ART = [
+    "█████ ████  ███ █  █  ███ █    ███ █  █",
+    "  █   ███  █    ████ █    █     █  ██ █",
+    "  █   █    █    █  █ █    █     █  █ ██",
+    "  █   ████  ███ █  █  ███ ████ ███ █  █",
+]
+
+
 def _banner(width=None):
+    """Shared responsive header. At 74+ the 27-column VPS art, a
+    2-space gap and the 41-column © TECHCLIN block fit the box exactly;
+    narrower terminals drop the block letters, then the VPS art, never
+    the brand, edition or honest version badge."""
     width = width or _term_width()
+    inner = width - 4
+    badge = version_badge()
     if width < 64:
-        rows = [_head("UNIFIED · VPS PANEL"),
-                _dim(f"{version_label()} · Ubuntu 22.04/24.04/26.04")]
+        rows = [_head(BRAND), _head(DISPLAY_NAME), _accent(badge)]
+        if len(PROTOCOL_LINE) <= inner:
+            rows.append(_dim(PROTOCOL_LINE))
         return _box("", rows, width, style="double")
-    side = ["", _head("U N I F I E D  P A N E L"),
-            _accent("premium tunnel panel"),
-            _dim("Xray · SSH · Hysteria2 · DNSTT"),
-            _dim(f"{version_label()} · no script password"), ""]
-    rows = []
-    for art, text in zip(_BANNER_ART, side):
-        rows.append("  " + _paint(_pad(art, 27), 1, 36) + "  " + text)
+    room = inner - 29  # VPS art padded to 27, plus the 2-space gap
+    protocols = _dim(PROTOCOL_LINE) if len(PROTOCOL_LINE) <= room else ""
+    if width >= 74:
+        side = [_head(("© " if index == 0 else "  ") + row)
+                for index, row in enumerate(_TECHCLIN_ART)]
+        if len(DISPLAY_NAME) + 1 + len(badge) <= room:
+            side += [_head(DISPLAY_NAME) + " " + _accent(badge), protocols]
+        else:  # an implausibly long marker version still gets its badge
+            side += [_head(DISPLAY_NAME), _accent(badge)]
+    else:
+        side = ["", _head(BRAND), _head(DISPLAY_NAME), _accent(badge),
+                protocols, ""]
+    rows = [_paint(_pad(art, 27), 1, 36) + "  " + text
+            for art, text in zip(_BANNER_ART, side)]
     return _box("", rows, width, style="double")
 
 
@@ -1213,11 +1246,21 @@ def _dashboard(state, width=None):
 
 def _mini_header(state, title, width=None, note=""):
     width = width or _term_width()
+    inner = width - 4
+    badge = version_badge()
+    brand = _head(BRAND) + _dim(" · ") + _head(DISPLAY_NAME)
+    details = (f"{state['domain']}  ·  {server_ipv4() or ''}  ·  "
+               f"{datetime.datetime.now():%a %d %b · %H:%M}")
     rows = [_head(title) + (_dim(f"   {note}") if note else "")]
-    rows.append(_dim(_clip(f"{state['domain']}  ·  {version_label()}  ·  "
-                           f"{server_ipv4() or ''}  ·  "
-                           f"{datetime.datetime.now():%a %d %b · %H:%M}",
-                           width - 4)))
+    if _vlen(brand) + 1 + len(badge) <= inner:
+        rows.append(brand + " " + _accent(badge))
+        rows.append(_dim(_clip(details, inner)))
+    else:
+        # Narrow and version unknown: the badge leads the next line, so
+        # clipping can only shorten the domain/IP/date tail.
+        rows.append(brand)
+        rows.append(_accent(badge)
+                    + _dim(_clip(f"  ·  {details}", inner - len(badge))))
     return _box("", rows, width, style="double")
 
 
@@ -3865,7 +3908,9 @@ def system_info_data(state):
     marker = installed_version()
     return {
         "domain": state["domain"], "edition": EDITION,
+        "brand": BRAND, "display_name": DISPLAY_NAME,
         "marker": marker, "version_label": version_label(marker),
+        "version_badge": version_badge(marker),
         "os": os_release.get("PRETTY_NAME", "unknown"),
         "kernel": os.uname().release, "arch": os.uname().machine,
         "cpu": _cpu_model(), "cpu_count": os.cpu_count() or 1,
@@ -3928,7 +3973,7 @@ def system_info(state):
     disk = shutil.disk_usage("/")
     print(f"domain:  {state['domain']}")
     marker = installed_version()
-    print(f"script:  {EDITION} {version_label(marker)}"
+    print(f"script:  {BRAND} {DISPLAY_NAME} {version_badge(marker)}"
           + (f", installed {marker['installed_at']}"
              if marker["installed_at"] else "")
           + ("" if marker["known"]
@@ -6850,6 +6895,11 @@ def version_label(marker=None):
         else "version unknown"
 
 
+def version_badge(marker=None):
+    """The prominent header badge, honest without a usable marker."""
+    return f"[ {version_label(marker)} ]"
+
+
 def validate_versions_manifest(data):
     """A strict, normalised manifest, or a plain ManageError.
 
@@ -7240,6 +7290,7 @@ def _run_release_here(state, digest):
 
 def version_report():
     marker = installed_version()
+    print(f"script:    {BRAND} {DISPLAY_NAME} {version_badge(marker)}")
     print(f"edition:   {EDITION}")
     print(f"version:   {marker['version'] or 'unknown'}")
     print(f"installer: {marker['installer_sha256'] or 'hash unknown'}")
@@ -7354,7 +7405,7 @@ def update_menu(state):
     previous versions. Checking is the only network call, and only
     when asked for."""
     marker = installed_version()
-    print(f"Installed: {EDITION} {version_label(marker)}"
+    print(f"Installed: {DISPLAY_NAME} {version_badge(marker)}"
           + (f" ({marker['installed_at']})" if marker["installed_at"]
              else ""))
     if not marker["known"]:
@@ -8674,7 +8725,8 @@ def _terminal_system_lines(state, width=None):
                     width)
     marker = d["marker"]
     server = [_kv("Domain", d["domain"], 13),
-              _kv("Script", f"{d['edition']} {d['version_label']}", 13)]
+              _kv("Script", f"{BRAND} {DISPLAY_NAME} "
+                            f"{version_badge(marker)}", 13)]
     if marker.get("installed_at"):
         server.append(_kv("Installed", marker["installed_at"], 13))
     if not marker.get("known"):
@@ -9193,7 +9245,7 @@ def init_state(domain, force=False):
 
 def build_parser():
     parser = argparse.ArgumentParser(
-        prog="menu", description="unified-vps-panel account and service manager")
+        prog="menu", description=f"{BRAND} {DISPLAY_NAME} account and service manager")
     sub = parser.add_subparsers(dest="command")
 
     def limits(p, quota=True):

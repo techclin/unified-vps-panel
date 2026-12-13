@@ -4,6 +4,19 @@ Released versions of unified-vps-panel, newest first. The machine-readable
 list the update check uses is [versions.json](versions.json); how a version
 gets there is in [RELEASING.md](RELEASING.md).
 
+## 1.0.1
+
+- One display identity everywhere: **© TECHCLIN · UNIFIED VPS**, with a
+  prominent `[ vX.Y.Z ]` version badge read from the install marker
+  (`[ version unknown ]` when there is no usable marker). The terminal
+  header shows the VPS and TECHCLIN block art side by side when it fits
+  and steps down cleanly on narrow terminals; Telegram, the web panel
+  (login, setup and dashboard), the installer, System information and
+  the default SSH banner use the same name. Display only — repo and
+  edition IDs, state, services, files, units, environment names and
+  update/rollback logic are unchanged, a custom SSH banner is kept, and
+  only the exact previous default banner migrates.
+
 ## 1.0.0
 
 First versioned release. The stack is the one already live-tested before

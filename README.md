@@ -1,6 +1,7 @@
-# unified-vps-panel
+# © TECHCLIN · UNIFIED VPS
 
-**[vps-autoscript](https://github.com/techclin/vps-autoscript) with a web panel.**
+**[vps-autoscript](https://github.com/techclin/vps-autoscript) with a web panel**
+(repo/edition `unified-vps-panel`).
 
 Same tunnel server — Xray, SSH, Hysteria2, DNSTT and OpenVPN — same terminal
 menu, same Telegram panel, same accounts. This edition adds one thing: you

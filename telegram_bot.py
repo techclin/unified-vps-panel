@@ -462,8 +462,10 @@ class Panel:
         states = mg._service_states(state)
         green = sum(1 for v in states.values() if v == "green")
         lines = [
-            "⚡ <b>UNIFIED VPS PANEL</b>",
-            f"<i>premium tunnel panel · {esc(mg.version_label())}</i>",
+            f"⚡ <b>{esc(mg.BRAND)}</b>",
+            f"<b>{esc(mg.DISPLAY_NAME)}</b> "
+            f"<b>{esc(mg.version_badge())}</b>",
+            f"<i>{esc(mg.PROTOCOL_LINE)}</i>",
             "",
             f"🌐 <b>{esc(state['domain'])}</b>",
             f"🖥 <code>{esc(mg.server_ipv4() or 'unknown')}</code>"
@@ -618,7 +620,8 @@ class Panel:
         mg, state = self.mg, self.state()
         lines = ["🛠 <b>System &amp; Tools</b>",
                  f"<code>{esc(state['domain'])}</code> · "
-                 f"{esc(mg.version_label())}",
+                 f"<b>{esc(mg.DISPLAY_NAME)}</b> "
+                 f"<b>{esc(mg.version_badge())}</b>",
                  "<i>19 options in four groups, in terminal order.</i>"]
         if notice:
             lines += ["", notice]
@@ -749,7 +752,8 @@ class Panel:
         ram_used = d["ram_total"] - d["ram_available"]
         lines = [title, "", "🖥 <b>Server</b>",
                  kv("Domain", d["domain"], code=True),
-                 kv("Script", f"{d['edition']} {d['version_label']}")]
+                 kv("Script", f"{mg.BRAND} {mg.DISPLAY_NAME} "
+                              f"{mg.version_badge(marker)}")]
         if marker.get("installed_at"):
             lines.append(kv("Installed", marker["installed_at"]))
         if not marker.get("known"):
@@ -908,8 +912,8 @@ class Panel:
         mg = self.mg
         marker = mg.installed_version()
         lines = [self._system_title("update-script"), "",
-                 f"<b>Installed:</b> <b>{esc(mg.EDITION)} "
-                 f"{esc(mg.version_label(marker))}</b>"
+                 f"<b>Installed:</b> <b>{esc(mg.DISPLAY_NAME)} "
+                 f"{esc(mg.version_badge(marker))}</b>"
                  + (f" · {esc(marker['installed_at'])}"
                     if marker["installed_at"] else "")]
         if not marker["known"]:

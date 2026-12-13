@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# unified-vps-panel - original, readable VPS tunnel installer with a
-# web panel.
+# © TECHCLIN · UNIFIED VPS - original, readable VPS tunnel installer
+# with a web panel (repo/edition: unified-vps-panel).
 #
 # This is the panel edition of techclin/vps-autoscript: the same tunnel
 # stack, terminal menu and Telegram panel, plus an HTTPS web panel on
@@ -61,20 +61,25 @@ REPO_RAW="${VPS_AUTOSCRIPT_RAW:-https://raw.githubusercontent.com/techclin/unifi
 # manage.py reads these two lines back out of a downloaded installer
 # before offering it, so keep them exactly this shape, once each.
 SCRIPT_EDITION="unified-vps-panel"
-SCRIPT_VERSION="1.0.0"
+SCRIPT_VERSION="1.0.1"
+# Display names only, mirrored from manage.py because this header runs
+# before any component is fetched. SCRIPT_EDITION and every state,
+# service, file, unit and environment name are unchanged.
+BRAND="© TECHCLIN"
+DISPLAY_NAME="UNIFIED VPS"
 # sha256 of the component files in this repo; update these in the same
 # commit whenever manage.py, ssh_ws_proxy.py, ssh_payload_proxy.py,
 # telegram_bot.py, udp53_mux.py or web_panel.py changes.
-MANAGE_SHA256="c2d9f0d428a745c8f6042677230d9ab7a79d413b6bb6ae22de467d214e1ca9d5"
+MANAGE_SHA256="69f80a8aaad6a16de35da82652e4280c807f5314701a113b72d7d67b32be95a5"
 WS_SHA256="a8163f8178a98b9fb6c966114fbb0c688e9651799e1b993e351aff82f372a9f7"
-TELEGRAM_SHA256="fb6413dfea83f5392de998ad913f4dfd34d202f96c79e03118baf2dd2b99d5ae"
+TELEGRAM_SHA256="0760a9f905a8f085d1290e73402d8fef0e9307362d3eb770277988a610823f3a"
 UDP53_SHA256="cef5f7b6b66160de36517c90513b182b452503f9018b4f874161fce25b814680"
 PAYLOAD_SHA256="3a06758ebbd6e164ed4297f4284a792bb660cb12c78337d850a7e2c802b8aeec"
 # PLACEHOLDER, all zeros on purpose: fetch_component requires an exact
 # pin, so the install refuses web_panel.py until this is set to the real
 # sha256 of the web_panel.py in this repo. Update it in the same commit
 # as any web_panel.py change, like every other pin above.
-PANEL_SHA256="84e9e9ceccbb43284b166ee001a7fd9cb47a6b1f12982534775877f739b281af"
+PANEL_SHA256="f27f5a06b95008086a6ceccf7f25fa78ad1704ae37f6cc91498e92310becd9ef"
 
 # Upstream tunnel daemons, pinned exactly. Hysteria2 v2.14.0 (MIT), the
 # plain linux-amd64 asset (not the AVX build, which older VPS CPUs cannot
@@ -128,6 +133,13 @@ on_error() {
     printf 'Nothing after this point ran. Full log: %s\n' "$LOG_FILE" >&2
 }
 trap 'on_error "$LINENO" "$BASH_COMMAND"' ERR
+# Plain on purpose: installer output is teed to a log and may have no
+# terminal at all, so no colour or block art to break in either place.
+# This is the version being installed, straight from SCRIPT_VERSION.
+print_header() {
+    printf '\n%s\n%s [ v%s ]\nXray · SSH · Hysteria2 · DNSTT\n' \
+        "$BRAND" "$DISPLAY_NAME" "$SCRIPT_VERSION"
+}
 
 # --- Version marker -------------------------------------------------------
 # The hash is taken now, of the exact file running, before anything is
@@ -176,6 +188,7 @@ mkdir -p "$(dirname "$LOG_FILE")" "$STATE_DIR" "$LIB_DIR"
 # file, token and keys inside keep their own tight modes.
 chmod 751 "$STATE_DIR"
 exec > >(tee -a "$LOG_FILE") 2>&1
+print_header
 
 # --- One OS check, from ID + VERSION_ID (never the pretty name, so point
 # --- releases like 22.04.5 still match 22.04) ---------------------------
@@ -2187,7 +2200,7 @@ else
                then run: menu dnstt setup"
 fi
 cat <<EOF
-Version:       $SCRIPT_EDITION v$SCRIPT_VERSION
+Version:       $BRAND $DISPLAY_NAME [ v$SCRIPT_VERSION ] ($SCRIPT_EDITION)
 Domain:        $DOMAIN  ($SERVER_IPV4)
 Xray WS TLS:   443, 8443, 2096, 2087   /vmess /vless /trojan /ss
 Xray WS plain: 80, 8080, 8880          same paths

@@ -855,7 +855,9 @@ a{color:#67e8f9;text-decoration:none}a:hover{text-decoration:underline}
  background:linear-gradient(135deg,#06b6d4,#6366f1 55%,#a855f7);box-shadow:0 12px 30px rgba(80,90,255,.45),inset 0 1px 0 rgba(255,255,255,.45)}
 .mark .ic{width:24px;height:24px;stroke-width:2.1}
 .brand b{display:block;letter-spacing:.09em;font-size:13px;background:linear-gradient(90deg,#fff,#a5f3fc);-webkit-background-clip:text;background-clip:text;color:transparent}
-.brand small{color:var(--dim);font-size:11.5px;letter-spacing:.04em}
+.brand small{display:block;color:var(--mut);font-size:11.5px;font-weight:800;letter-spacing:.1em}
+.version-badge{display:inline-block;margin-top:5px;padding:2px 8px;border:1px solid rgba(103,232,249,.35);border-radius:99px;background:rgba(34,211,238,.12);color:#9cecff;font-size:11px;font-weight:900;letter-spacing:.05em;white-space:nowrap}
+.topbar .version-badge{margin:0 6px 0 0;padding:0 6px}
 .navlabel{margin:20px 10px 7px;color:#5b688a;font-size:10.5px;font-weight:850;letter-spacing:.2em;text-transform:uppercase}
 .nav{display:grid;gap:3px}
 .nav a{position:relative;display:flex;align-items:center;gap:11px;padding:10px 12px;border-radius:13px;color:#aebad6;font-weight:650;font-size:14.5px;transition:background .18s,color .18s,transform .18s}
@@ -1059,6 +1061,8 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:rgba(4,7,15,.78);bord
 .login-hero .mark{width:72px;height:72px;border-radius:22px;margin:0 auto 17px}
 .login-hero .mark .ic{width:39px;height:39px}
 .login-hero .word{letter-spacing:.24em;font-size:11px;font-weight:900;color:#9cecff;text-transform:uppercase}
+.login-hero .edition{margin-top:9px;color:#fff;font-weight:900;letter-spacing:.14em}
+.login-hero .edition .version-badge{margin:0 0 0 6px;vertical-align:middle}
 .login-hero h1{font-size:31px;margin:9px 0 6px}
 .login-hero p{color:#a9b7d8;margin:0;font-size:13.5px}
 .login-body{padding:26px 30px 30px}
@@ -1487,17 +1491,23 @@ def icon(name):
             + _ICONS.get(name, _ICONS["dashboard"]) + "</svg>")
 
 
+def _version_badge(marker=None):
+    return ('<span class="version-badge">'
+            + e(manage.version_badge(marker)) + "</span>")
+
+
 def _head(title):
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex,nofollow">
 <meta name="theme-color" content="#080c18">
-<title>{e(title)} · vps-autoscript</title><link rel="stylesheet" href="{_asset_url('/assets/panel.css')}"></head>"""
+<title>{e(title)} · {e(manage.DISPLAY_NAME)}</title><link rel="stylesheet" href="{_asset_url('/assets/panel.css')}"></head>"""
 
 
-def page(session, title, body, active="", state=None, eyebrow="VPS Autoscript",
+def page(session, title, body, active="", state=None, eyebrow=None,
          lede=""):
+    eyebrow = manage.DISPLAY_NAME if eyebrow is None else eyebrow
     flashes = session.pop("flash", []) if session else []
     toasts = "".join(
         f'<div class="flash {e(kind)}" role="{"alert" if kind == "error" else "status"}">'
@@ -1542,19 +1552,19 @@ def page(session, title, body, active="", state=None, eyebrow="VPS Autoscript",
         f'{icon(name)}{e(label)}</a>' for href, name, label, key in tabs)
     user = session.get("username") if session else ""
     domain = (state or {}).get("domain", "")
-    script_version = manage.version_label()
+    version_badge_html = _version_badge()
     return f"""{_head(title)}
 <body>
 {f'<div class="toasts">{toasts}</div>' if toasts else ''}
 <header class="topbar"><div class="mark">{icon('logo')}</div>
- <div><b>VPS AUTOSCRIPT</b><small>{e(domain or 'premium tunnel panel')}</small></div>
+ <div><b>{e(manage.BRAND)} · {e(manage.DISPLAY_NAME)}</b><small>{version_badge_html}{e(domain)}</small></div>
  <button type="button" class="burger" data-menu aria-label="Menu"
   aria-expanded="false">{icon('menu')}</button></header>
 <div class="scrim"></div>
 <div class="shell">
 <aside class="side">
  <div class="brand"><div class="mark">{icon('logo')}</div>
- <div><b>VPS AUTOSCRIPT</b><small>premium tunnel panel · {e(script_version)}</small></div></div>
+ <div><b>{e(manage.BRAND)}</b><small>{e(manage.DISPLAY_NAME)}</small>{version_badge_html}</div></div>
  <div class="navlabel">Overview</div><nav class="nav">{''.join(nav)}</nav>
  <div class="navlabel">Protocols</div><nav class="nav">{''.join(protos)}</nav>
  <div class="navlabel">Server</div><nav class="nav">{''.join(tools)}</nav>
@@ -1586,7 +1596,9 @@ def _auth_shell(title, heading, sub, inner):
     return f"""{_head(title)}
 <body><div class="login"><div class="loginbox"><div class="card">
 <div class="login-hero"><div class="mark">{icon('logo')}</div>
-<div class="word">VPS Autoscript</div><h1>{e(heading)}</h1>
+<div class="word">{e(manage.BRAND)}</div>
+<div class="edition">{e(manage.DISPLAY_NAME)}{_version_badge()}</div>
+<h1>{e(heading)}</h1>
 <p>{e(sub)}</p></div>
 <div class="login-body">{inner}
 <div class="login-feats"><span>SSH · Xray · Hysteria2</span><span>DNSTT</span>
@@ -2493,7 +2505,8 @@ def _system_info_html(state):
     marker, fb = d["marker"], manage.format_bytes
     ram_used = d["ram_total"] - d["ram_available"]
     server = [("Domain", d["domain"]),
-              ("Script", f"{d['edition']} {d['version_label']}"),
+              ("Script", f"{manage.BRAND} {manage.DISPLAY_NAME} "
+                         f"{manage.version_badge(marker)}"),
               ("Installed", marker.get("installed_at")),
               ("OS", d["os"]), ("Kernel", d["kernel"]),
               ("Architecture", d["arch"])]
@@ -2751,8 +2764,8 @@ def system_tool_page(session, state, tool_id):
         body += "</div>"
     elif tool_id == "update-script":
         marker = manage.installed_version()
-        body = (f'<div class="card"><p>Installed: <b>{e(manage.EDITION)} '
-                f'{e(manage.version_label(marker))}</b>'
+        body = (f'<div class="card"><p>Installed: <b>{e(manage.DISPLAY_NAME)} '
+                f'{e(manage.version_badge(marker))}</b>'
                 + (f' · {e(marker["installed_at"])}'
                    if marker["installed_at"] else "")
                 + "</p>"

@@ -198,14 +198,15 @@ class MarkerAndSemver(Base):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             manage.system_info(self.state)
-        self.assertIn("unified-vps-panel v1.0.0", out.getvalue())
+        self.assertIn("© TECHCLIN UNIFIED VPS [ v1.0.0 ]", out.getvalue())
 
 
 class Manifest(Base):
-    def test_repo_manifest_is_empty_and_valid(self):
+    def test_repo_manifest_is_valid(self):
         data = json.loads((ROOT / "versions.json").read_text())
-        self.assertEqual(manage.validate_versions_manifest(data),
-                         {"edition": "unified-vps-panel", "versions": []})
+        clean = manage.validate_versions_manifest(data)
+        self.assertEqual(clean["edition"], "unified-vps-panel")
+        self.assertIn("1.0.0", [e["version"] for e in clean["versions"]])
 
     def test_sort_and_extra_fields_dropped(self):
         manifest, _s = build("1.10.0", "1.9.0", "1.0.0")
@@ -564,7 +565,7 @@ class CliAndTerminal(Base):
     def test_terminal_typed_confirmations(self):
         self.marker("1.0.0")
         out, run = self.terminal(["1", "1", "run"])
-        self.assertIn("Installed: unified-vps-panel v1.0.0", out)
+        self.assertIn("Installed: UNIFIED VPS [ v1.0.0 ]", out)
         self.assertIn("Check for update", out)
         self.assertIn("cancelled", out)
         run.assert_not_called()
@@ -739,7 +740,7 @@ class Installer(Base):
     def test_version_only_in_install_sh_and_after_verification(self):
         script = (ROOT / "install.sh").read_text()
         self.assertEqual(re.findall(r'(?m)^SCRIPT_VERSION="([^"]+)"$',
-                                    script), ["1.0.0"])
+                                    script), ["1.0.1"])
         self.assertEqual(re.findall(r'(?m)^SCRIPT_EDITION="([^"]+)"$',
                                     script), ["unified-vps-panel"])
         for name in ("manage.py", "telegram_bot.py", "web_panel.py"):
