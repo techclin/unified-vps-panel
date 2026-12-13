@@ -1,4 +1,12 @@
 {
   "edition": "unified-vps-panel",
-  "versions": []
+  "versions": [
+    {
+      "version": "1.0.0",
+      "commit": "484fd3729ff7a38bfb7da69524daf40246139906",
+      "installer_sha256": "935873b2d2c6bb0ea0d95669b37183c8ff453c9eec35b053acc3f570c081a769",
+      "released": "2026-12-13",
+      "state_version": 2
+    }
+  ]
 }
