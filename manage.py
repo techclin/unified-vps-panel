@@ -25,8 +25,9 @@ Layout this file expects (created by install.sh):
            on 127.0.0.1:10080, and every other payload, however malformed
            or pipelined, goes to the SSH payload proxy on 10016, which
            answers one 101 and bridges Dropbear (143).
-  nginx    gRPC over TLS on 2053 (/vmess-grpc 10005, /vless-grpc 10006,
-           /trojan-grpc 10007), ACME webroot and client downloads.
+  nginx    gRPC on 443/80 behind HAProxy (loopback h2c 10008, by HTTP/2
+           preface) and over TLS on 2053 (/vmess-grpc 10005, /vless-grpc
+           10006, /trojan-grpc 10007), ACME webroot and client downloads.
   Xray     the inbounds above, Shadowsocks direct on 8388 (TCP/UDP), and
            a loopback StatsService API on 127.0.0.1:10085.
   SSH      OpenSSH 22/2222/2223, Dropbear 109/143, stunnel 445/777,
@@ -35,7 +36,7 @@ Layout this file expects (created by install.sh):
            to 443 for port hopping, and a UDP 53 multiplexer sending
            non-DNS traffic to Hysteria and DNSTT TXT queries for the
            delegated zone to dnstt-server on 127.0.0.1:10053, whose
-           upstream is Dropbear on 127.0.0.1:143. Hysteria's stats API is
+           upstream is OpenSSH on 127.0.0.1:2223. Hysteria's stats API is
            loopback-only on 127.0.0.1:10014.
 
 Environment overrides (used by the local tests, harmless in production):
@@ -162,6 +163,43 @@ DNSTT_BIN = os.environ.get("VPS_AUTOSCRIPT_DNSTT_BIN",
 DNSTT_DIR = os.environ.get("VPS_AUTOSCRIPT_DNSTT_DIR", f"{ETC_DIR}/dnstt")
 DNSTT_ENV = os.environ.get("VPS_AUTOSCRIPT_DNSTT_ENV", f"{ETC_DIR}/dnstt.env")
 DNSTT_UNIT = "vps-autoscript-dnstt"
+# dnstt-server's -mtu is the largest DNS response payload it will send,
+# and it does not clamp per query: a resolver advertising less than
+# -mtu gets FORMERR and no tunnel. 1232 is upstream's default (the DNS
+# Flag Day size) and the largest choice offered -- never raised here,
+# because a few percent where every resolver allows it is not worth a
+# tunnel that stops working on carrier resolvers. But a real resolver
+# class advertises exactly 1231 -- 6,805 FORMERR'd queries on one live
+# box at 1232 -- so 1231 is this project's default: working through
+# that class costs 1 byte of effective MTU (932 to 931, measured on
+# the pinned binary). 1024 and 512 are slower compatibility fallbacks
+# only, in this order on every panel.
+#
+# Migration: published v1.0.1 has no dnstt.mtu in state (its setup
+# wrote only domain/tns/enabled, and it passed no -mtu at all), so
+# missing/invalid -> 1231 covers real users, fresh setup included.
+# An explicit valid 1232/1024/512 is preserved: the selector was
+# never published before this build, but setup in an unreleased
+# v1.0.2 build could auto-write 1232, and that is indistinguishable
+# from a deliberate 1232, so explicit values are never overridden.
+DNSTT_MTUS = (1231, 1232, 1024, 512)
+DNSTT_DEFAULT_MTU = 1231
+DNSTT_MTU_OPTIONS = ((1231, "1231 · default"), (1232, "1232"),
+                      (1024, "1024"), (512, "512"))
+DNSTT_MTU_NOTE = ("1231 is the default because it works with resolvers "
+                  "that advertise 1231. 1232 carries 1 byte more per "
+                  "response, but queries from those resolvers are "
+                  "rejected; 1024 and 512 are slower compatibility "
+                  "fallbacks. Clients need no matching setting. A "
+                  "short t. domain helps upload, and using several "
+                  "resolvers at once is a phone-app setting, not a "
+                  "server one. A change while DNSTT is on restarts "
+                  "DNSTT.")
+# No trailing full stop: the login screens add one, as for every note.
+DNSTT_SHARED_NOTE = ("DNSTT lands on OpenSSH, so only OpenSSH sessions "
+                     "are shown. Public OpenSSH on 22/2222 is included; "
+                     "the route a session arrived by is not separated")
+OPENSSH_COMMS = ("sshd", "sshd-session")
 PAYLOAD_UNIT = "vps-autoscript-ssh-payload"
 BANNER_PATH = os.environ.get("VPS_AUTOSCRIPT_BANNER", f"{ETC_DIR}/banner.txt")
 BANNER_SAVED_PATH = os.environ.get(
@@ -975,7 +1013,7 @@ def _vnstat_totals():
 _STATUS_GROUPS = [
     ("HAProxy", ("haproxy",), (),
      tuple(("tcp", n) for n in (80, 443, 2087, 2096, 8080, 8443, 8880)), ()),
-    ("nginx", ("nginx",), (), (("tcp", 2053), ("tcp", 10080)), ()),
+    ("nginx", ("nginx",), (), (("tcp", 2053), ("tcp", 10008), ("tcp", 10080)), ()),
     ("Xray", ("xray",), (),
      tuple(("tcp", n) for n in (8388, 10001, 10002, 10003, 10004, 10005,
                                 10006, 10007, 10085)) + (("udp", 8388),), ()),
@@ -1405,6 +1443,13 @@ def _settings(protocol, clients, network="tcp"):
 
 
 def _inbound(tag, listen, port, protocol, settings, stream=None):
+    # Sniffing stays on deliberately: a phone that sends an address it
+    # resolved at home can pin a far-away CDN node, and resetting the
+    # target to the sniffed name lets this box re-resolve it nearby.
+    # That is only safe with the checked DNS in xray_config below --
+    # sniffing with AsIs routing took IP targets out of reach of the
+    # geoip:private rule. The cost is waiting for the client's first
+    # data, which TLS/HTTP clients send at once anyway.
     inbound = {"tag": tag, "port": port, "protocol": protocol,
                "settings": settings,
                "sniffing": {"enabled": True,
@@ -1444,19 +1489,48 @@ def xray_config(state):
              "wsSettings": {"path": spec["path"],
                             "acceptProxyProtocol": True}}))
         if spec["grpc_port"]:
-            # nginx terminates TLS and grpc_passes here; no PROXY protocol
-            # on this leg.
+            # nginx grpc_passes here (2053 TLS, and 443/80 via the
+            # loopback h2c server); no PROXY protocol on this leg.
+            # nginx overwrites X-Forwarded-For with the real client
+            # ($remote_addr, or HAProxy's PROXY v2 address), so
+            # trusting that one header is what gives gRPC access logs
+            # and IP limits the real address instead of loopback. The
+            # inbound is loopback-only: the internet cannot write it.
             inbounds.append(_inbound(
                 f"{proto}-grpc", "127.0.0.1", spec["grpc_port"], proto,
                 _settings(proto, clients),
                 {"network": "grpc", "security": "none",
-                 "grpcSettings": {"serviceName": spec["grpc_service"]}}))
+                 "grpcSettings": {"serviceName": spec["grpc_service"]},
+                 "sockopt": {"trustedXForwardedFor":
+                             ["X-Forwarded-For"]}}))
         if proto == "shadowsocks":
             inbounds.append(_inbound(
                 "shadowsocks-direct", None, 8388, proto,
                 _settings(proto, clients, network="tcp,udp")))
     return {
+        # The access log is load-bearing (online IPs and IP-limit
+        # enforcement parse it) and written per connection, not per
+        # packet, so it stays on at warning.
         "log": {"access": ACCESS_LOG, "loglevel": "warning"},
+        # Checked DNS, closing a real hole: with no dns object and AsIs
+        # routing a domain-form (or sniffed) target never matched the
+        # geoip:private IP rule, and bare freedom dialed whatever the
+        # OS resolver returned, private included. "localhost" is the
+        # box's own system resolver and cache (no new public resolver,
+        # and never 127.0.0.53 itself, whose queries the private rule
+        # would block); UseIP keeps A and AAAA. IPIfNonMatch resolves
+        # only when no earlier rule matched, and ForceIP dials through
+        # that same checked module with no AsIs fallback on failure --
+        # a name with any private answer is blocked, and a DNS failure
+        # fails the connection instead of retrying unchecked. Happy
+        # Eyeballs restores the family racing plain ForceIP would lose
+        # (TCP only; 250 ms is upstream's documented recommendation).
+        # No bufferSize or sockopt folklore: the defaults are sized
+        # better than the copied tuning lists, and Go already sets
+        # TCP_NODELAY. Verified against Xray 26.11.9, which rejects a
+        # bad domainStrategy/happyEyeballs outright, so these keys are
+        # really read; the installer refreshes Xray before rendering.
+        "dns": {"servers": ["localhost"], "queryStrategy": "UseIP"},
         "api": {"tag": "api", "services": ["StatsService"]},
         "stats": {},
         "policy": {
@@ -1470,10 +1544,16 @@ def xray_config(state):
         },
         "inbounds": inbounds,
         "outbounds": [
-            {"protocol": "freedom", "tag": "direct"},
+            {"protocol": "freedom", "tag": "direct",
+             "streamSettings": {"sockopt": {
+                 "domainStrategy": "ForceIP",
+                 "happyEyeballs": {"tryDelayMs": 250,
+                                   "prioritizeIPv6": False,
+                                   "interleave": 1,
+                                   "maxConcurrentTry": 4}}}},
             {"protocol": "blackhole", "tag": "blocked"},
         ],
-        "routing": {"rules": (
+        "routing": {"domainStrategy": "IPIfNonMatch", "rules": (
             # API first, always. The optional QUIC rule is Xray routing
             # only: it cannot touch the Hysteria2 server on UDP 443,
             # DNSTT, OpenVPN, SSH, DNS on UDP 53 or any other UDP port.
@@ -1569,6 +1649,16 @@ def render_xray(state, restart=True):
 # instruction: any SNI is accepted, every client link carries insecure=1
 # and no certificate pin, which means clients do not verify the server
 # certificate at all.
+#
+# No quic/bandwidth/congestion tuning is written, on purpose: the
+# pinned v2.14.0 defaults (8 MB stream / 20 MB connection receive
+# windows, BBR standard) are already far above a phone uplink's
+# bandwidth-delay product, download is bounded by the client's own
+# windows, and a fixed server bandwidth cannot know a carrier's
+# current rate -- too low caps everyone, and Brutal is the client's
+# choice to make. Restating the defaults would be churn sold as
+# tuning. Hysteria2's gains here are the kernel UDP buffers and fq
+# pacing, not its own config.
 # --------------------------------------------------------------------------
 
 def render_hysteria(state, restart=True):
@@ -1703,6 +1793,11 @@ def _vmess_link(domain, acct, port, net, tls, path):
                "id": acct["secret"], "aid": "0", "scy": "auto", "net": net,
                "type": "none", "host": domain, "path": path,
                "tls": "tls" if tls else "", "sni": domain if tls else ""}
+    if net == "grpc" and tls:
+        # h2 only, like the VLESS/Trojan gRPC links: 443 advertises
+        # http/1.1 first, so a client offering both would negotiate
+        # http/1.1. Older clients ignore the unknown JSON key.
+        payload["alpn"] = "h2"
     return "vmess://" + base64.b64encode(
         json.dumps(payload).encode()).decode()
 
@@ -1771,20 +1866,29 @@ def links_for(state, acct):
         links.append((label, _uri(proto, acct["secret"], domain, port,
                                   query, name)))
     if spec["grpc_service"]:
-        if proto == "vmess":
-            # VMess share JSON has no serviceName field; clients read the
-            # gRPC service name out of "path".
-            links.append(("gRPC TLS 2053",
-                          _vmess_link(domain, acct, 2053, "grpc", True,
-                                      spec["grpc_service"])))
-        else:
-            query = {"type": "grpc", "security": "tls", "sni": domain,
-                     "serviceName": spec["grpc_service"], "alpn": "h2"}
+        # Port-specific, unlike WS: 443 TLS and 80 plain are recognised
+        # by the HTTP/2 preface behind HAProxy, 2053 is nginx TLS. No
+        # gRPC on the other HAProxy ports, and 80 has no TLS at all.
+        for label, port, tls in (("gRPC TLS 443", 443, True), ("gRPC 80", 80, False),
+                           ("gRPC TLS 2053", 2053, True)):
+            if proto == "vmess":
+                # VMess share JSON has no serviceName field; clients
+                # read the gRPC service name out of "path".
+                links.append((label,
+                              _vmess_link(domain, acct, port, "grpc", tls,
+                                          spec["grpc_service"])))
+                continue
+            query = {"type": "grpc",
+                     "security": "tls" if tls else "none"}
+            if tls:
+                query["sni"] = domain
+            query["serviceName"] = spec["grpc_service"]
+            if tls:
+                query["alpn"] = "h2"
             if proto == "vless":
                 query = {"encryption": "none", **query}
-            links.append(("gRPC TLS 2053",
-                          _uri(proto, acct["secret"], domain, 2053, query,
-                               name)))
+            links.append((label, _uri(proto, acct["secret"], domain,
+                                      port, query, name)))
     return links
 
 
@@ -2052,7 +2156,7 @@ def show_xray(state, acct, created=False):
         ("WS path", spec["path"]),
     ]
     if spec["grpc_service"]:
-        pairs.append(("gRPC", f"2053  ·  service {spec['grpc_service']}"))
+        pairs.append(("gRPC", f"443 TLS / 80 / 2053 TLS  ·  service {spec['grpc_service']}"))
     pairs += [
         ("TLS ports", "443 / 8443 / 2096 / 2087"),
         ("Plain ports", "80 / 8080 / 8880"),
@@ -2069,6 +2173,8 @@ def show_xray(state, acct, created=False):
     _print_links(links_for(state, acct))
     print(_dim("\n  WS links also answer on the other TLS/plain ports "
                "above — change only the port."))
+    if spec["grpc_service"]:
+        print(_dim("  gRPC links are port-specific (443/80/2053); port 80 has no TLS."))
     if proto == "shadowsocks":
         print(_dim("  WS links need a client that speaks Shadowsocks over "
                    "WebSocket; 8388 works everywhere."))
@@ -2109,8 +2215,7 @@ def show_ssh(state, acct, password=None, created=False):
                "pipelined. For example:"))
     print(f"  GET / HTTP/1.1[crlf]Host: {domain}[crlf]"
           "Upgrade: websocket[crlf][crlf]")
-    print(_dim("  Reserved first paths: /vmess /vless /trojan /ss "
-               "/ssh-ws /ovpn-ws."))
+    print(_dim("  Reserved first paths: /vmess /vless /trojan /ss /ssh-ws /ovpn-ws. On 80/443, a first line exactly PRI * HTTP/2.0 goes to gRPC, not SSH."))
     print(_dim("  SSH traffic only; OpenVPN/SOCKS5 excluded."))
     url = download_url(state)
     if url:
@@ -2171,7 +2276,7 @@ def show_dnstt(state, acct, password=None, created=False):
     """Screenshot-ready DNSTT card for an ordinary SSH account.
 
     There is no separate DNSTT account list: dnstt-server lands on
-    Dropbear, so the same SSH username, password, expiry and session
+    OpenSSH, so the same SSH username, password, expiry and session
     limit apply here, on payload/WS and on OpenVPN.
     """
     width = _term_width()
@@ -2186,7 +2291,7 @@ def show_dnstt(state, acct, password=None, created=False):
         (None, None),
         ("Transport", "DNSTT · DNS TXT · UDP 53"),
         ("DNS resolver", "carrier DNS, or a public resolver"),
-        ("Upstream", "Dropbear 127.0.0.1:143"),
+        ("Upstream", "OpenSSH 127.0.0.1:2223"),
         ("Account", "SSH — same login works on SSH/OpenVPN"),
         (None, None),
         ("Session limit", str(acct["ip_limit"]) if acct.get("ip_limit")
@@ -2913,6 +3018,9 @@ def xray_ip_violation_ips(events, limit):
     return {ip for network in found for _when, ip in by_network[network]}
 
 
+_DROPBEAR_LOG_CACHE = {}
+
+
 def _dropbear_session_users(log_path=None):
     """{pid: username} from Dropbear auth log lines.
 
@@ -2922,6 +3030,16 @@ def _dropbear_session_users(log_path=None):
     tail is read, falling back to the journal when there is no auth log.
     """
     log_path = AUTH_LOG if log_path is None else log_path
+    # watch-sessions calls this every second; re-reading and re-regexing
+    # up to 2 MB each tick is a CPU burst on a 1-vCPU box during a
+    # speedtest. Unchanged log, unchanged answer.
+    try:
+        st = os.stat(log_path)
+        key = (log_path, st.st_ino, st.st_size, st.st_mtime_ns)
+    except OSError:
+        key = None
+    if key is not None and _DROPBEAR_LOG_CACHE.get("key") == key:
+        return dict(_DROPBEAR_LOG_CACHE["users"])
     text = ""
     try:
         with open(log_path, "rb") as fh:
@@ -2946,6 +3064,9 @@ def _dropbear_session_users(log_path=None):
         m = re.search(r"dropbear\[(\d+)\]: Exit", line)
         if m:
             users.pop(int(m.group(1)), None)
+    if key is not None:
+        _DROPBEAR_LOG_CACHE.clear()
+        _DROPBEAR_LOG_CACHE.update(key=key, users=dict(users))
     return users
 
 
@@ -2953,7 +3074,11 @@ def ssh_sessions(proc_root="/proc"):
     """{username: [(pid, start_ticks, comm)]} for tunnel session processes.
 
     OpenSSH children drop to the tunnel user after auth, so ownership
-    identifies them. Dropbear forwarding children stay root, so they are
+    identifies them: comm "sshd" up to 9.6 (Ubuntu 22.04/24.04) and
+    "sshd-session" from 9.8 (26.04 ships 10.2, whose sshd-auth exits
+    once auth completes, so it is never a session; 12 chars, so the
+    kernel's 15-char comm limit does not truncate it). Dropbear
+    forwarding children stay root, so they are
     matched to accounts through Dropbear's auth log instead; the listener
     never authenticates, so it is never counted.
     """
@@ -2967,7 +3092,7 @@ def ssh_sessions(proc_root="/proc"):
         try:
             with open(f"{proc_root}/{pid}/comm", encoding="utf-8") as fh:
                 comm = fh.read().strip()
-            if comm not in ("sshd", "dropbear"):
+            if comm not in ("sshd", "sshd-session", "dropbear"):
                 continue
             uid = None
             with open(f"{proc_root}/{pid}/status", encoding="utf-8") as fh:
@@ -2999,6 +3124,22 @@ def ssh_sessions(proc_root="/proc"):
     return sessions
 
 
+def _openssh_sessions(sessions=None):
+    """Only the OpenSSH sessions out of ssh_sessions().
+
+    DNSTT lands on OpenSSH 127.0.0.1:2223, so a Dropbear session can
+    never be a DNSTT one and must not appear in a DNSTT screen. This
+    is display filtering only: quota, session limits and kick still
+    judge every SSH session the shared login holds. Public OpenSSH
+    on 22/2222 is the same daemon and stays in -- the screens say so
+    rather than pretending the route is separated.
+    """
+    sessions = ssh_sessions() if sessions is None else sessions
+    return {name: mine for name, mine in (
+        (name, tuple(s for s in mine if s[2] in OPENSSH_COMMS))
+        for name, mine in sessions.items()) if mine}
+
+
 def _terminate(pid):
     if TEST_MODE or pid <= 1:
         return
@@ -3013,7 +3154,8 @@ def _terminate(pid):
 # cannot name the account. The kernel can: each authenticated session
 # process owns exactly one client-facing TCP socket (Dropbear 109/143,
 # OpenSSH 22/2222/2223), and tcp_info reports bytes sent/received on it.
-# Payload, WS, SSH-SSL and DNSTT all land on Dropbear 143, so they are
+# Payload, WS and SSH-SSL land on Dropbear 143 and DNSTT on OpenSSH
+# 2223, so they are
 # counted too (SSH bytes, not DNS/TLS overhead). Forwarded destination
 # sockets are deliberately ignored, or every byte would count twice.
 # OpenVPN and SOCKS5 share the login but not an SSH socket, so they are
@@ -3024,7 +3166,8 @@ def _terminate(pid):
 # are gone). Bytes moved in the final fraction of a second before a
 # socket closes, and its first second, can be missed; that is the
 # honest price of polling, and it can never double-count.
-SSH_INBOUND_PORTS = {"dropbear": {109, 143}, "sshd": {22, 2222, 2223}}
+SSH_INBOUND_PORTS = {"dropbear": {109, 143}, "sshd": {22, 2222, 2223},
+                     "sshd-session": {22, 2222, 2223}}
 
 
 def parse_ssh_socket_counters(text, sessions):
@@ -3443,7 +3586,12 @@ def socks_excess_ips(state, seen):
     return excess - allowed
 
 
+_SOCKS_FW_SYNCED = []
+
+
 def _sync_socks_firewall(ips):
+    if _SOCKS_FW_SYNCED and _SOCKS_FW_SYNCED[0] == set(ips):
+        return []  # no iptables subprocesses every 5 s for no change
     chain = "VPS-SOCKS-LIMIT"
     def run(*args):
         return subprocess.run(["iptables", *args], capture_output=True,
@@ -3454,10 +3602,12 @@ def _sync_socks_firewall(ips):
     current = set(re.findall(r"-s (\d+\.\d+\.\d+\.\d+)/32",
                              run("-S", chain).stdout))
     if current == set(ips):
+        _SOCKS_FW_SYNCED[:] = [set(ips)]
         return []
     run("-F", chain)
     for ip in sorted(ips):
         run("-A", chain, "-s", f"{ip}/32", "-j", "DROP")
+    _SOCKS_FW_SYNCED[:] = [set(ips)]
     return [f"socks5: excess source IPs dropped on 1080: "
             f"{', '.join(sorted(ips)) or 'none'}"]
 
@@ -3712,8 +3862,12 @@ def account_login(state, kind, acct, sessions=None, devices=None,
     Xray IP limit still judges simultaneous activity, while this shows
     every address with an open connection, stale CGNAT pools included.
     `online` is None only when the daemon that would know is silent.
+    Kind "dnstt" is a display context, not an account kind: the same
+    SSH account, but only its OpenSSH sessions (never Dropbear or
+    OpenVPN), because those are the only ones DNSTT could have made.
     """
-    kind = normalize_kind(kind)
+    dnstt_context = (kind or "").strip().lower() == "dnstt"
+    kind = "ssh" if dnstt_context else normalize_kind(kind)
     info = {"online": False, "ips": [], "networks": {}, "sessions": 0,
             "routes": [], "devices": None, "openvpn": [],
             "last_activity": None, "note": None}
@@ -3729,18 +3883,23 @@ def account_login(state, kind, acct, sessions=None, devices=None,
             info["note"] = "Hysteria reports devices, not IPs"
         return info
     if kind == "ssh":
-        mine = (ssh_sessions() if sessions is None else sessions).get(
-            acct["name"], ())
+        sessions = ssh_sessions() if sessions is None else sessions
+        if dnstt_context:
+            sessions = _openssh_sessions(sessions)
+        mine = sessions.get(acct["name"], ())
         info["sessions"] = len(mine)
-        info["routes"] = sorted({c for _p, _s, c in mine})
-        clients = openvpn_clients_detailed() if ovpn is None else ovpn
+        info["routes"] = (["OpenSSH"] if dnstt_context and mine
+                          else sorted({c for _p, _s, c in mine}))
+        clients = ([] if dnstt_context
+                   else openvpn_clients_detailed() if ovpn is None else ovpn)
         info["openvpn"] = [c for c in clients if c.get("user") == acct["name"]]
         info["online"] = bool(mine or info["openvpn"])
         stamps = [c["connected"] for c in info["openvpn"] if c.get("connected")]
         if stamps:
             info["last_activity"] = datetime.datetime.fromtimestamp(
                 max(stamps)).strftime("%Y-%m-%d %H:%M:%S")
-        info["note"] = ("SSH, DNSTT and OpenVPN share this login; proxied "
+        info["note"] = (DNSTT_SHARED_NOTE if dnstt_context else
+                        "SSH, DNSTT and OpenVPN share this login; proxied "
                         "SSH routes land from loopback, so sessions are "
                         "shown, not client IPs")
         return info
@@ -3766,7 +3925,12 @@ def account_login(state, kind, acct, sessions=None, devices=None,
 
 
 def online(state, kind=None):
-    log_seen = parse_access_log(read_access_log_tail())
+    # Kind "dnstt" is the DNSTT screens' view: OpenSSH sessions only,
+    # no Xray, Hysteria, Dropbear or OpenVPN. The caller prints
+    # DNSTT_SHARED_NOTE, so public 22/2222 is never passed off as
+    # proven DNSTT traffic.
+    log_seen = ({} if kind == "dnstt"
+                else parse_access_log(read_access_log_tail()))
     found = False
     many_ips = False
     for acct in state["xray"]:
@@ -3793,12 +3957,16 @@ def online(state, kind=None):
                         found = True
                         print(f"{'hysteria':<12} {acct['name']}  "
                               f"{devices[acct['name']]} device(s)")
-    sessions = ssh_sessions() if kind in (None, "ssh") else {}
-    for acct in state["ssh"] if kind in (None, "ssh") else ():
+    sessions = (ssh_sessions() if kind in (None, "ssh", "dnstt")
+                else {})
+    if kind == "dnstt":
+        sessions = _openssh_sessions(sessions)
+    for acct in state["ssh"] if kind in (None, "ssh", "dnstt") else ():
         mine = sessions.get(acct["name"], ())
         if mine:
             found = True
-            kinds = ", ".join(sorted({c for _p, _s, c in mine}))
+            kinds = ("OpenSSH" if kind == "dnstt"
+                     else ", ".join(sorted({c for _p, _s, c in mine})))
             print(f"{'ssh':<12} {acct['name']}  {len(mine)} session(s) "
                   f"({kinds})")
     for log, name, address in (openvpn_clients()
@@ -3808,7 +3976,8 @@ def online(state, kind=None):
     if many_ips:
         print(CGNAT_NOTE + ".")
     if not found:
-        print("nobody online (Xray IPs come from its stats API, falling "
+        print("nobody online" if kind == "dnstt" else
+              "nobody online (Xray IPs come from its stats API, falling "
               "back to the last 10 minutes of the access log; Hysteria "
               "reports devices, not IPs)")
 
@@ -4394,11 +4563,15 @@ def restore(path):
                      0o644)
     if info.get("domain") or dnstt_keys:
         if info.get("enabled"):
-            atomic_write(DNSTT_ENV, f"DNSTT_DOMAIN={info['domain']}\n",
-                         0o644)
+            # The saved MTU too, and a restart rather than enable
+            # --now: a unit already running the old domain or MTU
+            # would otherwise keep them until the next reboot.
+            _write_dnstt_env(info["domain"], dnstt_mtu(state))
             _write_udp53(info["domain"], required=False)
             if not TEST_MODE and unit_exists(DNSTT_UNIT):
-                system_run(["systemctl", "enable", "--now", DNSTT_UNIT],
+                system_run(["systemctl", "enable", DNSTT_UNIT],
+                           check=False)
+                system_run(["systemctl", "restart", DNSTT_UNIT],
                            check=False)
         else:
             try:
@@ -5052,13 +5225,14 @@ PORT_TABLE = [
     ("tcp", "22/2222/2223", "OpenSSH"), ("tcp", "109/143", "Dropbear"),
     ("tcp", "445/777", "SSH over SSL (stunnel)"),
     ("tcp", "443/8443/2096/2087",
-     "HAProxy TLS: reserved WS paths, any other payload to SSH"),
-    ("tcp", "80/8080/8880", "HAProxy HTTP, same, plus ACME/downloads"),
+     "HAProxy TLS: WS/payload to SSH; gRPC on 443 only"),
+    ("tcp", "80/8080/8880", "HAProxy HTTP: WS/payload/ACME; gRPC on 80 only"),
     ("tcp", "2053", "nginx gRPC TLS: vmess-grpc vless-grpc trojan-grpc"),
     ("tcp", "1080", "SOCKS5 (dante), SSH username/password"),
     ("tcp+udp", "1194", "OpenVPN"), ("tcp+udp", "8388", "Shadowsocks direct"),
     ("tcp", "127.0.0.1:7100/7200/7300", "udpgw gateway, TCP (through the tunnel)"),
     ("tcp", "127.0.0.1:10001-10007", "Xray WS and gRPC inbounds (loopback)"),
+    ("tcp", "127.0.0.1:10008", "nginx gRPC behind HAProxy (loopback)"),
     ("tcp", "127.0.0.1:10012/10015", "OpenVPN-WS and SSH-WS proxies (loopback)"),
     ("tcp", "127.0.0.1:10016", "any-payload SSH injector proxy (loopback)"),
     ("tcp", "127.0.0.1:10080", "nginx default site (loopback)"),
@@ -5066,7 +5240,7 @@ PORT_TABLE = [
     ("udp", "53", "UDP 53 multiplexer: Hysteria, plus DNSTT TXT if set up"),
     ("udp", "443", "Hysteria2 direct (QUIC)"),
     ("udp", "20000-30000", "Hysteria2 port hopping (iptables redirect)"),
-    ("udp", "127.0.0.1:10053", "DNSTT server, upstream Dropbear 143 (loopback)"),
+    ("udp", "127.0.0.1:10053", "DNSTT server, upstream OpenSSH 2223 (loopback)"),
     ("tcp", "127.0.0.1:10014", "Hysteria stats API (loopback only)"),
     ("tcp", str(WEB_PANEL_PORT), "Web panel (HTTPS, owner password)"),
 ]
@@ -6268,11 +6442,289 @@ def _tc_clear(iface):
     system_run(["tc", "qdisc", "del", "dev", iface, "ingress"], check=False)
 
 
+# Default-like egress qdiscs fq pacing may replace. Anything else --
+# HTB, CAKE, TBF, mqprio, a provider's or operator's own tree -- is
+# left exactly as found.
+_FQ_REPLACEABLE = ("fq", "fq_codel", "pfifo_fast", "pfifo", "codel", "sfq")
+
+
+def _qdisc_rows(show):
+    """(kind, handle, root, parent) rows from `tc qdisc show` text."""
+    rows = []
+    for line in (show or "").splitlines():
+        fields = line.split()
+        if len(fields) < 4 or fields[0] != "qdisc":
+            continue
+        rows.append({
+            "kind": fields[1], "handle": fields[2],
+            "root": fields[3] == "root",
+            "parent": fields[4] if fields[3] == "parent"
+                      and len(fields) > 4 else None})
+    return rows
+
+
+def fq_qdisc_plan(iface, show):
+    """Next tc commands toward fq pacing, from `tc qdisc show` text.
+
+    [] means fq is already in place, None means the tree is custom and
+    must be left alone. fq is the qdisc BBR pacing is designed for:
+    net.core.default_qdisc=fq never reached the live interface (the
+    device exists before the sysctl file is applied, so it kept the
+    kernel's mq + fq_codel), which is why this runs at boot instead.
+    A multiqueue device keeps its mq root and gets fq on each queue --
+    never one fq root serializing every queue behind one lock. The
+    kernel-created mq has handle 0 and children tc cannot modify
+    directly, so that state plans only recreating the root with an
+    explicit handle; the caller re-reads the real parents and plans
+    again. Ingress/clsact are not egress and are never touched here.
+    """
+    rows = [r for r in _qdisc_rows(show)
+            if r["kind"] not in ("ingress", "clsact")]
+    roots = [r for r in rows if r["root"]]
+    if len(roots) != 1:
+        return None
+    root = roots[0]
+    if root["kind"] == "mq":
+        leaves = [r for r in rows if not r["root"]]
+        if not leaves or any(r["kind"] not in _FQ_REPLACEABLE
+                             or not r["parent"] for r in leaves):
+            return None
+        if all(r["kind"] == "fq" for r in leaves):
+            return []
+        if root["handle"] == "0:" or any(r["parent"].startswith(":")
+                                         for r in leaves):
+            return [["tc", "qdisc", "replace", "dev", iface, "root",
+                     "handle", "1:", "mq"]]
+        return [["tc", "qdisc", "replace", "dev", iface, "parent",
+                 r["parent"], "fq", "pacing"]
+                for r in leaves if r["kind"] != "fq"]
+    if root["kind"] == "fq" and len(rows) == 1:
+        return []
+    if root["kind"] in _FQ_REPLACEABLE and len(rows) == 1:
+        return [["tc", "qdisc", "replace", "dev", iface, "root",
+                 "fq", "pacing"]]
+    return None
+
+
+def _fq_codel_fallback(iface):
+    """Best effort: put fq_codel back after a failed fq change, so a
+    half-converted tree never stays half-converted."""
+    try:
+        result = subprocess.run(["tc", "qdisc", "show", "dev", iface],
+                                capture_output=True, text=True, timeout=10)
+        rows = [r for r in _qdisc_rows(result.stdout)
+                if r["kind"] not in ("ingress", "clsact")]
+        roots = [r for r in rows if r["root"]]
+        if len(roots) != 1:
+            return
+        root = roots[0]
+        commands = []
+        if root["kind"] == "mq" and root["handle"] != "0:":
+            commands = [["tc", "qdisc", "replace", "dev", iface,
+                         "parent", r["parent"], "fq_codel"]
+                        for r in rows if not r["root"] and r["parent"]
+                        and not r["parent"].startswith(":")]
+        elif root["kind"] in _FQ_REPLACEABLE and len(rows) == 1:
+            commands = [["tc", "qdisc", "replace", "dev", iface,
+                         "root", "fq_codel"]]
+        for command in commands:
+            subprocess.run(command, capture_output=True, text=True,
+                           timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def apply_fq_pacing(iface):
+    """fq pacing on the default interface, best effort and never fatal.
+
+    Pacing is an optimization, not a service: a kernel without sch_fq
+    or a tc that refuses must not fail the boot unit or the install,
+    so tc's own error goes to stderr (the journal), fq_codel is put
+    back, and the caller carries on. A stored HTB speed limit is the
+    opposite -- the operator asked for it, so its failure stays loud.
+    Recreating a qdisc drops what was queued in it at that instant;
+    TCP retransmits and UDP loses a brief burst, which is why this
+    runs at boot/install and on clearing a limit, never on a timer.
+    """
+    try:
+        for _ in range(4):
+            result = subprocess.run(
+                ["tc", "qdisc", "show", "dev", iface],
+                capture_output=True, text=True, timeout=10)
+            if result.returncode:
+                return False
+            plan = fq_qdisc_plan(iface, result.stdout)
+            if not plan:
+                return True        # already fq, or a custom tree
+            for command in plan:
+                done = subprocess.run(command, capture_output=True,
+                                      text=True, timeout=10)
+                if done.returncode:
+                    if done.stderr.strip():
+                        print(done.stderr.strip(), file=sys.stderr)
+                    _fq_codel_fallback(iface)
+                    return False
+        return False
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+# Route fields `ip route show` can print that initcwnd may replay
+# exactly. Anything else -- multipath, nexthops, encap, nhid, a
+# source-specific or linkdown route, a field a newer iproute2 invents
+# -- is custom routing and is left alone, never reconstructed from a
+# guess. Text, not `ip -j`, on purpose: the JSON drops the `lock` on
+# mtu/rtt/cwnd, so it cannot preserve a route exactly.
+_ROUTE_SIMPLE = ("dev", "proto", "scope", "src", "metric", "tos",
+                 "pref", "congctl", "features", "realm", "hoplimit",
+                 "advmss", "reordering", "window", "initrwnd",
+                 "quickack", "fastopen_no_cookie", "ttl-propagate")
+_ROUTE_LOCKABLE = ("mtu", "rtt", "rttvar", "ssthresh", "cwnd")
+
+
+def initcwnd_command(family, show):
+    """The `ip route change` that adds initcwnd 20, or None.
+
+    Linux starts a TCP connection with 10 segments in flight; 20
+    measured about one round trip saved on every new connection the
+    server sends on (150 ms / 50 Mbit/s: 64 KiB 666 to 513 ms, 1 MiB
+    1293 to 1140, the same fixed saving at 16 MiB) and nothing
+    steady-state. That is Xray download starts and TLS first flights,
+    barely SSH, and never idle ping. 32 bought only ~50 ms more for a
+    bigger first flight into an unknown carrier buffer, and initrwnd
+    measured no effect at all, so neither is here. There is no sysctl:
+    it is a route attribute, and `ip route change` replaces the whole
+    route, so the existing one is replayed field for field -- gateway,
+    dev, proto, metric, src, onlink, mtu lock, RA expiry and the rest
+    -- from what `ip route show default table main` printed. Two
+    printed forms iproute2 will not read back are normalised and only
+    those: `expires 1699sec` to `1699`, and the `lock` it prints on
+    rto_min but sets itself (both proved in a netns against the real
+    iproute2). None -- no command -- for no default, more than one
+    default in main, multipath or any field not known exactly, and
+    for a route that already carries an initcwnd: 20 is done, and
+    another value is the operator's own choice, not ours to override.
+    Main table only; policy routing in other tables is not touched.
+    """
+    lines = [line.strip() for line in (show or "").splitlines()
+             if line.strip()]
+    if len(lines) != 1:
+        return None
+    tokens = lines[0].split()
+    if not tokens or tokens[0] != "default":
+        return None
+    out, seen, index = ["default", "table", "main"], set(), 1
+    while index < len(tokens):
+        key = tokens[index]
+        if key in seen or key == "initcwnd":
+            return None
+        seen.add(key)
+        index += 1
+        if key == "onlink":
+            out.append(key)
+            continue
+        if index >= len(tokens):
+            return None
+        value = tokens[index]
+        if key == "table":
+            if value != "main":
+                return None
+            index += 1            # already written above
+        elif key == "via":
+            out.append(key)
+            if value in ("inet", "inet6"):
+                out.append(value)
+                index += 1
+                if index >= len(tokens):
+                    return None
+                value = tokens[index]
+            out.append(value)
+            index += 1
+        elif key in _ROUTE_LOCKABLE or key == "rto_min":
+            out.append(key)
+            if value == "lock":
+                if key != "rto_min":
+                    out.append(value)
+                index += 1
+                if index >= len(tokens):
+                    return None
+                value = tokens[index]
+            out.append(value)
+            index += 1
+        elif key == "expires":
+            if not value.removesuffix("sec").isdigit():
+                return None
+            out += [key, value.removesuffix("sec")]
+            index += 1
+        elif key in _ROUTE_SIMPLE:
+            out += [key, value]
+            index += 1
+        else:
+            return None
+    if "dev" not in seen:
+        return None
+    return (["ip", family, "route", "change"] + out
+            + ["initcwnd", "20"])
+
+
+def apply_initcwnd(report=True):
+    """initcwnd 20 on the one main-table default per family, best
+    effort and never fatal, like fq pacing: an optimization must not
+    fail a boot, an install or the enforce timer, and a route that is
+    absent, custom or already set is simply left as found. The boot
+    unit (limit-speed apply) is the first attempt; enforce repeats
+    the check, which is what covers a DHCP or RA route that appears
+    after network-online, and a renewal that replaces the route and
+    drops the attribute -- already-20 is a read and no write, so the
+    repeat churns nothing, and its failures stay quiet there instead
+    of filling the journal every 15 seconds. Runtime only, on
+    purpose: nothing is written to netplan or networkd, so uninstall
+    and rollback remove the units that reapply it and the attribute
+    itself goes at the next reboot or renewal; taking it off a live
+    route during an uninstall would be a route change for a harmless
+    20. Independent of tc, so a stored HTB speed limit keeps it too.
+    """
+    if TEST_MODE or not shutil.which("ip"):
+        return False
+    done = True
+    for family in ("-4", "-6"):
+        try:
+            result = subprocess.run(
+                ["ip", family, "route", "show", "default", "table",
+                 "main"], capture_output=True, text=True, timeout=10)
+            if result.returncode:
+                continue          # no such family on this box
+            command = initcwnd_command(family, result.stdout)
+            if not command:
+                continue
+            changed = subprocess.run(command, capture_output=True,
+                                     text=True, timeout=10)
+            if changed.returncode:
+                done = False
+                if report and changed.stderr.strip():
+                    print(changed.stderr.strip(), file=sys.stderr)
+        except (OSError, subprocess.SubprocessError):
+            done = False
+    return done
+
+
 def apply_speed_limit(state):
     """Apply the stored limit. No limit stored is success, not an error:
-    the boot unit calls this on every start."""
+    the boot unit calls this on every start, and with no limit it puts
+    fq pacing on the default interface instead (best effort, custom
+    trees left alone -- see apply_fq_pacing). A stored limit wins:
+    HTB with its fq_codel leaf is exactly what it always was.
+    initcwnd 20 goes on first either way -- a route attribute and a
+    qdisc are independent, and it is best effort, so it can fail
+    neither the boot nor a stored limit's loud failure below."""
+    if not TEST_MODE:
+        apply_initcwnd()
     mbps = state.get("speed_limit_mbps") or 0
     if not mbps:
+        if not TEST_MODE:
+            iface = default_interface()
+            if iface and shutil.which("tc"):
+                apply_fq_pacing(iface)
         print("no speed limit set")
         return 0
     if TEST_MODE:
@@ -6294,7 +6746,12 @@ def ensure_speed_limit(state):
     (rebuilding HTB every minute would reset queues under real traffic).
     Persistence across reboots is the boot unit calling limit-speed apply,
     with the rate itself kept in the state file."""
-    if TEST_MODE or not state.get("speed_limit_mbps"):
+    if TEST_MODE:
+        return
+    # A late DHCP/RA route, or a renewal that replaced one, gets its
+    # initcwnd back here; already set is a read and no write.
+    apply_initcwnd(report=False)
+    if not state.get("speed_limit_mbps"):
         return
     iface = default_interface()
     if not iface or not shutil.which("tc"):
@@ -6324,8 +6781,13 @@ def limit_speed(state, action, mbps=None):
     if action == "clear":
         state["speed_limit_mbps"] = 0
         save_state(state)
-        if not TEST_MODE and default_interface():
-            _tc_clear(default_interface())
+        if not TEST_MODE:
+            iface = default_interface()
+            if iface:
+                _tc_clear(iface)
+                # Back to fq pacing, not whatever the kernel recreates.
+                if shutil.which("tc"):
+                    apply_fq_pacing(iface)
         print("speed limit cleared")
         return 0
     if action != "set":
@@ -7444,12 +7906,13 @@ def update_menu(state):
         _terminal_release(state, status, chosen[1], chosen[2])
 
 
-# --- DNSTT (DNS tunnel to Dropbear) and the UDP 53 multiplexer ------------------
+# --- DNSTT (DNS tunnel to OpenSSH) and the UDP 53 multiplexer ------------------
 #
 # UDP 53 belongs to the multiplexer, not to any one tunnel: non-DNS
 # traffic goes to Hysteria on 127.0.0.1:443, and TXT queries under the
 # delegated DNSTT zone go to dnstt-server on 127.0.0.1:10053, whose
-# upstream is Dropbear on 127.0.0.1:143. So DNSTT can be set up and taken away
+# upstream is OpenSSH on 127.0.0.1:2223 (root denied on that loopback
+# route; SSH-WS stays on Dropbear). So DNSTT can be set up and taken away
 # without touching Hysteria on 53, and iodine SlowDNS cannot share the
 # port with either of them. DNSTT is slow and needs real NS delegation;
 # nothing here can create those records at the registrar.
@@ -7521,6 +7984,69 @@ def _write_udp53(zone, required=True):
     return config
 
 
+def _dnstt_mtu_value(value):
+    """One of DNSTT_MTUS for an int or digit text, else None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str) and value.strip().isdigit():
+        value = int(value.strip())
+    # int exactly: 512.0 equals 512 in a tuple, and is not a choice
+    # any panel or the CLI can have saved.
+    return value if type(value) is int and value in DNSTT_MTUS else None
+
+
+def dnstt_mtu(state):
+    """The saved MTU; missing or invalid is the 1231 default.
+
+    An explicit valid value is kept exactly (see the migration
+    note at DNSTT_MTUS).
+
+    state["dnstt"]["mtu"] is additive, so the state version stays:
+    older code reads the keys it knows and ignores this one, and a
+    backup from before the selector simply has no mtu to restore.
+    """
+    info = state.get("dnstt") if isinstance(state, dict) else None
+    value = _dnstt_mtu_value(info.get("mtu")) \
+        if isinstance(info, dict) else None
+    return DNSTT_DEFAULT_MTU if value is None else value
+
+
+def _write_dnstt_env(domain, mtu):
+    """The unit's whole env file, MTU always explicit."""
+    atomic_write(DNSTT_ENV, f"DNSTT_DOMAIN={domain}\n"
+                            f"DNSTT_MTU={mtu}\n", 0o644)
+
+
+def sync_dnstt_env(state):
+    """Rewrite an existing dnstt.env from state; True when written.
+
+    The installer runs this on every rerun before the unit starts, so
+    an env file from before the selector (domain only) gains the
+    saved MTU and an invalid stored value becomes 1231. An absent
+    env file is DNSTT switched off and stays absent -- enable and
+    disable keep their exact meaning. The unit also carries
+    Environment=DNSTT_MTU=1231 under the file, so even a domain-only
+    env can never expand to an empty -mtu.
+    """
+    if not os.path.isfile(DNSTT_ENV):
+        return False
+    info = state.get("dnstt") if isinstance(state, dict) else None
+    domain = info.get("domain") if isinstance(info, dict) else None
+    if not (isinstance(domain, str) and DOMAIN_RE.match(domain)):
+        domain = None
+        try:
+            with open(DNSTT_ENV, encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("DNSTT_DOMAIN="):
+                        domain = line.split("=", 1)[1].strip().strip('"')
+        except OSError:
+            return False
+        if not (domain and DOMAIN_RE.match(domain)):
+            return False   # nothing honest to write; leave it alone
+    _write_dnstt_env(domain, dnstt_mtu(state))
+    return True
+
+
 def _dnstt_pubkey():
     try:
         with open(f"{DNSTT_DIR}/server.pub", encoding="utf-8") as fh:
@@ -7537,7 +8063,7 @@ def _print_dnstt_records(ns, tns, ip, pubkey):
           f"{ns})")
     print(f"DNSTT domain: {ns}")
     print(f"public key:   {pubkey or 'missing'}")
-    print("upstream:     Dropbear on 127.0.0.1:143")
+    print("upstream:     OpenSSH on 127.0.0.1:2223")
     print("client: run dnstt-client against a DNS resolver on UDP 53 "
           "with this domain and public key, listening locally (say "
           "127.0.0.1:1080), then SSH to that local port with an ordinary "
@@ -7565,10 +8091,12 @@ def _dnstt_names(state, ns=None, tns=None):
     return ns, tns
 
 
-def dnstt(state, action, ns=None, tns=None):
+def dnstt(state, action, ns=None, tns=None, mtu=None):
     action = (action or "status").strip().lower()
     if action == "show":
         action = "status"
+    if mtu is not None and action != "mtu":
+        die("only dnstt mtu takes an MTU value")
     info = state.setdefault("dnstt", {})
     if action == "status":
         if info.get("enabled"):
@@ -7583,6 +8111,7 @@ def dnstt(state, action, ns=None, tns=None):
         for unit in (DNSTT_UNIT, UDP53_UNIT, HYSTERIA_UNIT):
             print(f"{unit}: {_unit_state(unit)}")
         print(f"multiplexer zone: {_udp53_existing().get('zone') or '(none)'}")
+        print(f"DNSTT MTU: {dnstt_mtu(state)}")
         if info.get("domain"):
             ip = _mux_ipv4()
             _print_dnstt_records(info["domain"], info.get("tns", ""),
@@ -7591,6 +8120,36 @@ def dnstt(state, action, ns=None, tns=None):
         elif _dnstt_pubkey():
             print(f"public key: {_dnstt_pubkey()}")
         return
+    if action == "mtu":
+        wanted = _dnstt_mtu_value(mtu)
+        if wanted is None:
+            die("DNSTT MTU must be 1231, 1232, 1024 or 512")
+        if wanted == dnstt_mtu(state):
+            sync_dnstt_env(state)   # an old env gains the explicit MTU
+            print(f"DNSTT MTU is already {wanted}; nothing restarted")
+            return wanted
+        enabled = bool(info.get("enabled") and info.get("domain"))
+        if enabled and not TEST_MODE and not unit_exists(DNSTT_UNIT):
+            die(f"unit {DNSTT_UNIT} is not installed; rerun the installer")
+        info["mtu"] = wanted
+        save_state(state)
+        if not enabled:
+            sync_dnstt_env(state)
+            print(f"DNSTT MTU set to {wanted}; it applies when DNSTT "
+                  "is set up")
+            return wanted
+        _write_dnstt_env(info["domain"], wanted)
+        # DNSTT only: the multiplexer zone and Hysteria are untouched,
+        # and dnstt-server reads -mtu at start, so this one restart
+        # is the whole apply. Live DNSTT sessions drop, as on Restart.
+        system_run(["systemctl", "restart", DNSTT_UNIT])
+        if not TEST_MODE:
+            time.sleep(1)
+            if not _unit_active(DNSTT_UNIT):
+                die(f"{DNSTT_UNIT} is not active after restart; "
+                    f"see: journalctl -u {DNSTT_UNIT}")
+        print(f"DNSTT MTU set to {wanted}; DNSTT restarted")
+        return wanted
     if action == "disable":
         if TEST_MODE or unit_exists(DNSTT_UNIT):
             system_run(["systemctl", "disable", "--now", DNSTT_UNIT],
@@ -7614,6 +8173,8 @@ def dnstt(state, action, ns=None, tns=None):
     if action == "restart":
         if not info.get("enabled"):
             die("DNSTT is not enabled; set it up first")
+        if info.get("domain"):
+            _write_dnstt_env(info["domain"], dnstt_mtu(state))
         if not TEST_MODE:
             for unit in (DNSTT_UNIT, UDP53_UNIT):
                 if not unit_exists(unit):
@@ -7628,7 +8189,7 @@ def dnstt(state, action, ns=None, tns=None):
         print("DNSTT and the UDP 53 multiplexer restarted")
         return
     if action != "setup":
-        die("dnstt takes setup, status, restart or disable")
+        die("dnstt takes setup, status, mtu, restart or disable")
     ns, tns = _dnstt_names(state, ns, tns)
     ip = _mux_ipv4()
     if not ip or ip == "0.0.0.0":
@@ -7676,12 +8237,20 @@ def dnstt(state, action, ns=None, tns=None):
               "multiplexer, so vps-autoscript-slowdns is being disabled")
         system_run(["systemctl", "disable", "--now",
                     "vps-autoscript-slowdns"], check=False)
-    atomic_write(DNSTT_ENV, f"DNSTT_DOMAIN={ns}\n", 0o644)
-    state["dnstt"] = {"domain": ns, "tns": tns, "enabled": True}
+    # The chosen MTU survives setup and reconfigure: replacing the
+    # whole dnstt dict must not quietly put a carrier that needed
+    # 512 back on the 1231 default. Restart, not enable --now,
+    # so a unit already
+    # running the old domain picks the new env up now.
+    mtu = dnstt_mtu(state)
+    _write_dnstt_env(ns, mtu)
+    state["dnstt"] = {"domain": ns, "tns": tns, "enabled": True,
+                      "mtu": mtu}
     save_state(state)
     _write_udp53(ns)
     if not TEST_MODE:
-        system_run(["systemctl", "enable", "--now", DNSTT_UNIT])
+        system_run(["systemctl", "enable", DNSTT_UNIT])
+        system_run(["systemctl", "restart", DNSTT_UNIT])
         _restart_present(UDP53_UNIT)
         time.sleep(1)
         for unit in (DNSTT_UNIT, UDP53_UNIT):
@@ -7689,7 +8258,7 @@ def dnstt(state, action, ns=None, tns=None):
                 die(f"{unit} is not active after DNSTT setup; "
                     f"see: journalctl -u {unit}")
     print(f"DNSTT up on 127.0.0.1:10053 behind the UDP 53 multiplexer, "
-          f"upstream Dropbear 127.0.0.1:143. It answers nothing until these "
+          f"upstream OpenSSH 127.0.0.1:2223. It answers nothing until these "
           f"records exist and have propagated:")
     _print_dnstt_records(ns, tns, ip, pubkey)
 
@@ -8477,6 +9046,20 @@ def _openvpn_menu(state):
              note="TCP/UDP 1194 · udpgw · SOCKS5")
 
 
+def _dnstt_mtu_selector(state):
+    """1231 / 1232 / 1024 / 512, the same order and words as every panel."""
+    current = dnstt_mtu(state)
+    print(_head("DNSTT MTU"))
+    print(f"DNSTT MTU: {current}")
+    print(_dim(DNSTT_MTU_NOTE))
+    entries = [(label, "● current" if mtu == current else "")
+               for mtu, label in DNSTT_MTU_OPTIONS]
+    print("\n".join(_menu_box("MTU", entries)))
+    index = _choose(entries)
+    if index is not None:
+        dnstt(state, "mtu", mtu=DNSTT_MTUS[index])
+
+
 def _dnstt_menu(state):
     """DNSTT's own menu. Accounts stay SSH accounts in state; this is
     the DNS-tunnel view of them, never a second account list."""
@@ -8495,20 +9078,8 @@ def _dnstt_menu(state):
                              _dnstt_pubkey())
 
     def check_login():
-        sessions = ssh_sessions()
-        found = False
-        for acct in state["ssh"]:
-            mine = sessions.get(acct["name"], ())
-            if mine:
-                found = True
-                kinds = ", ".join(sorted({c for _p, _s, c in mine}))
-                print(f"{'ssh':<12} {acct['name']}  {len(mine)} "
-                      f"session(s) ({kinds})")
-        if not found:
-            print("nobody online")
-        print(_dim("DNSTT lands on Dropbear, so these are the SSH "
-                   "sessions it shares; the route a session arrived "
-                   "by is not separated."))
+        online(state, "dnstt")
+        print(_dim(DNSTT_SHARED_NOTE + "."))
 
     def limits():
         name = _ask("username")
@@ -8537,7 +9108,7 @@ def _dnstt_menu(state):
             state, "ssh", _ask("username"), _ask_int("extra days", 30))),
         ("Delete account", "", lambda: delete(state, "ssh",
                                               _ask("username"))),
-        ("Check login", "SSH sessions", check_login),
+        ("Check login", "OpenSSH sessions", check_login),
         ("Member list", "SSH accounts",
          lambda: member_list(state, "ssh")),
         ("Show account", "DNSTT card", lambda: show_dnstt(
@@ -8555,6 +9126,8 @@ def _dnstt_menu(state):
          lambda: dnstt(state, "status")),
         ("DNS records", "A + NS to create", records),
         ("Setup / reconfigure", "keeps key", setup),
+        ("DNSTT MTU", "1231 default",
+         lambda: _dnstt_mtu_selector(state)),
         ("Restart DNSTT", "mux too", lambda: dnstt(state, "restart")),
         ("Disable DNSTT", "keeps Hysteria 53",
          lambda: dnstt(state, "disable")),
@@ -9264,6 +9837,9 @@ def build_parser():
     p.add_argument("--no-restart", action="store_true",
                    help="write hysteria.yaml without restarting the unit "
                         "(a missing unit is never an error)")
+    # The installer, on every rerun: an existing dnstt.env rewritten
+    # from state (saved MTU included), an absent one left absent.
+    sub.add_parser("render-dnstt-env")
     sub.add_parser("refresh-openvpn-clients")
     p = sub.add_parser("openvpn-client-connect")
     p.add_argument("file", nargs="?")
@@ -9281,7 +9857,9 @@ def build_parser():
                    help="password of your choice; omitted generates one "
                         "and prints it on the card, as add-ssh does")
     p = sub.add_parser("dnstt")
-    p.add_argument("action", choices=("setup", "status", "show", "restart", "disable"))
+    p.add_argument("action", choices=("setup", "status", "show", "mtu", "restart", "disable"))
+    p.add_argument("value", nargs="?",
+                   help="MTU for the mtu action: 1231 (default), 1232, 1024 or 512")
     p.add_argument("--ns", help="delegated domain (default t.<domain>)")
     p.add_argument("--tns", help="nameserver name (default tns.<domain>)")
     p = sub.add_parser("trial"); p.add_argument("kind")
@@ -9437,6 +10015,8 @@ def main(argv=None):
         restarted = render_hysteria(state, restart=not args.no_restart)
         print(f"{HYSTERIA_CONFIG} written"
               + (f", {HYSTERIA_UNIT} restarted" if restarted else ""))
+    elif command == "render-dnstt-env":
+        sync_dnstt_env(state)
     elif command == "refresh-openvpn-clients":
         for path in ensure_openvpn_client_files(state):
             print(path)
@@ -9454,7 +10034,8 @@ def main(argv=None):
         add_hysteria(state, args.name, args.days, args.quota_gb,
                      args.ip_limit, password=args.password)
     elif command == "dnstt":
-        dnstt(state, args.action, ns=args.ns, tns=args.tns)
+        dnstt(state, args.action, ns=args.ns, tns=args.tns,
+              mtu=args.value)
     elif command == "trial":
         trial(state, args.kind, args.days, args.quota_gb, args.ip_limit)
     elif command == "delete":
@@ -9474,7 +10055,8 @@ def main(argv=None):
     elif command == "openvpn-client-connect":
         return openvpn_client_connect(state)
     elif command == "online":
-        online(state, normalize_kind(args.kind) if args.kind else None)
+        online(state, "dnstt" if (args.kind or "").lower() == "dnstt"
+               else normalize_kind(args.kind) if args.kind else None)
     elif command == "check-limit":
         check_limit_report(state,
                            normalize_kind(args.kind) if args.kind else None)

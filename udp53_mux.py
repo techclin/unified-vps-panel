@@ -28,12 +28,22 @@ The listener binds only the configured ``listen_ip``.  It deliberately does
 not bind the wildcard address: on Ubuntu, systemd-resolved commonly owns
 127.0.0.53:53, while the public address can still be bound separately.
 
-Each (client address, backend) pair gets its own connected UDP socket to the
-backend.  That mapping is how replies find the correct client even when many
-clients use the same public port.  A consequence of ordinary UDP proxying is
-that a backend sees this process's local ephemeral socket, not the original
-client IP; preserving the client IP on the wire would require transparent
-proxying and special routing, which is outside this script's contract.
+Hysteria2 keeps one connected UDP socket per client address, because a QUIC
+connection needs a stable backend-side port and there are few of them.  DNSTT
+is the opposite shape: a recursive resolver uses a fresh source port per
+query (one phone was measured at about 655 queries a second, with about
+1,700 sockets live), and its session is named by a ClientID inside the query,
+not by address.  So DNSTT shares one connected socket, and replies find their
+client through a pending table: the DNS transaction ID is rewritten to one
+that is unique among pending queries, the original ID, client and question
+are remembered for a few seconds, and a reply is delivered only if its ID is
+still pending and its question matches.  Measured on a 1-vCPU VPS, that plus
+the C-speed validation below cut mux CPU per DNSTT exchange from 429 to
+243 microseconds and removed the loopback conntrack entry every query used
+to make.  A consequence of ordinary UDP proxying either way is that a
+backend sees this process's local ephemeral socket, not the original client
+IP; preserving the client IP on the wire would require transparent proxying
+and special routing, which is outside this script's contract.
 
 Only the Python 3 standard library is used.  The event loop is single
 threaded and bounded, which is intentional for a small 1-vCPU VPS.
@@ -60,6 +70,7 @@ import socket
 import struct
 import sys
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 
 
@@ -71,26 +82,37 @@ DNS_CLASS_IN = 1
 
 MAX_DATAGRAM = 65535
 MAX_MAPPINGS = 4096
-IDLE_TIMEOUTS = {
-    # A DNS exchange should be over long before a minute, even through a
-    # slow recursive resolver.  Keeping these briefly limits state held for
-    # one-off or spoofed source addresses.
-    "dnstt": 60.0,
-    # QUIC connections can be quiet between bursts.  Five minutes avoids
-    # changing the backend-side source port underneath an idle-but-live
-    # Hysteria2 connection too aggressively.
-    "hysteria": 300.0,
-}
-CLEANUP_INTERVAL = 5.0
+# QUIC connections can be quiet between bursts.  Five minutes avoids
+# changing the backend-side source port underneath an idle-but-live
+# Hysteria2 connection too aggressively.
+HYSTERIA_IDLE_TIMEOUT = 300.0
+# dnstt-server holds a query at most 1 s (upstream maxResponseDelay)
+# before answering, so 5 s is a real margin over any reply this table
+# will ever match; a resolver retrying later sends a fresh query, which
+# DNSTT does not care about (its session is named inside the query).
+DNSTT_PENDING_TIMEOUT = 5.0
+# Bounded state is essential on a public UDP port, where source
+# addresses can be spoofed cheaply.  At 655 queries a second and a
+# 1 s server hold, live pending is in the hundreds, so half the
+# 16-bit ID space is ample and always leaves a free ID to allocate.
+MAX_DNSTT_PENDING = 32768
+# 1 s, so pending and idle state is reaped near its timeout, not late.
+CLEANUP_INTERVAL = 1.0
 # Drain a ready socket in a bounded batch.  This reduces selector overhead
 # under load without letting one busy client starve every other socket.
 MAX_PACKETS_PER_EVENT = 64
 
 # Request generous kernel buffers; the kernel silently caps these at its own
-# sysctl limits.  The listener aggregates all clients, so it gets more than
-# an individual per-client backend socket.
+# sysctl limits.  The listener and the one DNSTT socket each aggregate all
+# clients, so they get more than a per-client Hysteria2 socket.
 LISTEN_BUFFER = 4 * 1024 * 1024
 BACKEND_BUFFER = 512 * 1024
+
+# The label bytes the strict contract allows, for translate() below.
+# ASCII ranges, spelled out: str.isalnum() would also accept non-ASCII
+# letters, which are not valid in these labels.
+_LABEL_BYTES = (b"-_0123456789"
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
 
 
 def log(message):
@@ -108,9 +130,8 @@ class Backend:
 
 @dataclass
 class Mapping:
-    key: tuple
+    # Hysteria2 only; DNSTT has no per-client socket to map.
     client_address: tuple
-    backend_name: str
     sock: socket.socket
     last_seen: float
 
@@ -224,33 +245,37 @@ def load_config(path):
 
 
 def parse_dns_query(data):
-    """Return ``(qname, qtype, qclass)`` for a strict DNS query, else None.
+    """Return ``(labels, qtype, qclass, question)``, else None.
 
+    ``labels`` are the lower-case qname labels as bytes and ``question``
+    is the wire question (qname, qtype, qclass) exactly as received.
     ``None`` means only "not a DNS query under this contract"; the caller
     treats such datagrams as Hysteria2/QUIC.  A return value means the
     datagram really is a DNS query, after which the caller either forwards
     the narrow DNSTT case or drops it -- it is never sent to Hysteria2.
 
-    Contract checks: at least a header, QR=0, opcode=0, TC=0, Z=0,
-    qdcount=1, ancount=0, nscount=0, arcount<=1, an uncompressed qname
-    with 1-63 byte alphanumeric/hyphen/underscore labels and a total wire
-    length of at most 255 bytes, followed by qtype and qclass.
+    Contract checks, unchanged from the readable per-byte version this
+    replaced: at least a header, QR=0, opcode=0, TC=0, Z=0, qdcount=1,
+    ancount=0, nscount=0, arcount<=1, an uncompressed qname with 1-63
+    byte alphanumeric/hyphen/underscore labels and a total wire length
+    of at most 255 bytes, followed by qtype and qclass.  The checks are
+    written at C speed (one flags mask, translate() per label, labels
+    kept as bytes) because this runs per query on a 1-vCPU box: the
+    per-byte generator plus decode/lower/join measured about 70
+    microseconds a query there, this about 11-13, with no classification
+    difference over the equivalence cases in the tests.
     """
     if len(data) < DNS_HEADER.size:
         return None
 
     _query_id, flags, qdcount, ancount, nscount, arcount = DNS_HEADER.unpack_from(data)
 
-    if flags & 0x8000:  # QR: this is a response, not a query.
-        return None
-    if flags & 0x7800:  # Opcode must be a standard query (0).
-        return None
-    if flags & 0x0200:  # TC: a truncated UDP query is not usable here.
-        return None
-    if flags & 0x0040:  # Z: the reserved bit must be zero.
-        # Only the single reserved Z bit is tested.  The neighbouring AD
-        # and CD bits are legitimately used by modern resolvers, so
-        # rejecting them would break real DNSTT traffic for no gain.
+    # QR (a response), opcode (not a standard query), TC (a truncated
+    # UDP query is not usable here) and the single reserved Z bit, in
+    # one mask.  Only Z is tested of its neighbours: AD and CD are
+    # legitimately used by modern resolvers, so rejecting them would
+    # break real DNSTT traffic for no gain.
+    if flags & 0xFA40:
         return None
     if qdcount != 1 or ancount != 0 or nscount != 0 or arcount > 1:
         # arcount may be 1 for the EDNS0 OPT record most resolvers send.
@@ -274,17 +299,9 @@ def parse_dns_query(data):
             return None
         label = data[offset:offset + length]
         offset += length
-        # Test ASCII ranges directly: str.isalnum() would also accept
-        # non-ASCII letters, which are not valid in these labels.
-        if not all(
-            byte in b"-_"
-            or 0x30 <= byte <= 0x39  # 0-9
-            or 0x41 <= byte <= 0x5A  # A-Z
-            or 0x61 <= byte <= 0x7A  # a-z
-            for byte in label
-        ):
-            return None
-        labels.append(label.decode("ascii").lower())
+        if label.translate(None, _LABEL_BYTES):
+            return None  # a byte outside the allowed set survived
+        labels.append(label.lower())
 
     # Wire length of the qname, including length bytes and the root zero.
     if offset - DNS_HEADER.size > 255:
@@ -292,28 +309,43 @@ def parse_dns_query(data):
     if offset + 4 > len(data):  # qtype and qclass must both be present.
         return None
     qtype, qclass = struct.unpack_from("!HH", data, offset)
-    return ".".join(labels), qtype, qclass
+    return labels, qtype, qclass, data[DNS_HEADER.size:offset + 4]
+
+
+def zone_labels(zone):
+    """The configured zone as lower-case byte labels, cached once.
+
+    ``[]`` for no zone.  normalise_zone has already validated and
+    lower-cased the text, so this is only the split, done at startup
+    instead of per query.
+    """
+    return [label.encode("ascii") for label in zone.split(".")] if zone else []
 
 
 def classify(data, zone):
-    """Return ``"dnstt"``, ``"hysteria"``, or ``None`` to drop."""
+    """Return ``(backend, question)``: ``"dnstt"``, ``"hysteria"`` or None.
+
+    ``zone`` is zone_labels() output.  ``question`` is the wire question
+    for a DNSTT query (the pending table matches the reply against it)
+    and None otherwise.
+    """
     query = parse_dns_query(data)
     if query is None:
-        return "hysteria"
+        return "hysteria", None
 
-    qname, qtype, qclass = query
+    labels, qtype, qclass, question = query
     if (
         zone
         and qtype == DNS_TYPE_TXT
         and qclass == DNS_CLASS_IN
-        and (qname == zone or qname.endswith("." + zone))
+        and labels[-len(zone):] == zone
     ):
-        return "dnstt"
+        return "dnstt", question
 
     # Any other DNS query -- another domain, another record type, or no
     # configured zone at all -- is dropped without a reply.  Replying or
     # forwarding would turn UDP 53 into a resolver/reflector for strangers.
-    return None
+    return None, None
 
 
 def set_buffers(sock, size):
@@ -329,15 +361,35 @@ class Mux:
         self.config = config
         self.debug = debug
         self.selector = selectors.DefaultSelector()
-        self.mappings = {}  # (client_address, backend_name) -> Mapping
+        self.zone = zone_labels(config["zone"])
+        self.mappings = {}  # client_address -> Hysteria2 Mapping
+        # The same mappings again, least recently used first, so touch
+        # and eviction at the cap are O(1) instead of a scan.
+        self.lru = OrderedDict()
+        # Rewritten DNS ID -> (client, original ID bytes, lower-case
+        # wire question, expiry), oldest first.  Insertion order is
+        # expiry order, so reaping and cap eviction read only the head.
+        self.pending = OrderedDict()
+        self.next_dnstt_id = 0
         self.running = True
-        self.counts = {"dnstt": 0, "hysteria": 0, "dropped_dns": 0, "replies": 0}
+        self.counts = {"dnstt": 0, "hysteria": 0, "dropped_dns": 0,
+                       "replies": 0, "stale_replies": 0}
 
         self.listener = socket.socket(config["family"], socket.SOCK_DGRAM)
         set_buffers(self.listener, LISTEN_BUFFER)
         self.listener.bind((config["listen_ip"], config["listen_port"]))
         self.listener.setblocking(False)
         self.selector.register(self.listener, selectors.EVENT_READ, None)
+
+        # The one DNSTT socket.  connect() on UDP sends nothing, so this
+        # is fine while DNSTT is switched off; it fixes the peer so the
+        # kernel delivers only that backend's replies here.
+        backend = config["backends"]["dnstt"]
+        self.dnstt_sock = socket.socket(backend.family, socket.SOCK_DGRAM)
+        set_buffers(self.dnstt_sock, LISTEN_BUFFER)
+        self.dnstt_sock.connect(backend.address)
+        self.dnstt_sock.setblocking(False)
+        self.selector.register(self.dnstt_sock, selectors.EVENT_READ, "dnstt")
 
     def debug_log(self, message):
         if self.debug:
@@ -350,10 +402,17 @@ class Mux:
         self.running = False
         self.debug_log(f"received signal {signum}")
 
-    # -- mapping lifecycle -------------------------------------------------
+    # -- Hysteria2 mapping lifecycle --------------------------------------
+
+    def touch(self, mapping, now):
+        """Mark traffic on a mapping, in either direction."""
+        mapping.last_seen = now
+        if mapping.client_address in self.lru:
+            self.lru.move_to_end(mapping.client_address)
 
     def close_mapping(self, mapping):
-        self.mappings.pop(mapping.key, None)
+        self.mappings.pop(mapping.client_address, None)
+        self.lru.pop(mapping.client_address, None)
         try:
             self.selector.unregister(mapping.sock)
         except (KeyError, ValueError, OSError):
@@ -363,49 +422,91 @@ class Mux:
         except OSError:
             pass
 
-    def get_mapping(self, client_address, backend_name, now):
-        key = (client_address, backend_name)
-        mapping = self.mappings.get(key)
+    def get_mapping(self, client_address, now):
+        mapping = self.mappings.get(client_address)
         if mapping is not None:
             return mapping
 
         if len(self.mappings) >= MAX_MAPPINGS:
-            # Bounded state is essential on a public UDP port, where source
-            # addresses can be spoofed cheaply.  Evicting the least recently
-            # used mapping keeps memory and file descriptors sane; a live
-            # client that was evicted simply gets a fresh mapping (and a new
-            # backend-side port) on its next datagram.
-            oldest = min(self.mappings.values(), key=lambda item: item.last_seen)
-            self.debug_log(f"mapping cap reached, evicting {oldest.key!r}")
+            # Bounded state is essential on a public UDP port, where
+            # source addresses can be spoofed cheaply.  Evict the least
+            # recently used mapping: the head of an OrderedDict, O(1).
+            # DNSTT cannot reach this cap at all any more -- it has no
+            # per-query socket -- so a DNS flood can no longer evict a
+            # live QUIC connection, which the old shared cap had to be
+            # carefully ordered to prevent.
+            oldest = next(iter(self.lru.values()))
+            if self.debug:
+                self.debug_log(
+                    f"mapping cap reached, evicting {oldest.client_address!r}")
             self.close_mapping(oldest)
 
-        backend = self.config["backends"][backend_name]
+        backend = self.config["backends"]["hysteria"]
         sock = socket.socket(backend.family, socket.SOCK_DGRAM)
         try:
             set_buffers(sock, BACKEND_BUFFER)
-            # connect() on UDP sends nothing; it fixes the peer so the
-            # kernel delivers only this backend's replies to this socket
-            # and plain send()/recv() can be used.
             sock.connect(backend.address)
             sock.setblocking(False)
-            mapping = Mapping(key, client_address, backend_name, sock, now)
+            mapping = Mapping(client_address, sock, now)
             self.selector.register(sock, selectors.EVENT_READ, mapping)
         except Exception:
             sock.close()
             raise
-        self.mappings[key] = mapping
+        self.mappings[client_address] = mapping
+        self.lru[client_address] = mapping
         return mapping
 
     def cleanup(self, now):
         expired = [
             mapping
             for mapping in self.mappings.values()
-            if now - mapping.last_seen >= IDLE_TIMEOUTS[mapping.backend_name]
+            if now - mapping.last_seen >= HYSTERIA_IDLE_TIMEOUT
         ]
         for mapping in expired:
             self.close_mapping(mapping)
+        while self.pending:
+            _client, _original, _question, expiry = \
+                next(iter(self.pending.values()))
+            if expiry > now:
+                break
+            self.pending.popitem(last=False)
 
     # -- packet paths ------------------------------------------------------
+
+    def forward_dnstt(self, data, client_address, question, now):
+        """Send one query on the shared socket; True when it went out."""
+        if len(self.pending) >= MAX_DNSTT_PENDING:
+            # A spoofed-source flood evicts its own oldest query, whose
+            # reply then counts as stale and is dropped; state and the
+            # ID space stay bounded either way.
+            self.pending.popitem(last=False)
+        query_id = self.next_dnstt_id
+        while query_id in self.pending:  # never reuse a pending ID
+            query_id = (query_id + 1) & 0xFFFF
+        self.next_dnstt_id = (query_id + 1) & 0xFFFF
+        self.pending[query_id] = (client_address, data[:2],
+                                  question.lower(),
+                                  now + DNSTT_PENDING_TIMEOUT)
+        packet = query_id.to_bytes(2, "big") + data[2:]
+        try:
+            self.dnstt_sock.send(packet)
+        except ConnectionRefusedError:
+            # A connected UDP socket reports the ICMP refusal of an
+            # earlier datagram once, here, and this packet did not go
+            # out.  Consume it and send once more, so a backend that
+            # was briefly down or has just restarted never poisons the
+            # shared socket -- or eats the first query after it returns.
+            try:
+                self.dnstt_sock.send(packet)
+            except OSError as exc:
+                self.pending.pop(query_id, None)
+                self.debug_log(f"send to dnstt failed: {exc}")
+                return False
+        except OSError as exc:
+            self.pending.pop(query_id, None)
+            self.debug_log(f"send to dnstt failed: {exc}")
+            return False
+        return True
 
     def handle_listener(self):
         for _ in range(MAX_PACKETS_PER_EVENT):
@@ -421,42 +522,91 @@ class Mux:
             if not data:
                 continue
 
-            backend_name = classify(data, self.config["zone"])
+            backend_name, question = classify(data, self.zone)
             if backend_name is None:
                 self.counts["dropped_dns"] += 1
-                self.debug_log(f"dropped DNS query from {client_address}")
+                if self.debug:
+                    self.debug_log(f"dropped DNS query from {client_address}")
                 continue
 
             now = time.monotonic()
-            try:
-                mapping = self.get_mapping(client_address, backend_name, now)
-                mapping.sock.send(data)
-            except (BlockingIOError, InterruptedError):
-                continue  # UDP has no delivery promise; the client retries.
-            except OSError as exc:
-                # Includes ECONNREFUSED when a backend is briefly down.
-                # Keep the mapping: the error is consumed once, and a later
-                # datagram can succeed after the backend restarts.
-                self.debug_log(f"send to {backend_name} failed: {exc}")
-                continue
-            mapping.last_seen = now
+            if backend_name == "dnstt":
+                if not self.forward_dnstt(data, client_address, question, now):
+                    continue  # UDP has no delivery promise; client retries
+            else:
+                try:
+                    mapping = self.get_mapping(client_address, now)
+                    mapping.sock.send(data)
+                except (BlockingIOError, InterruptedError):
+                    continue
+                except OSError as exc:
+                    # Includes ECONNREFUSED when a backend is briefly down.
+                    # Keep the mapping: the error is consumed once, and a
+                    # later datagram can succeed after the backend restarts.
+                    self.debug_log(f"send to hysteria failed: {exc}")
+                    continue
+                self.touch(mapping, now)
             self.counts[backend_name] += 1
-            self.debug_log(
-                f"{client_address} -> {backend_name} ({len(data)} bytes)"
-            )
+            if self.debug:  # never format a string per packet when off
+                self.debug_log(
+                    f"{client_address} -> {backend_name} ({len(data)} bytes)"
+                )
+
+    def handle_dnstt(self):
+        for _ in range(MAX_PACKETS_PER_EVENT):
+            try:
+                data = self.dnstt_sock.recv(MAX_DATAGRAM)
+            except (BlockingIOError, InterruptedError):
+                return
+            except ConnectionRefusedError:
+                continue  # consumed once; the socket itself is fine
+            except OSError as exc:
+                self.debug_log(f"recv from dnstt failed: {exc}")
+                return
+            if len(data) < DNS_HEADER.size:
+                self.counts["stale_replies"] += 1
+                continue
+            query_id = int.from_bytes(data[:2], "big")
+            entry = self.pending.get(query_id)
+            if entry is None:
+                # Late, duplicate, evicted or never ours.  Dropping is
+                # the whole point of the table: a resolver only ever
+                # gets an answer to a query it is still waiting on.
+                self.counts["stale_replies"] += 1
+                continue
+            client_address, original, question, expiry = entry
+            if data[DNS_HEADER.size:DNS_HEADER.size + len(question)] \
+                    .lower() != question:
+                # dnstt-server echoes the question exactly, FORMERR
+                # included (checked against the pinned binary), so a
+                # mismatch is a stale ID collision, not this query's
+                # answer.  Keep the pending entry: its real reply may
+                # still be coming.
+                self.counts["stale_replies"] += 1
+                continue
+            del self.pending[query_id]
+            if expiry <= time.monotonic():
+                self.counts["stale_replies"] += 1
+                continue
+            try:
+                self.listener.sendto(original + data[2:], client_address)
+            except OSError as exc:
+                self.debug_log(f"reply to {client_address} failed: {exc}")
+                continue
+            self.counts["replies"] += 1
 
     def handle_backend(self, mapping):
         for _ in range(MAX_PACKETS_PER_EVENT):
             # The mapping may have been evicted or expired while this batch
             # of selector events was being processed.
-            if self.mappings.get(mapping.key) is not mapping:
+            if self.mappings.get(mapping.client_address) is not mapping:
                 return
             try:
                 data = mapping.sock.recv(MAX_DATAGRAM)
             except (BlockingIOError, InterruptedError):
                 return
             except OSError as exc:
-                self.debug_log(f"recv from {mapping.backend_name} failed: {exc}")
+                self.debug_log(f"recv from hysteria failed: {exc}")
                 return
             if not data:
                 continue
@@ -467,7 +617,7 @@ class Mux:
             except OSError as exc:
                 self.debug_log(f"reply to {mapping.client_address} failed: {exc}")
                 continue
-            mapping.last_seen = time.monotonic()
+            self.touch(mapping, time.monotonic())
             self.counts["replies"] += 1
 
     # -- main loop ---------------------------------------------------------
@@ -486,6 +636,8 @@ class Mux:
                 for key, _mask in events:
                     if key.data is None:
                         self.handle_listener()
+                    elif key.data == "dnstt":
+                        self.handle_dnstt()
                     else:
                         self.handle_backend(key.data)
 
@@ -501,6 +653,7 @@ class Mux:
             except (KeyError, ValueError, OSError):
                 pass
             self.listener.close()
+            self.dnstt_sock.close()
             self.selector.close()
 
 
@@ -543,7 +696,8 @@ def main(argv=None):
         "stopped; forwarded "
         f"dnstt={mux.counts['dnstt']} hysteria={mux.counts['hysteria']} "
         f"replies={mux.counts['replies']} "
-        f"dropped_dns={mux.counts['dropped_dns']}"
+        f"dropped_dns={mux.counts['dropped_dns']} "
+        f"stale_replies={mux.counts['stale_replies']}"
     )
     return 0
 

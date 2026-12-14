@@ -3,7 +3,8 @@
 **[vps-autoscript](https://github.com/techclin/vps-autoscript) with a web panel**
 (repo/edition `unified-vps-panel`).
 
-Same tunnel server — Xray, SSH, Hysteria2, DNSTT and OpenVPN — same terminal
+Same tunnel server — Xray (gRPC on 443, 80 and 2053), SSH, Hysteria2,
+DNSTT and OpenVPN — same terminal
 menu, same Telegram panel, same accounts. This edition adds one thing: you
 can also manage it all from a browser.
 

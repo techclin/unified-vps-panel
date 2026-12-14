@@ -1982,7 +1982,7 @@ def _detail_pairs_and_links(state, proto, acct, once_password):
                   ("Public key", manage._dnstt_pubkey() or "not set up yet"),
                   ("Transport", "DNSTT · DNS TXT · UDP 53"),
                   ("DNS resolver", "carrier DNS, or a public resolver"),
-                  ("Upstream", "Dropbear 127.0.0.1:143"),
+                  ("Upstream", "OpenSSH 127.0.0.1:2223"),
                   ("Account", "SSH — same login works on SSH/OpenVPN")]
         if info.get("domain"):
             links = [("Nameserver (for the app)", info["domain"], None),
@@ -2014,8 +2014,7 @@ def _detail_pairs_and_links(state, proto, acct, once_password):
                       url + "client-tcp.ovpn")]
         notes += [f"Example payload: GET / HTTP/1.1[crlf]Host: {domain}"
                   "[crlf]Upgrade: websocket[crlf][crlf]",
-                  "Reserved first paths: /vmess /vless /trojan /ss "
-                  "/ssh-ws /ovpn-ws.",
+                  "Reserved first paths: /vmess /vless /trojan /ss /ssh-ws /ovpn-ws. On 80/443, a first line exactly PRI * HTTP/2.0 goes to gRPC, not SSH.",
                   "Quota counts SSH traffic only; OpenVPN/SOCKS5 excluded."]
     elif proto == "hysteria":
         pairs += [("Password", acct["secret"]),
@@ -2047,7 +2046,7 @@ def _detail_pairs_and_links(state, proto, acct, once_password):
                    + (" + gRPC" if spec["grpc_service"] else "")),
                   ("WS path", spec["path"])]
         if spec["grpc_service"]:
-            pairs.append(("gRPC", f"2053 · service {spec['grpc_service']}"))
+            pairs.append(("gRPC", f"443 TLS / 80 / 2053 TLS · service {spec['grpc_service']}"))
         pairs += [("TLS ports", "443 / 8443 / 2096 / 2087"),
                   ("Plain ports", "80 / 8080 / 8880"),
                   ("Host / SNI", domain)]
@@ -2055,6 +2054,8 @@ def _detail_pairs_and_links(state, proto, acct, once_password):
                  for label, link in manage.links_for(state, acct)]
         notes.append("WS links also answer on the other TLS/plain ports "
                      "above — change only the port.")
+        if spec["grpc_service"]:
+            notes.append("gRPC links are port-specific (443/80/2053); port 80 has no TLS.")
         if proto == "shadowsocks":
             notes.append("WS links need a client that speaks Shadowsocks "
                          "over WebSocket; 8388 works everywhere.")
@@ -2140,7 +2141,8 @@ def account_page(session, state, proto, acct):
 
 def account_login_page(session, state, proto, acct):
     label, kind, _n, _g = PROTOCOLS[proto]
-    info = manage.account_login(state, kind, acct)
+    info = manage.account_login(
+        state, "dnstt" if proto == "dnstt" else kind, acct)
     name = acct["name"]
     if info["online"] is None:
         headline = '<span class="pill info">UNKNOWN</span>'
@@ -2201,7 +2203,8 @@ This cannot be undone.</p><div class="actions">
 
 
 def online_page(session, state, proto=None):
-    kind = PROTOCOLS[proto][1] if proto in PROTOCOLS else None
+    kind = ("dnstt" if proto == "dnstt"
+            else PROTOCOLS[proto][1] if proto in PROTOCOLS else None)
     _result, text = capture(manage.online, state, kind)
     lines = [line for line in text.splitlines() if line.strip()]
     tabs = "".join(
@@ -2210,8 +2213,8 @@ def online_page(session, state, proto=None):
         for key, spec in PROTOCOLS.items())
     rows = "".join(f'<div class="service"><span class="dot green"></span>'
                    f'<span>{e(line)}</span></div>' for line in lines)
-    note = ("<p class=\"muted\">DNSTT lands on Dropbear, so these are the "
-            "SSH sessions it shares.</p>" if proto == "dnstt" else "")
+    note = (f'<p class="muted">{e(manage.DNSTT_SHARED_NOTE)}.</p>'
+            if proto == "dnstt" else "")
     body = f"""<div class="actions" style="margin-bottom:16px">
 <a class="btn{' primary' if not proto else ''}" href="/online">All</a>{tabs}</div>
 <div class="card"><div class="cardhead"><div><h2>Connected now</h2>
@@ -2289,6 +2292,13 @@ def dnstt_page(session, state):
     if not ip or ip == "0.0.0.0":
         ip = manage.server_ipv4() or "this server IPv4"
     _result, status = capture(manage.dnstt, state, "status")
+    mtu = manage.dnstt_mtu(state)
+    mtu_options = "".join(
+        f'<label class="check"><input type="radio" name="mtu" '
+        f'value="{value}" required'
+        f'{" checked" if value == mtu else ""}> {e(label)}'
+        f'{" · ● current" if value == mtu else ""}</label>'
+        for value, label in manage.DNSTT_MTU_OPTIONS)
     controls = ""
     if enabled:
         controls = f"""<form method="post" action="/dnstt/restart">{csrf_field(session)}
@@ -2299,11 +2309,12 @@ def dnstt_page(session, state):
     body = f"""<div class="split"><div class="grid">
 <div class="card"><div class="cardhead"><div><h2>DNSTT status</h2>
 <div class="muted">DNS TXT tunnel behind the UDP 53 multiplexer, upstream
-Dropbear 127.0.0.1:143.</div></div>
+OpenSSH 127.0.0.1:2223.</div></div>
 <span class="pill {'good' if enabled else 'dim'}">{'ENABLED' if enabled else 'NOT ENABLED'}</span></div>
 {kv_rows([('Nameserver (for the app)', domain),
           ('Nameserver name', tns),
           ('Public key', manage._dnstt_pubkey() or 'not set up yet'),
+          ('DNSTT MTU', str(mtu)),
           ('Accounts', 'ordinary SSH accounts')])}
 {copy_block('Nameserver', domain, 'dnstt-ns')}
 {copy_block('Public key', manage._dnstt_pubkey(), 'dnstt-key') if manage._dnstt_pubkey() else ''}
@@ -2318,6 +2329,12 @@ not change.</p>
 {field('Delegated domain', 'ns', domain, required=True, attrs='spellcheck="false"')}
 {field('Nameserver name', 'tns', tns, required=True, attrs='spellcheck="false"')}
 <button class="btn primary">{'Reconfigure' if enabled else 'Setup DNSTT'}</button>
+</form></div>
+<div class="card"><h2>DNSTT MTU</h2>
+<p class="muted">{e(manage.DNSTT_MTU_NOTE)}</p>
+<form method="post" action="/dnstt/mtu">{csrf_field(session)}
+{mtu_options}
+<button class="btn primary">Save MTU</button>
 </form></div>
 <div class="card"><h2>DNS records to add</h2>
 {copy_block('A record', f'A  {tns}  ->  {ip}', 'dnstt-a')}
@@ -3847,7 +3864,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                 "disable": "Banner disabled. Text kept."}[parts[1]])
             return self.redirect("/banner")
         if len(parts) == 2 and parts[0] == "dnstt" \
-                and parts[1] in ("setup", "restart", "disable"):
+                and parts[1] in ("setup", "mtu", "restart", "disable"):
             state = manage.load_state()
             if parts[1] == "setup":
                 quiet(manage.dnstt, state, "setup",
@@ -3856,6 +3873,10 @@ class PanelHandler(BaseHTTPRequestHandler):
                 self.flash(session, "ok", "DNSTT is up. Add the A/NS "
                            "records below, then use the nameserver and "
                            "public key in the app.")
+            elif parts[1] == "mtu":
+                _result, text = capture(manage.dnstt, state, "mtu",
+                                        mtu=form.get("mtu"))
+                self.flash(session, "ok", text.strip())
             elif parts[1] == "restart":
                 quiet(manage.dnstt, state, "restart")
                 self.flash(session, "ok",

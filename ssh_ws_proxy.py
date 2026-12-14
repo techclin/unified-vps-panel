@@ -51,7 +51,7 @@ MAX_WS_FRAME = 4 * 1024 * 1024
 
 def recv_exact(sock, count, buffer=b""):
     while len(buffer) < count:
-        chunk = sock.recv(max(4096, count - len(buffer)))
+        chunk = sock.recv(max(65536, count - len(buffer)))
         if not chunk:
             raise ConnectionError("peer closed")
         buffer += chunk
@@ -141,21 +141,49 @@ REQUEST_LINE_RE = re.compile(
     rb"(?: HTTP/[0-9.]+)?\r?\n")
 
 
+# A request line still arriving: a method token, maybe a target, no
+# newline yet. OpenVPN's binary length prefix and an SSH banner (checked
+# first by the caller) are not this.
+PARTIAL_REQUEST_RE = re.compile(
+    rb"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+(?: [^ \r\n]+(?: HTTP/[0-9.]+)?)?\r?$")
+
+
+def _request_like(data):
+    return bool(REQUEST_LINE_RE.match(data)
+                or PARTIAL_REQUEST_RE.match(data))
+
+
 def absorb_extra_blocks(sock, data):
     """Drop header blocks pipelined behind the first, keep the rest.
 
     Keyless payloads only (a real WebSocket's leftover is frames). Waits
     briefly for blocks still in flight, then strips whole blocks that
     start with a request line; anything else -- an SSH banner, OpenVPN
-    bytes -- is handed back untouched.
+    bytes -- is handed back untouched, and at once: the old code waited
+    400 ms of quiet on every keyless connect, including the common one
+    with nothing pipelined at all. Nothing behind the first block gets
+    a 50 ms grace for a block in flight over loopback; only bytes that
+    actually look like a further request line earn the long wait.
     """
+    if not data:
+        sock.settimeout(0.05)
+        try:
+            data = sock.recv(16384)
+        except (socket.timeout, TimeoutError):
+            return data
+        if not data:
+            return data
+    if data.startswith(b"SSH-") or not _request_like(data):
+        return data
     sock.settimeout(0.4)
     try:
-        while len(data) <= 65536 and not data.startswith(b"SSH-"):
+        while len(data) <= 65536 and b"\nSSH-" not in data:
             chunk = sock.recv(16384)
             if not chunk:
                 break
             data += chunk
+            if b"\nSSH-" in data:
+                break
     except (socket.timeout, TimeoutError):
         pass
     while REQUEST_LINE_RE.match(data):
@@ -164,6 +192,33 @@ def absorb_extra_blocks(sock, data):
             break
         data = data[end[1]:]
     return data
+
+
+def nodelay(sock):
+    """TCP_NODELAY, best effort: a tunnel must not sit on a small write
+    waiting for an ACK (Nagle plus delayed ACK is the classic ~40 ms
+    stall), and a socket that refuses the option is still usable."""
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+
+
+def ws_unmask(payload, mask):
+    """XOR a frame payload with its 4-byte mask, in one big-int step.
+
+    The per-byte Python generator this replaces ran once per byte of
+    every upload -- on a 1-vCPU box a prime speedtest CPU sink,
+    and CPU spent there is latency everywhere else. Correct for every
+    length, including ones that are not a multiple of four: the mask
+    is repeated and cut to the payload, and the result is padded back
+    to the payload's exact length.
+    """
+    if not payload:
+        return payload
+    key = (mask * ((len(payload) + 3) // 4))[:len(payload)]
+    return (int.from_bytes(payload, "big")
+            ^ int.from_bytes(key, "big")).to_bytes(len(payload), "big")
 
 
 def ws_send(sock, payload, opcode=0x2):
@@ -197,7 +252,7 @@ def ws_recv(sock, buffer):
         mask, buffer = recv_exact(sock, 4, buffer)
     payload, buffer = recv_exact(sock, length, buffer) if length else (b"", buffer)
     if masked:
-        payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        payload = ws_unmask(payload, mask)
     return opcode, payload, buffer
 
 
@@ -241,7 +296,10 @@ def bridge_websocket(client, upstream, buffer=b""):
     def upstream_to_client():
         try:
             while True:
-                data = upstream.recv(65536)
+                # 16 KiB frames: clients deliver nothing until a whole
+                # frame arrives, so 64 KiB was ~50 ms of quantization
+                # at phone rates -- a visible little freeze.
+                data = upstream.recv(16384)
                 if not data:
                     break
                 send_frame(data)
@@ -271,14 +329,18 @@ def bridge_websocket(client, upstream, buffer=b""):
 def handle(client):
     upstream = None
     try:
+        nodelay(client)
         client.settimeout(30)
         # The PROXY header, when HAProxy sent one, only tells us the
         # real client address; authentication is the upstream's job
         # (SSH or OpenVPN login), so it is parsed and discarded here.
+        # Upstream first, so Dropbear's child spawn and banner overlap
+        # the handshake read instead of following it.
+        upstream = socket.create_connection(UPSTREAM, timeout=10)
+        nodelay(upstream)
         _proxy, initial = consume_proxy_header(client)
         headers, leftover = read_headers(client, initial)
         client.settimeout(None)
-        upstream = socket.create_connection(UPSTREAM, timeout=10)
         key = headers.get("sec-websocket-key")
         if key:
             accept = base64.b64encode(

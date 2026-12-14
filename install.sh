@@ -33,12 +33,13 @@
 # HTTP-style payload, however malformed or pipelined, goes to an
 # original payload proxy that answers one 101 and bridges SSH), nginx
 # behind it (ACME webroot,
-# tokenised client downloads, gRPC over TLS on 2053), Xray (VMess,
+# tokenised client downloads, gRPC on 443/80 behind HAProxy
+# and over TLS on 2053), Xray (VMess,
 # VLESS, Trojan, Shadowsocks over WebSocket and gRPC, Shadowsocks
 # direct on 8388 TCP/UDP, stats API for quota/IP limits), Hysteria2
 # (QUIC) direct on UDP 443, port hopping over UDP 20000-30000, and on
 # UDP 53 through a multiplexer that also carries DNSTT DNS-tunnel TXT
-# queries for a delegated zone to Dropbear (all at once; DNSTT itself is set
+# queries for a delegated zone to OpenSSH (all at once; DNSTT itself is set
 # up later from the menu, once its DNS records exist), OpenSSH,
 # Dropbear, SSH over SSL and over WebSocket, OpenVPN TCP/UDP and over
 # WebSocket, authenticated SOCKS5, UDP gateway on 7100/7200/7300,
@@ -61,7 +62,7 @@ REPO_RAW="${VPS_AUTOSCRIPT_RAW:-https://raw.githubusercontent.com/techclin/unifi
 # manage.py reads these two lines back out of a downloaded installer
 # before offering it, so keep them exactly this shape, once each.
 SCRIPT_EDITION="unified-vps-panel"
-SCRIPT_VERSION="1.0.1"
+SCRIPT_VERSION="1.0.2"
 # Display names only, mirrored from manage.py because this header runs
 # before any component is fetched. SCRIPT_EDITION and every state,
 # service, file, unit and environment name are unchanged.
@@ -70,16 +71,16 @@ DISPLAY_NAME="UNIFIED VPS"
 # sha256 of the component files in this repo; update these in the same
 # commit whenever manage.py, ssh_ws_proxy.py, ssh_payload_proxy.py,
 # telegram_bot.py, udp53_mux.py or web_panel.py changes.
-MANAGE_SHA256="69f80a8aaad6a16de35da82652e4280c807f5314701a113b72d7d67b32be95a5"
-WS_SHA256="a8163f8178a98b9fb6c966114fbb0c688e9651799e1b993e351aff82f372a9f7"
-TELEGRAM_SHA256="0760a9f905a8f085d1290e73402d8fef0e9307362d3eb770277988a610823f3a"
-UDP53_SHA256="cef5f7b6b66160de36517c90513b182b452503f9018b4f874161fce25b814680"
-PAYLOAD_SHA256="3a06758ebbd6e164ed4297f4284a792bb660cb12c78337d850a7e2c802b8aeec"
+MANAGE_SHA256="116dace04993a7ed26641cbfbb838fdb03efb5088f21f193a5df81370a55c5d4"
+WS_SHA256="6cc655106eb292e8b0da00cbe2f38b770f16bd80c10bc675a6562db5a3d0714a"
+TELEGRAM_SHA256="b54e9b58a180af6b20dbca74862dc447859e23d01f87d2e5096d0fb7aa4d4248"
+UDP53_SHA256="978c4dcd8d35fd330e22f2773d924d8dc250123b014fd6ba1c56492ac32547b7"
+PAYLOAD_SHA256="4045138956e092ea84777af876c61c963b168ada0b96e9fe1c2440dfe7862830"
 # PLACEHOLDER, all zeros on purpose: fetch_component requires an exact
 # pin, so the install refuses web_panel.py until this is set to the real
 # sha256 of the web_panel.py in this repo. Update it in the same commit
 # as any web_panel.py change, like every other pin above.
-PANEL_SHA256="f27f5a06b95008086a6ceccf7f25fa78ad1704ae37f6cc91498e92310becd9ef"
+PANEL_SHA256="69cf2495789b9c54516674a5daab8c67e8915f5d3d06ea58b03aee1ae346cf75"
 
 # Upstream tunnel daemons, pinned exactly. Hysteria2 v2.14.0 (MIT), the
 # plain linux-amd64 asset (not the AVX build, which older VPS CPUs cannot
@@ -254,14 +255,16 @@ log "Domain: $DOMAIN"
 # belongs to the Hysteria2/DNSTT multiplexer now, and slowdns-setup.sh
 # refuses while that unit exists. dante starts only once its real
 # config is written below. ssl-cert provides the ssl-cert group the TLS
-# keys are shared through.
+# keys are shared through. openssh-server is named so an old image's
+# sshd (and its socket generator) is current before the SSH drop-in
+# below is written; see the Match note there.
 export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=l
 log "Installing distro packages"
 apt-get -o DPkg::Lock::Timeout=600 update -y
 apt-get -o DPkg::Lock::Timeout=600 install -y \
     ca-certificates curl wget unzip jq openssl python3 ssl-cert \
-    nginx certbot haproxy dropbear openvpn stunnel4 \
+    nginx certbot haproxy dropbear openssh-server openvpn stunnel4 \
     dante-server iodine rclone vnstat fail2ban chrony haveged sysstat \
     iptables iproute2 bind9-dnsutils cron ufw logrotate rsyslog
 # easy-rsa Recommends opensc, which Recommends pcscd (smart-card daemon):
@@ -412,6 +415,44 @@ modprobe tcp_bbr 2>/dev/null || true
     # bursty UDP is dropped in the socket instead of delivered.
     echo 'net.core.rmem_max=16777216'
     echo 'net.core.wmem_max=16777216'
+    # Sockets that never ask for a size (DNSTT behind the multiplexer,
+    # the UDP gateway's flows) get 1 MiB instead of the small kernel
+    # default. A ceiling, not an allocation: memory follows what is
+    # actually queued.
+    echo 'net.core.rmem_default=1048576'
+    echo 'net.core.wmem_default=1048576'
+    # At most 256 KiB unsent per TCP socket, so interactive data in a
+    # shared tunnel is not stuck behind megabytes already handed to
+    # the kernel in strict FIFO -- the proxy keeps the bulk in
+    # userspace, where it can still interleave a ping. Dumazet's own
+    # suggested order; the cost is more wakeups, which is why it is
+    # 256 KiB and not 16. 128 KiB was tried live first: on a
+    # 1-vCPU box it drains in tens of ms at phone speedtest rates, so
+    # scheduling delays across HAProxy/Python/Dropbear showed as dips.
+    echo 'net.ipv4.tcp_notsent_lowat=262144'
+    # Recover from a silent PMTU black hole (1 = only once one is
+    # detected; never 2, which probes from the base MSS every time).
+    echo 'net.ipv4.tcp_mtu_probing=1'
+    # Autotuning ceilings for a fast, far phone path (the stock 6/4 MiB
+    # caps sit below its bandwidth-delay product). Ceilings, not
+    # allocations -- tcp_mem still bounds the total -- and the min and
+    # default fields stay at the kernel's, because inflating those
+    # wastes memory on every idle socket.
+    echo 'net.ipv4.tcp_rmem=4096 131072 16777216'
+    echo 'net.ipv4.tcp_wmem=4096 16384 16777216'
+    # A tunnel that paused resumes at its old window instead of
+    # re-ramping from slow start; BBR pacing softens the burst. The
+    # trade is a first flight that can overshoot if the carrier path
+    # changed while idle.
+    echo 'net.ipv4.tcp_slow_start_after_idle=0'
+    # DNSTT: a recursive resolver uses a fresh source port per query
+    # and a replied UDP flow lives 120 s, so one phone was measured
+    # at 27,120 of the old 32,768 entries. 65536 is about 21 MB of
+    # slab only when actually full (320 B an entry); it is insurance,
+    # not a cure, and the global UDP stream timeout is deliberately
+    # not lowered -- that would also hit Hysteria2, OpenVPN and the
+    # UDP gateway for a DNSTT problem.
+    echo 'net.netfilter.nf_conntrack_max=65536'
     if sysctl -n net.ipv4.tcp_available_congestion_control | grep -w bbr >/dev/null; then
         echo 'net.core.default_qdisc=fq'
         echo 'net.ipv4.tcp_congestion_control=bbr'
@@ -419,7 +460,19 @@ modprobe tcp_bbr 2>/dev/null || true
         warn "kernel does not offer BBR; leaving the default congestion control"
     fi
 } > /etc/sysctl.d/99-vps-autoscript.conf
+modprobe nf_conntrack 2>/dev/null || true
+mkdir -p /etc/modules-load.d
+echo nf_conntrack > /etc/modules-load.d/vps-autoscript.conf
 sysctl -p /etc/sysctl.d/99-vps-autoscript.conf
+# Hash buckets to match, best effort only: the key exists once
+# nf_conntrack is loaded, but a kernel or container that refuses the
+# resize must not fail the install over an optimisation. Written into
+# the sysctl file only after the live write worked, so a rerun or a
+# reboot re-applies exactly what this box accepted.
+if [[ -w /proc/sys/net/netfilter/nf_conntrack_buckets ]] \
+        && sysctl -q -w net.netfilter.nf_conntrack_buckets=16384 2>/dev/null; then
+    echo 'net.netfilter.nf_conntrack_buckets=16384' >> /etc/sysctl.d/99-vps-autoscript.conf
+fi
 
 cat > /etc/security/limits.d/99-vps-autoscript.conf <<'EOF'
 * soft nofile 65535
@@ -441,10 +494,35 @@ grep -qx '/bin/false' /etc/shells || echo '/bin/false' >> /etc/shells
 # menu and Telegram can never disagree. Tunnel apps render the server
 # message as HTML (plain newlines collapse), so banner.txt is coloured
 # HTML with <br> per line for Dropbear, and banner.plain.txt is the same
-# text stripped for OpenSSH terminals. A rerun keeps a custom or disabled
+# text stripped for an admin terminal on port 22. OpenSSH's tunnel ports
+# (2222/2223, DNSTT included) get the coloured HTML file by Match
+# LocalPort below, because tunnel apps render it exactly as they do
+# Dropbear's; a custom banner is the same file, and a disabled one is
+# empty in both, so neither needs a special case. A rerun keeps a custom or disabled
 # banner; only a missing file or an exact old default is upgraded.
 python3 "$LIB_DIR/manage.py" banner ensure
 chmod 644 "$STATE_DIR/banner.txt" "$STATE_DIR/banner.plain.txt"
+# DNSTT lands on OpenSSH at 127.0.0.1:2223 (SSH-WS, any-payload and
+# SSH-SSL stay on Dropbear 143). Dropbear ran with -w, no root at all,
+# so the DNS tunnel must not become a root login route: root is denied
+# only for loopback connections to 2223, and public root login is left
+# exactly as found. "Match all" ends the block inside this drop-in, so
+# nothing after it can be swallowed. Ubuntu's sshd-socket-generator
+# once choked on Match LocalPort (LP #2076023, fixed in noble openssh
+# 1:9.6p1-3ubuntu13.7); openssh-server is in the package list above so
+# an old image is brought current before this file is written.
+# 26.04's OpenSSH 10.2 turns PerSourcePenalties on by default and does
+# not exempt loopback: every DNSTT user shares 127.0.0.1, so a few
+# failed tunnel logins would refuse the tunnel for everyone. Exempt
+# loopback only there -- 22.04/24.04 sshd does not know the keyword
+# and would refuse to start -- and leave penalties on for the public
+# ports. LoginGraceTime (120s), MaxStartups (10:30:100) and MaxSessions
+# (10) keep their defaults: live DNSTT auth took 1-2s, and there is no
+# evidence any of them is the limit.
+SSHD_PENALTY_EXEMPT=""
+if [[ "$VERSION_ID" == "26.04" ]]; then
+    SSHD_PENALTY_EXEMPT="PerSourcePenaltyExemptList 127.0.0.1/32,::1/128"
+fi
 cat > /etc/ssh/sshd_config.d/99-vps-autoscript.conf <<EOF
 Port 22
 Port 2222
@@ -454,6 +532,15 @@ AllowTcpForwarding yes
 ClientAliveInterval 60
 ClientAliveCountMax 3
 Banner $STATE_DIR/banner.plain.txt
+$SSHD_PENALTY_EXEMPT
+# One block per port: 22.04 sshd rejects a comma list here.
+Match LocalPort 2222
+    Banner $STATE_DIR/banner.txt
+Match LocalPort 2223
+    Banner $STATE_DIR/banner.txt
+Match Address 127.0.0.1 LocalPort 2223
+    PermitRootLogin no
+Match all
 EOF
 sshd -t
 # Ubuntu 24.04 and 26.04 socket-activate SSH, and it stays that way here.
@@ -544,9 +631,14 @@ set_default /etc/default/dropbear DROPBEAR_PORT 109
 # Tunnel daemon, not admin SSH: no root login at all (-w), few auth
 # tries, keepalives so dead phone tunnels are reaped. Password auth
 # and TCP forwarding stay on (no -s/-j/-k); accounts are /bin/false
-# in vps-tunnel. OpenSSH on 22/2222/2223 is untouched for admin.
+# in vps-tunnel. OpenSSH on 22/2222/2223 keeps admin as found and
+# takes DNSTT on loopback 2223, root denied on that route only.
 set_default /etc/default/dropbear DROPBEAR_EXTRA_ARGS "\"-p 143 -w -T 5 -K 60 -b $STATE_DIR/banner.txt\""
-set_default /etc/default/dropbear DROPBEAR_RECEIVE_WINDOW 262144
+# Per-channel receive window (phone upload; download is the client's
+# window). Credit returns after a third is drained, so 256 KiB capped
+# one channel near 9 Mbit/s at 150 ms; 512 KiB doubles it without the
+# RAM risk of 1 MiB x 100 channels on a 1 GB box.
+set_default /etc/default/dropbear DROPBEAR_RECEIVE_WINDOW 524288
 for keytype in rsa ecdsa ed25519; do
     key="/etc/dropbear/dropbear_${keytype}_host_key"
     [[ -s "$key" ]] || dropbearkey -t "$keytype" -f "$key"
@@ -658,14 +750,54 @@ exec $LIB_DIR/tls-refresh.sh
 EOF
 chmod 755 /etc/letsencrypt/renewal-hooks/deploy/vps-autoscript.sh
 
-# --- nginx: loopback backend always, gRPC TLS front once a certificate
+# --- nginx: loopback backends always, gRPC TLS front once a certificate
 # --- exists ---------------------------------------------------------------
+# The three gRPC locations, once, for both gRPC servers (2053 TLS and
+# the loopback h2c server behind HAProxy), so they cannot drift. The
+# argument is the nginx variable holding the real client address:
+# $remote_addr on 2053, $proxy_protocol_addr behind HAProxy's PROXY v2.
+# grpc_set_header overwrites any client-supplied X-Forwarded-For /
+# X-Real-IP, which is what makes Xray trusting X-Forwarded-For
+# (sockopt.trustedXForwardedFor in manage.py) safe from the internet:
+# the inbounds are loopback-only and only nginx can write the header.
+nginx_grpc_locations() {
+    local real_ip="$1"
+    cat <<EOF
+    location /vmess-grpc {
+        grpc_pass grpc://127.0.0.1:10005;
+        grpc_buffer_size 64k;
+        grpc_read_timeout 86400s;
+        grpc_send_timeout 86400s;
+        grpc_set_header X-Forwarded-For $real_ip;
+        grpc_set_header X-Real-IP $real_ip;
+    }
+    location /vless-grpc {
+        grpc_pass grpc://127.0.0.1:10006;
+        grpc_buffer_size 64k;
+        grpc_read_timeout 86400s;
+        grpc_send_timeout 86400s;
+        grpc_set_header X-Forwarded-For $real_ip;
+        grpc_set_header X-Real-IP $real_ip;
+    }
+    location /trojan-grpc {
+        grpc_pass grpc://127.0.0.1:10007;
+        grpc_buffer_size 64k;
+        grpc_read_timeout 86400s;
+        grpc_send_timeout 86400s;
+        grpc_set_header X-Forwarded-For $real_ip;
+        grpc_set_header X-Real-IP $real_ip;
+    }
+EOF
+}
+
 write_nginx_config() {
     # nginx 1.28 (26.04) deprecates "listen ... http2" for "http2 on";
     # 22.04/24.04 ship nginx too old to know the new directive.
     local grpc_listen='listen 2053 ssl http2;'
+    local h2c_listen='listen 127.0.0.1:10008 http2 proxy_protocol;'
     if [[ "$VERSION_ID" == "26.04" ]]; then
         grpc_listen=$'listen 2053 ssl;\n    http2 on;'
+        h2c_listen=$'listen 127.0.0.1:10008 proxy_protocol;\n    http2 on;'
     fi
     mkdir -p /var/www/html
     if [[ ! -s /var/www/html/index.html ]]; then
@@ -693,8 +825,34 @@ server {
     }
 }
 EOF
+    # gRPC behind HAProxy: 443 (TLS already terminated there) and 80
+    # (clear h2c). HAProxy recognised the HTTP/2 preface and sends
+    # PROXY v2, so $proxy_protocol_addr is the real client. No
+    # certificate is needed, so this is emitted always -- the HAProxy
+    # backend exists even in pre-cert http mode, and ACME is untouched.
+    # Same 512k per-stream window as 2053 (measured there; see below).
+    {
+        cat <<EOF
+
+# Xray gRPC behind HAProxy (443 TLS / 80 plain): loopback h2c only.
+server {
+    $h2c_listen
+    server_name $DOMAIN;
+
+    tcp_nodelay on;
+    http2_body_preread_size 512k;
+
+    root /var/www/html;
+    client_max_body_size 0;
+    location / { return 404; }
+
+EOF
+        nginx_grpc_locations '$proxy_protocol_addr'
+        printf '}\n'
+    } >> /etc/nginx/sites-available/vps-autoscript
     if [[ -s "$TLS_DIR/fullchain.pem" && -s "$TLS_DIR/privkey.pem" ]]; then
-        cat >> /etc/nginx/sites-available/vps-autoscript <<EOF
+        {
+        cat <<EOF
 
 # Xray gRPC inbounds are plain loopback; TLS and HTTP/2 end here.
 server {
@@ -705,31 +863,40 @@ server {
     ssl_certificate_key $TLS_DIR/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
     ssl_prefer_server_ciphers off;
+    # tcp_nodelay already defaults on in nginx; written out so nobody
+    # has to wonder. ssl_buffer_size 4k is nginx's own smaller-record
+    # suggestion for time to first byte (the trade is slightly more
+    # record overhead on bulk), grpc_buffer_size 64k below is fewer
+    # reads and syscalls on one vCPU -- a read returns what is there,
+    # it never waits to fill -- and a shared session cache, which
+    # Ubuntu ships none of here, lets a reconnecting phone skip a full
+    # TLS 1.2 handshake. Plain directives, valid on 1.18 to 1.28.
+    # http2_body_preread_size is the one that was costing real speed:
+    # despite the name it is also the HTTP/2 per-stream receive window
+    # nginx advertises, and its 64k default caps a single gRPC upload
+    # at about 3.3 Mbit/s at 150 ms (measured with real Xray through
+    # this nginx shape: 3.32 at the default, 24.4 at 512k, download
+    # unchanged either way -- that window is the phone client's).
+    # grpc_buffer_size below never moved it. 512k, not 1m or 2m: the
+    # buffer is per stream with a body, 128 streams a connection by
+    # default, so 512k bounds a hostile connection at 64 MiB of
+    # window on a 1 GB box and still puts one upload above most phone
+    # uplinks. A server-context directive since long before 1.18; the
+    # 26.04 gate above is only the listen form 1.25 deprecated.
+    tcp_nodelay on;
+    ssl_buffer_size 4k;
+    ssl_session_cache shared:vps_grpc:5m;
+    ssl_session_timeout 4h;
+    http2_body_preread_size 512k;
 
     root /var/www/html;
     client_max_body_size 0;
     location / { return 404; }
 
-    location /vmess-grpc {
-        grpc_pass grpc://127.0.0.1:10005;
-        grpc_read_timeout 86400s;
-        grpc_send_timeout 86400s;
-        grpc_set_header X-Real-IP \$remote_addr;
-    }
-    location /vless-grpc {
-        grpc_pass grpc://127.0.0.1:10006;
-        grpc_read_timeout 86400s;
-        grpc_send_timeout 86400s;
-        grpc_set_header X-Real-IP \$remote_addr;
-    }
-    location /trojan-grpc {
-        grpc_pass grpc://127.0.0.1:10007;
-        grpc_read_timeout 86400s;
-        grpc_send_timeout 86400s;
-        grpc_set_header X-Real-IP \$remote_addr;
-    }
-}
 EOF
+        nginx_grpc_locations '$remote_addr'
+        printf '}\n'
+        } >> /etc/nginx/sites-available/vps-autoscript
     fi
     chmod 640 /etc/nginx/sites-available/vps-autoscript
     ln -sf /etc/nginx/sites-available/vps-autoscript /etc/nginx/sites-enabled/vps-autoscript
@@ -759,7 +926,14 @@ EOF
 # it (nginx, whose site is 0640, is the only thing that knows it, and a
 # wrong token is its 404). Everything else -- any method, path, host,
 # version, headers or number of blocks, CONNECT, a bare SSH banner, or
-# silence -- is the SSH payload proxy's, never the web site.
+# silence -- is the SSH payload proxy's, never the web site. The one
+# exception, on 80 and 443 only: a first line that is exactly the
+# HTTP/2 client preface ("PRI * HTTP/2.0") is gRPC, not SSH. Routing
+# is by those decrypted bytes, never by ALPN, so a payload app that
+# negotiates h2 and then writes an HTTP/1.1 payload still reaches SSH,
+# and a gRPC client that negotiates http/1.1 or nothing still reaches
+# gRPC. The preface's first newline is byte 16, so the accept rule
+# below already fires on it: no new delay for any connection.
 #
 # req.payload(0,0), not a length: a length longer than what has
 # arrived extracts nothing at all, which was tested the slow way.
@@ -779,6 +953,12 @@ haproxy_routes() {
     acl p_trojan  req.payload(0,0) -m reg ^[^[:space:]]+[[:space:]]+/trojan([/?]|[[:space:]]|$)
     acl p_ss      req.payload(0,0) -m reg ^[^[:space:]]+[[:space:]]+/ss([/?]|[[:space:]]|$)
     acl p_web     req.payload(0,0) -m reg ^[^[:space:]]+[[:space:]]+/(clients-[A-Za-z0-9_-]+/|\.well-known/acme-challenge/)
+    # HTTP/2 client preface, first line only: "PRI * HTTP/2.0\r\n".
+    # 16 bytes, not the full 24: inspection ends at that first \n, so a
+    # preface split across packets may have nothing after it yet.
+    # Binary, not regex: SETTINGS frames with NULs may follow in the
+    # same packet. Shorter openings extract nothing and never match.
+    acl p_h2      req.payload(0,16) -m bin 505249202a20485454502f322e300d0a
     # /ssh-ws before /ss, reserved paths before the payload proxy.
     use_backend ssh_ws  if p_ssh_ws
     use_backend ovpn_ws if p_ovpn_ws
@@ -787,10 +967,20 @@ haproxy_routes() {
     use_backend trojan  if p_trojan
     use_backend ss      if p_ss
     use_backend web     if p_web
+    # Last, before the payload default: the preface's second token is
+    # "*", so no reserved-path ACL can match it, and WS/ACME/download
+    # connections never even evaluate this rule. 443 and 80 only.
+    use_backend grpc_h2c if p_h2 { dst_port 80 443 }
     default_backend ssh_payload
 EOF
 }
 
+# No Nagle knob is written here because HAProxy 2.4 has none: there is
+# no nodelay keyword in defaults, bind or server (a config carrying one
+# fails haproxy -c), and none is needed -- in pure TCP mode HAProxy
+# already disables Nagle itself. option http-no-delay is HTTP-body only
+# and tcp-smart-accept would fight the inspect-delay above, so neither
+# belongs in this config either.
 write_haproxy_config() {
     local mode="$1"   # http (before a certificate exists) or full
     {
@@ -802,7 +992,13 @@ global
     user haproxy
     group haproxy
     maxconn 8192
-    ssl-default-bind-options ssl-min-ver TLSv1.2 no-tls-tickets
+    tune.bufsize 32768
+    # Session resumption stays on (no no-tls-tickets): tunnel apps
+    # reconnect constantly, and a resumed TLS 1.2 handshake is a round
+    # trip and a certificate verify saved on a far phone. Ticket keys
+    # are this process's own and die with it.
+    ssl-default-bind-options ssl-min-ver TLSv1.2
+    tune.ssl.lifetime 3600
 
 defaults
     log global
@@ -826,7 +1022,11 @@ EOF
             cat <<EOF
 
 frontend https_in
-    bind :443 ssl crt $TLS_DIR/haproxy.pem alpn http/1.1
+    # http/1.1 first on purpose: ALPN is server preference, so
+    # clients offering both (browsers, downloads, payload apps) keep
+    # http/1.1 exactly as before; only h2-only gRPC clients negotiate
+    # h2. Routing is by preface bytes, never ALPN.
+    bind :443 ssl crt $TLS_DIR/haproxy.pem alpn http/1.1,h2
     bind :8443 ssl crt $TLS_DIR/haproxy.pem alpn http/1.1
     bind :2096 ssl crt $TLS_DIR/haproxy.pem alpn http/1.1
     bind :2087 ssl crt $TLS_DIR/haproxy.pem alpn http/1.1
@@ -855,6 +1055,9 @@ backend ovpn_ws
 
 backend web
     server nginx 127.0.0.1:10080
+
+backend grpc_h2c
+    server nginx 127.0.0.1:10008 send-proxy-v2
 
 backend ssh_payload
     server payload 127.0.0.1:10016 send-proxy-v2
@@ -1112,6 +1315,10 @@ class Flow:
         self.send_lock = send_lock
         self.conid = conid
         self.sock = socket.socket(family, socket.SOCK_DGRAM)
+        # A timeout, because close() does not wake a thread blocked in
+        # recvfrom: live, one phone left 695 threads and 694 leaked UDP
+        # sockets here. The reply thread rechecks closed and exits.
+        self.sock.settimeout(5)
         self.requested = None      # (host, port) the client asked for
         self.transparent_dns = False
         self.closed = False
@@ -1121,6 +1328,8 @@ class Flow:
         while not self.closed:
             try:
                 payload, sender = self.sock.recvfrom(65535)
+            except (socket.timeout, TimeoutError):
+                continue
             except OSError:
                 return
             # A DNS query redirected to our resolver must look as if the
@@ -1143,6 +1352,12 @@ def handle(client):
     flows = OrderedDict()
     send_lock = threading.Lock()
     try:
+        # Datagrams over one TCP stream: Nagle would hold a small DNS
+        # reply behind an unacknowledged segment for no gain.
+        try:
+            client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
         client.settimeout(300)
         while True:
             length = struct.unpack("<H", read_exact(client, 2))[0]
@@ -1529,7 +1744,7 @@ chmod 755 "$LIB_DIR/slowdns-setup.sh"
 # (nat.sh above), and UDP 53 through udp53_mux.py. The multiplexer owns
 # 53 because DNSTT wants it too: strictly validated TXT queries for the
 # delegated DNSTT zone go to dnstt-server on 127.0.0.1:10053 (upstream
-# Dropbear on 127.0.0.1:143), every other DNS query is dropped, so this is
+# OpenSSH on 127.0.0.1:2223), every other DNS query is dropped, so this is
 # never an open resolver, and non-DNS traffic -- QUIC -- goes to
 # Hysteria2 on 127.0.0.1:443. That is why iodine cannot have the port
 # any more.
@@ -1751,20 +1966,44 @@ LimitNOFILE=65535
 [Install]
 WantedBy=multi-user.target
 EOF
+# -mtu is the largest DNS response payload dnstt-server will send,
+# and it does not clamp per query -- a resolver advertising less than
+# -mtu gets FORMERR and no tunnel at all. The selector offers only
+# 1231 first (this project's default, because a real resolver class
+# advertises exactly that and its queries are rejected at 1232),
+# upstream's own 1232 default (the DNS Flag Day size, 1 byte more
+# per response), and the slower 1024/512 compatibility fallbacks;
+# never higher, because a few percent where every resolver allows it
+# is not worth a tunnel that stops working on carrier resolvers.
+# Missing/invalid state (published v1.0.1 saved no dnstt.mtu) means
+# 1231; an explicit valid value is never overridden -- see the
+# migration note at DNSTT_MTUS in manage.py.
+# The saved value lives in state and manage.py writes it into
+# dnstt.env. This rerun call rewrites an existing env file from state
+# before the unit can start (an env from before the selector gains
+# DNSTT_MTU; an absent one stays absent, so off stays off), and the
+# unit's Environment=1231 sits under the file as a second belt:
+# systemd documents that EnvironmentFile settings override
+# Environment=, and ExecStart has no shell ${VAR:-default} at all, so
+# a domain-only env can never expand to an empty -mtu.
+"$LIB_DIR/manage.py" render-dnstt-env
 # Installed always, started only when the menu has set DNSTT up: the
 # condition is the env file "menu dnstt setup" writes (and "disable"
 # removes), so an enabled-but-unconfigured unit can never crash-loop.
+# No ssh unit dependency: OpenSSH may be socket- or service-
+# activated, and dnstt-server dials 127.0.0.1:2223 per session.
 cat > /etc/systemd/system/vps-autoscript-dnstt.service <<EOF
 [Unit]
-Description=DNSTT DNS tunnel to Dropbear (vps-autoscript)
-After=network-online.target dropbear.service
-Wants=network-online.target dropbear.service
+Description=DNSTT DNS tunnel to OpenSSH (vps-autoscript)
+After=network-online.target
+Wants=network-online.target
 ConditionPathExists=$STATE_DIR/dnstt.env
 
 [Service]
 Type=simple
+Environment=DNSTT_MTU=1231
 EnvironmentFile=$STATE_DIR/dnstt.env
-ExecStart=$LIB_DIR/dnstt-server -udp 127.0.0.1:10053 -privkey-file $STATE_DIR/dnstt/server.key \$DNSTT_DOMAIN 127.0.0.1:143
+ExecStart=$LIB_DIR/dnstt-server -udp 127.0.0.1:10053 -mtu \${DNSTT_MTU} -privkey-file $STATE_DIR/dnstt/server.key \$DNSTT_DOMAIN 127.0.0.1:2223
 Restart=on-failure
 RestartSec=5
 PrivateTmp=yes
@@ -1864,8 +2103,19 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 EOF
-# Speed limit: tc state does not survive a reboot, the stored rate does.
-# "limit-speed apply" exits 0 when no limit is set.
+# Speed limit and fq pacing: tc state does not survive a reboot, the
+# stored rate does. "limit-speed apply" reapplies a stored HTB limit,
+# and with no limit set puts fq pacing on the default interface --
+# default_qdisc=fq alone never reached it, because the device exists
+# before the sysctl file is applied. fq is best effort and exits 0, so
+# a kernel without it cannot fail the boot; a custom qdisc tree is left
+# alone either way. The same call puts initcwnd 20 on the one
+# main-table default route per family, replaying that route exactly
+# (see initcwnd_command in manage.py); it is a route attribute, not a
+# sysctl, so it needs this unit, and the enforce timer repeats the
+# check for a DHCP/RA route that arrives after network-online or a
+# renewal that replaces it. Best effort like fq, custom or multiple
+# defaults left alone, and nothing written to netplan/networkd.
 cat > /etc/systemd/system/vps-autoscript-tc.service <<EOF
 [Unit]
 Description=Reapply the vps-autoscript speed limit
@@ -1965,6 +2215,13 @@ systemctl enable --now vps-autoscript-stunnel ssh-ws ovpn-ws \
 # Restarted as well as enabled, for the same rerun reason as Hysteria2
 # below: enable --now leaves a running Python proxy on the old code.
 systemctl restart ssh-ws ovpn-ws vps-autoscript-ssh-payload vps-autoscript-session-watch
+# The UDP gateway for the same old-code reason, and the tc oneshot
+# because RemainAfterExit means enable --now never reruns it -- without
+# this a rerun would keep the old qdisc until the next reboot. A failed
+# tc unit is named by the verification below instead of killing the
+# install here with no summary; the no-limit fq path cannot fail it.
+systemctl restart vps-autoscript-udpgw@7100 vps-autoscript-udpgw@7200 vps-autoscript-udpgw@7300
+systemctl restart vps-autoscript-tc || true
 systemctl enable danted
 systemctl restart danted
 # Hysteria2 and the multiplexer always, now that the certificate, the
@@ -2000,13 +2257,24 @@ if [[ $PANEL_DISABLED -eq 0 ]]; then
     systemctl restart vps-autoscript-web-panel
 fi
 
+# Telegram bot: never enabled here (no token), but a bot already running
+# must pick up the new code -- it once kept serving the pre-update DNSTT
+# screen for hours because nothing restarted it. try-restart is a no-op
+# when it is off.
+systemctl try-restart vps-autoscript-telegram || true
+
 # --- vnstat (distro package, current syntax) and fail2ban -------------------
 systemctl enable --now vnstat
+# ignoreip is explicit, not assumed: the live box ignored nothing at
+# all, and every DNSTT login arrives from 127.0.0.1, so five failed
+# tunnel passwords would ban the whole DNS tunnel for an hour. Public
+# SSH guessing is still banned exactly as before.
 cat > /etc/fail2ban/jail.d/vps-autoscript.local <<'EOF'
 [sshd]
 enabled = true
 backend = systemd
 port = 22,2222,2223
+ignoreip = 127.0.0.1/8 ::1
 maxretry = 5
 bantime = 1h
 findtime = 10m
@@ -2104,7 +2372,7 @@ else
     printf '  FAILED  53/udp multiplexer not listening on %s\n' "$MUX_IPV4"
     FAILED=1
 fi
-for port in 7100 7200 7300 10001 10002 10003 10004 10005 10006 10007 \
+for port in 7100 7200 7300 10001 10002 10003 10004 10005 10006 10007 10008 \
             10012 10014 10015 10016 10080 10085; do
     check_port tcp "$port" loopback
 done
@@ -2204,12 +2472,15 @@ Version:       $BRAND $DISPLAY_NAME [ v$SCRIPT_VERSION ] ($SCRIPT_EDITION)
 Domain:        $DOMAIN  ($SERVER_IPV4)
 Xray WS TLS:   443, 8443, 2096, 2087   /vmess /vless /trojan /ss
 Xray WS plain: 80, 8080, 8880          same paths
-Xray gRPC TLS: 2053                    vmess-grpc vless-grpc trojan-grpc
+Xray gRPC:     443 TLS, 80 plain (no TLS), 2053 TLS
+               vmess-grpc vless-grpc trojan-grpc
 Shadowsocks:   8388 TCP/UDP direct, and /ss above
 SSH payload:   ANY payload on every HAProxy port -- any method, path,
                Host/SNI, headers or number of pipelined blocks gets one
                101 and Dropbear SSH. Only /vmess /vless /trojan /ss /ssh-ws
                /ovpn-ws, ACME and the download path are reserved.
+               On 80/443 a first line exactly PRI * HTTP/2.0 is
+               gRPC, not SSH.
 SSH-WS:        /ssh-ws on every HAProxy port (real WebSocket framing)
 OpenVPN-WS:    /ovpn-ws on every HAProxy port
 OpenSSH:       22, 2222, 2223

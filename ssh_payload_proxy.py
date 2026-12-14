@@ -22,7 +22,10 @@ TCP, or extra blocks that only turn up after the first answer (the
 So the rule here is deliberately not HTTP parsing at all:
 
   * collect whatever the client sends first (bounded: 500 ms of quiet,
-    5 s in total, 64 KiB), stopping early if the SSH banner shows up;
+    5 s in total, 64 KiB), stopping early if the SSH banner shows up or
+    a header block is already complete (a 20 ms grace then catches a
+    pipelined block still in flight -- the common injector payload used
+    to pay the full 500 ms on every single connect);
   * if anything preceded the banner, answer exactly one clean
     "101 Switching Protocols" (with a correct Sec-WebSocket-Accept
     when a key was in there), however many blocks there were;
@@ -65,6 +68,8 @@ COLLECT_SECONDS = 5.0     # total spent collecting the opening payload
 BANNER_SECONDS = 60.0     # total spent waiting for the SSH banner
 MAX_PAYLOAD = 64 * 1024   # opening payload, and discarded lines after it
 MAX_CONNECTIONS = 512
+COMPLETE_GRACE_SECONDS = 0.02  # pipelined block still in flight, loopback
+PROXIED_SILENT_SECONDS = 0.05  # HAProxy already held a silent client 5 s
 
 # The client's SSH identification string, at the start of a line (or of
 # the stream). Anchoring to a line start is what stops a header value
@@ -157,13 +162,25 @@ def split_at_banner(data):
     return data[:start], data[start:]
 
 
-def collect_opening(sock, data):
+def collect_opening(sock, data, proxied=False):
     """Read the opening payload until quiet, the banner, or the limits.
 
     ``data`` may be empty (the client is waiting for the server banner);
     that case gets FIRST_BYTE_SECONDS, not the full collect window,
     because HAProxy has already held the connection for its
-    inspect-delay by then and Dropbear's banner should go out.
+    inspect-delay by then and Dropbear's banner should go out. Behind
+    HAProxy (``proxied``) an empty opening can only be that silent
+    client -- a first line would have ended the inspection and arrived
+    with the PROXY header -- so it gets 50 ms, not another 500.
+
+    A complete header block is answered after a 20 ms grace instead of
+    500 ms of quiet: blocks pipelined in one write are already in
+    ``data`` (so the last Sec-WebSocket-Key still wins), a block still
+    in flight over loopback lands inside the grace, and anything later
+    is a split block, which the banner pump discards line by line
+    exactly as before. Only a payload with no blank line at all --
+    malformed, or a split whose rest has not come -- still waits the
+    full quiet window.
     """
     deadline = time.monotonic() + COLLECT_SECONDS
     while True:
@@ -173,8 +190,13 @@ def collect_opening(sock, data):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return data
-        sock.settimeout(min(IDLE_SECONDS if data else FIRST_BYTE_SECONDS,
-                            remaining))
+        if b"\r\n\r\n" in data or b"\n\n" in data:
+            wait = COMPLETE_GRACE_SECONDS
+        elif data:
+            wait = IDLE_SECONDS
+        else:
+            wait = PROXIED_SILENT_SECONDS if proxied else FIRST_BYTE_SECONDS
+        sock.settimeout(min(wait, remaining))
         try:
             chunk = sock.recv(16384)
         except (socket.timeout, TimeoutError):
@@ -283,6 +305,10 @@ def pump_client_to_upstream(client, upstream, pending=b""):
 def handle(client, peer):
     upstream = None
     try:
+        try:
+            client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
         # Find out whether the client speaks first before looking for a
         # PROXY header: HAProxy always sends one, but a direct local
         # test, and a client HAProxy held for its whole inspect-delay
@@ -296,13 +322,17 @@ def handle(client, peer):
             first = b""
         description, data = consume_proxy_header(client, first) \
             if first else (None, b"")
-        data = collect_opening(client, data) if first else b""
+        # Dropbear is connected before the payload is collected, so its
+        # child spawn and banner overlap the wait instead of following
+        # the 101. The banner sits in the kernel until the pump starts.
+        upstream = socket.create_connection(UPSTREAM, timeout=10)
+        upstream.settimeout(None)
+        data = collect_opening(client, data, proxied=description is not None) \
+            if first else b""
         payload, banner = split_at_banner(data)
         if payload.strip():
             client.settimeout(10)
             client.sendall(switching_protocols(payload))
-        upstream = socket.create_connection(UPSTREAM, timeout=10)
-        upstream.settimeout(None)
         for sock in (client, upstream):
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
