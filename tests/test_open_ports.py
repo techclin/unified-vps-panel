@@ -586,8 +586,8 @@ class Release(unittest.TestCase):
             ["1.0.4"])
         manifest = json.loads((ROOT / "versions.json").read_text())
         self.assertIn([v["version"] for v in manifest["versions"]],
-                      (["1.0.0", "1.0.1", "1.0.2"],
-                       ["1.0.0", "1.0.1", "1.0.2", "1.0.3"]))
+                      (["1.0.0", "1.0.1", "1.0.2", "1.0.3"],
+                       ["1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4"]))
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertRegex(changelog, r"(?m)^## v?1\.0\.3$")
         self.assertIn("All ports are open by default, TCP and UDP", changelog)
