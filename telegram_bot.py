@@ -77,7 +77,7 @@ COMMANDS = [
     ("online", "Who is connected now"),
     ("list", "All accounts"),
     ("expired", "Expired and expiring accounts"),
-    ("ports", "Port table"),
+    ("ports", "Ports"),
     ("system", "System & Tools"),
     ("speedtest", "Speedtest (Ookla)"),
     ("backup", "Dated backup on the server"),
@@ -568,9 +568,45 @@ class Panel:
             + (" <i>Xray restarted; reconnect the VPN to test.</i>"
                if changed else " <i>Already in that state.</i>"))
 
-    def ports_screen(self):
-        return fit(self._ports_lines()), self._system_rows(
-            "ports", [btn("🔄 Refresh", "st|ports")])
+    def ports_screen(self, notice=None):
+        mg = self.mg
+        lines = [self._system_title("ports")]
+        if notice:
+            lines += ["", notice]
+        try:
+            settings = mg.ports_settings()
+        except Exception as exc:
+            lines += ["", "🟡 <b>Could not read the ports setting</b>",
+                      esc(exc)]
+            return fit(lines), self._system_rows("ports")
+        lines.append("")
+        for label, value in mg.ports_status_rows(settings):
+            lines.append(self._kv(label, value))
+        lines += ["", f"<i>{esc(mg.PORTS_NOTE)}</i>"]
+        rows = [[btn(f"{number}. {label}", f"st|ports|{action}")]
+                for number, action, label in mg.PORTS_OPTIONS]
+        return fit(lines), self._system_rows("ports", *rows)
+
+    def ports_view_screen(self):
+        return fit(self._ports_lines()), kb(
+            [btn("🔄 Refresh", "st|ports|view")],
+            [btn("⬅️ Back", "st|ports"), btn("⚡ Main menu", "menu")])
+
+    def ports_close_confirm(self):
+        mg = self.mg
+        label = mg.PORTS_OPTIONS[2][2]
+        lines = [self._system_title("ports"), "",
+                 f"⚠️ <b>3. {esc(label)}?</b>", "",
+                 esc(mg.PORTS_CLOSE_WARNING), "",
+                 f"<i>{esc(mg.PORTS_NOTE)}</i>"]
+        return fit(lines), kb(
+            [btn("✅ Yes", "st|ports|close-all-yes")],
+            [btn("⬅️ Back", "st|ports"), btn("⚡ Main menu", "menu")])
+
+    def do_ports(self, action, port=None):
+        with self.mg.system_mutation_lock():
+            result = self.mg.change_ports(action, port)
+        return self.ports_screen(f"✅ <b>{esc(result['message'])}</b>")
 
 
     # -- System & Tools -----------------------------------------------------
@@ -710,6 +746,7 @@ class Panel:
         counts = {name: sum(1 for r in rows if r["status"] == name)
                   for name in ("up", "attention", "off", "unknown")}
         lines = [title, "",
+                 f"<b>1. {esc(self.mg.PORTS_OPTIONS[0][2])}</b>", "",
                  f"🟢 <b>{counts['up']} up</b> · "
                  f"🔴 {counts['attention']} need attention · "
                  f"⚪ {counts['off'] + counts['unknown']} off/unknown"]
@@ -1135,6 +1172,12 @@ class Panel:
                     f"to cancel."),
             "delete": "Type <b>DELETE</b> to go ahead, or anything else "
                       "to cancel.",
+            "open-port": (f"<b>4. {esc(self.mg.PORTS_OPTIONS[3][2])}</b>\n"
+                          f"🔌 Port number?\n<i>1-65535. "
+                          f"{esc(self.mg.PORTS_NOTE)}</i>"),
+            "close-port": (f"<b>5. {esc(self.mg.PORTS_OPTIONS[4][2])}</b>\n"
+                           f"🔌 Port number?\n<i>1-65535. "
+                           f"{esc(self.mg.PORTS_NOTE)}</i>"),
         }
         lines = [self._system_title(tool_id), ""]
         if flow["data"].get("heading"):
@@ -1142,11 +1185,17 @@ class Panel:
         if error:
             lines += [f"🟡 {esc(error)}", ""]
         lines.append(prompts[step])
+        if tool_id == "ports":      # Back is the Ports submenu
+            return fit(lines), kb([btn("⬅️ Back", "st|ports"),
+                                   btn("⚡ Main menu", "menu")])
         return fit(lines), self._system_rows(tool_id)
 
     def _advance_system_flow(self, flow, text):
         mg, tool_id, step = self.mg, flow["tool"], flow["step"]
         try:
+            if step in ("open-port", "close-port"):
+                action = "open" if step == "open-port" else "close"
+                return self.do_ports(action, text), True
             if step == "domain":
                 old = mg.check_new_domain(self.state(), text)
                 extra = ["", f"<code>{esc(old)}</code> → <code>{esc(text)}</code>"]
@@ -1236,6 +1285,17 @@ class Panel:
         sub = parts[2] if len(parts) > 2 else None
         if sub is None:
             return self.system_tool_screen(tool_id), None, False
+        if tool_id == "ports" and sub == "view":
+            return self.ports_view_screen(), None, False
+        if tool_id == "ports" and sub == "open-all":
+            return self.do_ports("open-all"), None, True
+        if tool_id == "ports" and sub == "close-all":
+            return self.ports_close_confirm(), None, False
+        if tool_id == "ports" and sub == "close-all-yes":
+            return self.do_ports("close-all"), None, True
+        if tool_id == "ports" and sub in ("open", "close"):
+            flow = self._system_flow(tool_id, f"{sub}-port")
+            return self._system_flow_screen(flow), flow, False
         if tool_id == "change-domain" and sub == "form":
             flow = self._system_flow(tool_id, "domain")
             return self._system_flow_screen(flow), flow, False

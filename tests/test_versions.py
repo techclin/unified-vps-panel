@@ -740,7 +740,7 @@ class Installer(Base):
     def test_version_only_in_install_sh_and_after_verification(self):
         script = (ROOT / "install.sh").read_text()
         self.assertEqual(re.findall(r'(?m)^SCRIPT_VERSION="([^"]+)"$',
-                                    script), ["1.0.2"])
+                                    script), ["1.0.3"])
         self.assertEqual(re.findall(r'(?m)^SCRIPT_EDITION="([^"]+)"$',
                                     script), ["unified-vps-panel"])
         for name in ("manage.py", "telegram_bot.py", "web_panel.py"):

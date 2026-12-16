@@ -2467,7 +2467,7 @@ def _service_html(state):
     return body
 
 
-def _ports_html():
+def _ports_table_html():
     try:
         rows = manage.ports_data()
     except Exception as exc:
@@ -2615,6 +2615,61 @@ def _system_form(session, tool_id, inner, confirm=""):
             f'{csrf_field(session)}{inner}</form>')
 
 
+def _ports_html(session):
+    """Status, the five options in terminal order, then the current
+    ports table option 1 anchors to."""
+    labels = {action: (number, label)
+              for number, action, label in manage.PORTS_OPTIONS}
+    try:
+        settings = manage.ports_settings()
+    except Exception as exc:
+        body = (f'<div class="card"><h2>Could not read the ports '
+                f'setting</h2><div class="flash warn">{e(exc)}</div></div>')
+        return (body + f'<div class="section" id="current-ports">'
+                f'<h2>{labels["view"][0]}. {e(labels["view"][1])}</h2>'
+                + _ports_table_html() + "</div>")
+    body = ('<div class="card">'
+            + kv_rows(manage.ports_status_rows(settings))
+            + f'<p class="muted">{e(manage.PORTS_NOTE)}</p></div>')
+
+    def heading(action):
+        number, label = labels[action]
+        return f"<h2>{number}. {e(label)}</h2>"
+
+    def whole(action, confirm=""):
+        number, label = labels[action]
+        return _system_form(
+            session, "ports",
+            f'<input type="hidden" name="action" value="{e(action)}">'
+            f'<div class="actions"><button class="btn'
+            f'{" danger" if action == "close-all" else " primary"}">'
+            f'{number}. {e(label)}</button></div>', confirm=confirm)
+
+    def specific(action):
+        number, label = labels[action]
+        return _system_form(
+            session, "ports",
+            f'<input type="hidden" name="action" value="{e(action)}">'
+            + field("Port", "port", kind="number", required=True,
+                    hint="1-65535, one port; incoming TCP + UDP together.",
+                    attrs='min="1" max="65535" step="1"')
+            + f'<button class="btn primary">{number}. {e(label)}</button>')
+
+    body += ('<div class="card section">' + heading("view")
+             + f'<p><a class="btn" href="#current-ports">'
+               f'{labels["view"][0]}. {e(labels["view"][1])}</a></p>'
+             + heading("open-all") + whole("open-all")
+             + heading("close-all")
+             + f'<p>{e(manage.PORTS_CLOSE_WARNING)}</p>'
+             + whole("close-all", confirm=manage.PORTS_CLOSE_WARNING)
+             + heading("open") + specific("open")
+             + heading("close") + specific("close")
+             + "</div>")
+    body += (f'<div class="section" id="current-ports">'
+             + heading("view") + _ports_table_html() + "</div>")
+    return body
+
+
 def _job_confirm_body(session, tool_id, extra="", logout=False,
                       button="Yes, start it"):
     return (f'<div class="card"><p>{e(manage.SYSTEM_TOOL_DETAILS[tool_id])}'
@@ -2638,7 +2693,7 @@ def system_tool_page(session, state, tool_id):
     if tool_id in ("service-status", "ports", "system-information",
                    "bandwidth"):
         body = {"service-status": lambda: _service_html(state),
-                "ports": _ports_html,
+                "ports": lambda: _ports_html(session),
                 "system-information": lambda: _system_info_html(state),
                 "bandwidth": _bandwidth_html}[tool_id]()
     elif tool_id == "speedtest-history":
@@ -3938,6 +3993,14 @@ class PanelHandler(BaseHTTPRequestHandler):
                 lambda token=token: manage.cloudflare_dns(
                     manage.load_state(), token=token, quiet=True))
             return self.redirect(f"/system/secret/{record['id']}")
+        if tool_id == "ports" and action in ("open-all", "close-all",
+                                             "open", "close"):
+            port = ((form.get("port") or "").strip()
+                    if action in ("open", "close") else None)
+            with manage.system_mutation_lock():
+                result = manage.change_ports(action, port)
+            self.flash(session, "ok", result["message"])
+            return self.redirect("/system/tools/ports")
         if tool_id == "speed-limit" and action in ("set", "clear"):
             rate = None
             if action == "set":

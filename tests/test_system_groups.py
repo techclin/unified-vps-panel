@@ -259,7 +259,7 @@ class Telegram(base.Base):
         self.assertIn("🟢 <b>1 active</b>", text)
         with mock.patch.object(manage, "ports_data",
                                return_value=ports_fixture()):
-            text = self.panel.system_tool_screen("ports")[0]
+            text = self.panel.ports_view_screen()[0]
         self.assertNotIn("<pre>", text)
         self.assertIn("<code>tcp 2053</code>", text)
         with mock.patch.object(manage, "system_info_data",
@@ -274,11 +274,10 @@ class Telegram(base.Base):
         self.assertLess(text.index("Today"), text.index("vnstat detail"))
         self.assertIn("truncated", text)
         with mock.patch.object(manage, "ports_data", return_value=[]):
-            self.assertIn("0 up",
-                          self.panel.system_tool_screen("ports")[0])
+            self.assertIn("0 up", self.panel.ports_view_screen()[0])
         with mock.patch.object(manage, "ports_data",
                                side_effect=OSError("<down>")):
-            text = self.panel.system_tool_screen("ports")[0]
+            text = self.panel.ports_view_screen()[0]
         self.assertIn("Could not read ports", text)
         self.assertIn("&lt;down&gt;", text)
 

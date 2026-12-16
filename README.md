@@ -16,6 +16,13 @@ covers the web panel.
 purpose. Want this in 14 languages? See
 [unified-vps-panel-multi-language](https://github.com/techclin/unified-vps-panel-multi-language).
 
+**All ports are open by default, TCP and UDP** — another app on a
+free port just works. **System & Tools → Ports** (terminal, Telegram
+or web) can close everything the script does not use, or open and
+close one specific port; outgoing always stays open. An app that
+listens publicly is on the internet while its port is open, so give
+it a strong password. Internal services stay on loopback.
+
 No script password, no licence check, all the code is in this repo.
 
 ## The web panel

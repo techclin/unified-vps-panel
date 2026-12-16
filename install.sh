@@ -62,7 +62,7 @@ REPO_RAW="${VPS_AUTOSCRIPT_RAW:-https://raw.githubusercontent.com/techclin/unifi
 # manage.py reads these two lines back out of a downloaded installer
 # before offering it, so keep them exactly this shape, once each.
 SCRIPT_EDITION="unified-vps-panel"
-SCRIPT_VERSION="1.0.2"
+SCRIPT_VERSION="1.0.3"
 # Display names only, mirrored from manage.py because this header runs
 # before any component is fetched. SCRIPT_EDITION and every state,
 # service, file, unit and environment name are unchanged.
@@ -71,16 +71,16 @@ DISPLAY_NAME="UNIFIED VPS"
 # sha256 of the component files in this repo; update these in the same
 # commit whenever manage.py, ssh_ws_proxy.py, ssh_payload_proxy.py,
 # telegram_bot.py, udp53_mux.py or web_panel.py changes.
-MANAGE_SHA256="116dace04993a7ed26641cbfbb838fdb03efb5088f21f193a5df81370a55c5d4"
+MANAGE_SHA256="8c875943192ad0f54e6bbfc0e534d6edc13e9f430252e4288bf809d777b14be2"
 WS_SHA256="6cc655106eb292e8b0da00cbe2f38b770f16bd80c10bc675a6562db5a3d0714a"
-TELEGRAM_SHA256="b54e9b58a180af6b20dbca74862dc447859e23d01f87d2e5096d0fb7aa4d4248"
+TELEGRAM_SHA256="f8df396ec172e2091aef86561a89920e6101c4f76b114e9a4f6b7eea6dce2138"
 UDP53_SHA256="978c4dcd8d35fd330e22f2773d924d8dc250123b014fd6ba1c56492ac32547b7"
 PAYLOAD_SHA256="4045138956e092ea84777af876c61c963b168ada0b96e9fe1c2440dfe7862830"
 # PLACEHOLDER, all zeros on purpose: fetch_component requires an exact
 # pin, so the install refuses web_panel.py until this is set to the real
 # sha256 of the web_panel.py in this repo. Update it in the same commit
 # as any web_panel.py change, like every other pin above.
-PANEL_SHA256="69cf2495789b9c54516674a5daab8c67e8915f5d3d06ea58b03aee1ae346cf75"
+PANEL_SHA256="65a7937270d5f6ff5c8ce978b919f7e373cb48d2d3f1eecb60efc24af701123d"
 
 # Upstream tunnel daemons, pinned exactly. Hysteria2 v2.14.0 (MIT), the
 # plain linux-amd64 asset (not the AVX build, which older VPS CPUs cannot
@@ -113,11 +113,13 @@ LOG_FILE="/var/log/vps-autoscript-install.log"
 STATE_DIR="/etc/vps-autoscript"
 LIB_DIR="/usr/local/lib/vps-autoscript"
 TLS_DIR="$STATE_DIR/tls"
-# Every port a client may reach from the internet. Loopback backends
+# Every port this script serves to the internet (this list is for
+# verification; manage.py mirrors it exactly for the Ports menu's
+# script-ports-only mode). Loopback backends
 # (10001-10016, 10053, 10080, 10085, 7100/7200/7300) are deliberately
-# absent. The Hysteria2 hopping range 20000-30000/udp is opened with
-# the firewall below; it has no listening socket of its own. 2083 is
-# the HTTPS web panel: the firewall opens it here, but verification
+# absent. The Hysteria2 hopping range 20000-30000/udp is a NAT
+# redirect below; it has no listening socket of its own. 2083 is
+# the HTTPS web panel, open in either Ports mode, but verification
 # only expects a listener once the owner has set a panel password, so
 # an unconfigured panel never fails an install.
 PANEL_PORT=2083
@@ -324,30 +326,6 @@ while [[ $SKIP_DNS_CHECK -eq 0 ]]; do
     esac
 done
 
-# --- Firewall, before anything else listens. SSH is allowed first, the
-# --- rules are complete before UFW is switched on, and established
-# --- connections are kept by UFW's own base rules, so this cannot cut
-# --- off the session running the installer. Forwarding is allowed as a
-# --- policy because OpenVPN clients are NATed through this box; the
-# --- NAT rules and the hopping redirect live in nat.sh, reapplied on
-# --- boot by
-# --- vps-autoscript-nat.service after UFW, which is our netfilter
-# --- persistence (no separate netfilter-persistent to fight UFW). -----
-log "Configuring UFW (SSH first, then the tunnel ports)"
-ufw allow 22/tcp >/dev/null
-for port in "${PUBLIC_TCP[@]}"; do ufw allow "$port/tcp" >/dev/null; done
-for port in "${PUBLIC_UDP[@]}"; do ufw allow "$port/udp" >/dev/null; done
-# Hysteria2 port hopping. The NAT redirect in nat.sh rewrites these to
-# 443 in PREROUTING, before UFW's input chain, so 443/udp is the rule
-# that does the work; the range is opened too so the firewall listing
-# says plainly what this box accepts, and so hopping does not depend on
-# that ordering subtlety.
-ufw allow 20000:30000/udp >/dev/null
-ufw default deny incoming >/dev/null
-ufw default allow outgoing >/dev/null
-sed -i 's/^DEFAULT_FORWARD_POLICY=.*/DEFAULT_FORWARD_POLICY="ACCEPT"/' /etc/default/ufw
-ufw --force enable
-
 # --- Component files: local copies if present, else this repo, always
 # --- hash-verified (an empty or 404 download can never slip through) -----
 fetch_component() {
@@ -375,6 +353,27 @@ fetch_component ssh_payload_proxy.py "$PAYLOAD_SHA256" "$LIB_DIR/ssh_payload_pro
 fetch_component web_panel.py "$PANEL_SHA256" "$LIB_DIR/web_panel.py"
 chmod 755 "$LIB_DIR/manage.py" "$LIB_DIR/ssh_ws_proxy.py" "$LIB_DIR/telegram_bot.py" "$LIB_DIR/udp53_mux.py" "$LIB_DIR/ssh_payload_proxy.py" "$LIB_DIR/web_panel.py"
 ln -sf "$LIB_DIR/manage.py" /usr/local/sbin/menu
+
+# --- Firewall: the saved Ports setting, applied by manage.py alone so
+# --- the installer and the menu can never disagree. Components are
+# --- fetched and hash-verified first, for exactly this call. No
+# --- ports.json -- a fresh install, or the first v1.0.3 update of an
+# --- older one -- means all incoming ports open, TCP and UDP, IPv4
+# --- and IPv6, with this script's old per-port allows deleted so a
+# --- fail2ban ban or the SOCKS limit DROP is never shadowed by a
+# --- redundant ACCEPT. A saved setting is preserved exactly, mode and
+# --- specific exceptions: a box its owner closed to script ports only
+# --- is never briefly opened by a rerun, and an invalid setting stops
+# --- the install here instead of being silently reset. Outgoing is
+# --- always default allow, forwarding ACCEPT for the NATed OpenVPN
+# --- clients, UFW is never reset, and unrelated operator rules stay.
+# --- Internal backends are loopback-bound, never UFW-hidden, and the
+# --- verification below checks that by address. The NAT rules and the
+# --- hopping redirect live in nat.sh, reapplied on boot by
+# --- vps-autoscript-nat.service after UFW (no netfilter-persistent to
+# --- fight it) and by manage.py after every ports change. --------------
+log "Configuring UFW ports (TCP + UDP; all open by default)"
+"$LIB_DIR/manage.py" ports apply
 
 # Random path segment for client downloads, generated once and kept.
 # The file is 0600; the nginx site that names it is 0640 root, so local
@@ -1522,24 +1521,31 @@ cat > "$LIB_DIR/nat.sh" <<'EOF'
 set -Eeuo pipefail
 IFACE="$(ip -4 route show default | awk '{print $5; exit}')"
 [ -n "$IFACE" ] || { echo "no default interface" >&2; exit 1; }
+# Every -C check is >/dev/null 2>&1: iptables-nft prints the matching
+# rule to stdout, which put ten iptables lines in the terminal and the
+# installer log on every ports change (live 2026-12-16).
 for net in 10.8.0.0/24 10.9.0.0/24 10.10.0.0/24; do
-    iptables -t nat -C POSTROUTING -s "$net" -o "$IFACE" -j MASQUERADE 2>/dev/null \
+    iptables -t nat -C POSTROUTING -s "$net" -o "$IFACE" -j MASQUERADE >/dev/null 2>&1 \
         || iptables -t nat -A POSTROUTING -s "$net" -o "$IFACE" -j MASQUERADE
-    iptables -C FORWARD -s "$net" -j ACCEPT 2>/dev/null \
+    iptables -C FORWARD -s "$net" -j ACCEPT >/dev/null 2>&1 \
         || iptables -A FORWARD -s "$net" -j ACCEPT
-    iptables -C FORWARD -d "$net" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null \
+    iptables -C FORWARD -d "$net" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT >/dev/null 2>&1 \
         || iptables -A FORWARD -d "$net" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 done
-# Hysteria2 port hopping: every incoming UDP port in 20000-30000 lands
+# Hysteria2 port hopping: UDP 20000-30000 addressed to this box lands
 # on the one daemon on 443, so a client can hop ports without the server
-# holding ten thousand sockets. No -i interface match, on purpose: this
-# exact rule is the one the menu checks for and uninstall removes, and
-# PREROUTING only ever sees incoming packets, never locally generated
-# ones. The honest cost of no -i is that the range is reserved on every
-# interface, tunnels included: an OpenVPN client sending UDP to some
-# internet host on 20000-30000 is redirected here too.
-iptables -t nat -C PREROUTING -p udp --dport 20000:30000 -j REDIRECT --to-ports 443 2>/dev/null \
-    || iptables -t nat -A PREROUTING -p udp --dport 20000:30000 -j REDIRECT --to-ports 443
+# holding ten thousand sockets. The destination must be local: the old
+# rule had no such match, so an OpenVPN client sending UDP through this
+# box to an internet host on 20000-30000 was redirected here too, which
+# would break the all-outgoing-ports-open promise for forwarded clients.
+# Add the narrow rule first, then remove every copy of the old broad
+# one, so hopping never has a gap on a rerun. Locally generated traffic
+# never sees PREROUTING either way.
+iptables -t nat -C PREROUTING -p udp -m addrtype --dst-type LOCAL --dport 20000:30000 -j REDIRECT --to-ports 443 >/dev/null 2>&1 \
+    || iptables -t nat -A PREROUTING -p udp -m addrtype --dst-type LOCAL --dport 20000:30000 -j REDIRECT --to-ports 443
+while iptables -t nat -D PREROUTING -p udp --dport 20000:30000 -j REDIRECT --to-ports 443 2>/dev/null; do
+    :
+done
 EOF
 chmod 755 "$LIB_DIR/nat.sh"
 cat > /etc/systemd/system/vps-autoscript-nat.service <<EOF
@@ -1613,6 +1619,11 @@ socks pass {
 EOF
 install -d -m 750 -o "$XRAY_USER" -g root /var/log/vps-autoscript
 touch /var/log/vps-autoscript/danted.log
+# Owned like the Xray log beside it: logrotate runs as that user
+# (su $XRAY_USER), and a root-owned 640 danted.log made every
+# daily logrotate fail with Permission denied. Dante's
+# privileged process is root, so it still writes the log.
+chown "$XRAY_USER":root /var/log/vps-autoscript/danted.log
 chmod 640 /var/log/vps-autoscript/danted.log
 # Ubuntu's danted unit mounts /var read-only; the watcher needs its
 # connect log, so allow exactly that directory back.
@@ -1720,8 +1731,8 @@ IODINED_ARGS=-c -d dns0 -l $LISTEN_IP -n $PUBLIC_IP 10.10.0.1/24 $NS_DOMAIN
 IODINED_PASSWORD=$PASSWORD
 ENVEOF
 chmod 600 "$STATE_DIR/slowdns.env"
-ufw allow 53/udp >/dev/null
-# UFW has just been reloaded; make sure the NAT rules are still there.
+# UDP 53 is a script port in either Ports mode; still make sure the
+# NAT rules are there.
 if [ -x /usr/local/lib/vps-autoscript/nat.sh ]; then
     /usr/local/lib/vps-autoscript/nat.sh
 fi
@@ -2293,6 +2304,7 @@ check_cmd() {
         printf '  FAILED  %s\n' "$what"; FAILED=1
     fi
 }
+check_cmd "UFW ports setting applied (TCP + UDP)" "$LIB_DIR/manage.py" ports verify
 check_cmd "haproxy config" haproxy -c -f /etc/haproxy/haproxy.cfg
 check_cmd "nginx config" nginx -t
 check_cmd "sshd config" sshd -t
@@ -2373,15 +2385,15 @@ else
     FAILED=1
 fi
 for port in 7100 7200 7300 10001 10002 10003 10004 10005 10006 10007 10008 \
-            10012 10014 10015 10016 10080 10085; do
+            10012 10014 10015 10016 10020 10021 10080 10085; do
     check_port tcp "$port" loopback
 done
 # 10014 above is Hysteria2's traffic-stats API: loopback only, and the
 # quota/device-limit enforcer is blind without it. The hopping range has
 # no socket, so the NAT table is the only honest place to look for it.
 check_cmd "Hysteria2 hopping redirect 20000-30000 -> 443" \
-    iptables -t nat -C PREROUTING -p udp --dport 20000:30000 \
-        -j REDIRECT --to-ports 443
+    iptables -t nat -C PREROUTING -p udp -m addrtype --dst-type LOCAL \
+        --dport 20000:30000 -j REDIRECT --to-ports 443
 if [[ -x "$LIB_DIR/hysteria" && "$(sha256_of "$LIB_DIR/hysteria")" == "$HYSTERIA_SHA256" ]]; then
     printf '  ok      Hysteria2 %s binary, pinned hash\n' "$HYSTERIA_VERSION"
 else
