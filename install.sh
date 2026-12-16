@@ -62,7 +62,7 @@ REPO_RAW="${VPS_AUTOSCRIPT_RAW:-https://raw.githubusercontent.com/techclin/unifi
 # manage.py reads these two lines back out of a downloaded installer
 # before offering it, so keep them exactly this shape, once each.
 SCRIPT_EDITION="unified-vps-panel"
-SCRIPT_VERSION="1.0.3"
+SCRIPT_VERSION="1.0.4"
 # Display names only, mirrored from manage.py because this header runs
 # before any component is fetched. SCRIPT_EDITION and every state,
 # service, file, unit and environment name are unchanged.
@@ -327,22 +327,47 @@ while [[ $SKIP_DNS_CHECK -eq 0 ]]; do
 done
 
 # --- Component files: local copies if present, else this repo, always
-# --- hash-verified (an empty or 404 download can never slip through) -----
+# --- hash-verified (an empty or 404 download can never slip through).
+# --- The new file is written to a temp file beside the live one and
+# --- checked in full -- non-empty, pinned hash, valid Python -- before
+# --- one rename swaps it in, so a download cut halfway can never leave
+# --- a truncated manage.py behind: on any failure the temp file is
+# --- removed and the installed file is left exactly as it was. ---------
 fetch_component() {
     local name="$1" expected="$2" dest="$3"
-    local script_dir
+    local script_dir tmp actual
     script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    # Same directory as the destination, so the final mv is one atomic
+    # rename on the same filesystem, never a copy that can stop halfway.
+    tmp="$(mktemp "$(dirname "$dest")/.${name}.XXXXXX")"
     if [[ -s "$script_dir/$name" ]]; then
-        cp "$script_dir/$name" "$dest"
+        if ! cp "$script_dir/$name" "$tmp"; then
+            rm -f "$tmp"
+            die "$name could not be copied from $script_dir; the installed file, if any, was left unchanged."
+        fi
     else
-        curl -fsSL "$REPO_RAW/$name" -o "$dest"
+        if ! curl -fsSL "$REPO_RAW/$name" -o "$tmp"; then
+            rm -f "$tmp"
+            die "$name download failed: $REPO_RAW/$name -- the installed file, if any, was left unchanged. Check the network and rerun the same install command."
+        fi
     fi
-    [[ -s "$dest" ]] || die "$name downloaded empty"
-    local actual
-    actual="$(sha256sum "$dest" | awk '{print $1}')"
-    [[ "$actual" == "$expected" ]] \
-        || die "$name hash mismatch (got $actual). If you edited the component, update its sha256 in install.sh in the same commit."
-    python3 -m py_compile "$dest"
+    if [[ ! -s "$tmp" ]]; then
+        rm -f "$tmp"
+        die "$name downloaded empty; the installed file, if any, was left unchanged. Check the network and rerun the same install command."
+    fi
+    actual="$(sha256sum "$tmp" | awk '{print $1}')"
+    if [[ "$actual" != "$expected" ]]; then
+        rm -f "$tmp"
+        die "$name hash mismatch (got $actual); the installed file, if any, was left unchanged. A download cut halfway looks like this, so check the network and rerun. If you edited the component, update its sha256 in install.sh in the same commit."
+    fi
+    # compile() on the bytes, not py_compile: the same syntax check, but
+    # no __pycache__ written beside the live components.
+    if ! python3 -c 'import sys; compile(open(sys.argv[1], "rb").read(), sys.argv[2], "exec")' "$tmp" "$name"; then
+        rm -f "$tmp"
+        die "$name is not valid Python (its error is above); the installed file, if any, was left unchanged."
+    fi
+    chmod 755 "$tmp"
+    mv -f "$tmp" "$dest"
 }
 log "Fetching and verifying components"
 fetch_component manage.py "$MANAGE_SHA256" "$LIB_DIR/manage.py"
@@ -651,9 +676,28 @@ systemctl restart dropbear
 # --- loopback or Shadowsocks, so none of them needs a certificate. ------
 log "Installing Xray (official XTLS installer)"
 XRAY_INSTALLER="$(mktemp)"
-curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh -o "$XRAY_INSTALLER"
-[[ -s "$XRAY_INSTALLER" ]] || die "Xray installer downloaded empty"
-bash "$XRAY_INSTALLER" install
+# No pinned hash here on purpose: this is the official installer's
+# moving main, and an invented pin would break every install the day
+# upstream edits it. What can be checked is checked before it runs --
+# the download arrived, is not empty, and is at least valid bash, so a
+# file cut halfway is refused instead of half-run -- and the temp file
+# is removed on every way out.
+if ! curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh -o "$XRAY_INSTALLER"; then
+    rm -f "$XRAY_INSTALLER"
+    die "Xray installer download failed: https://github.com/XTLS/Xray-install/raw/main/install-release.sh -- check the network and rerun the same install command."
+fi
+if [[ ! -s "$XRAY_INSTALLER" ]]; then
+    rm -f "$XRAY_INSTALLER"
+    die "Xray installer downloaded empty; check the network and rerun the same install command."
+fi
+if ! bash -n "$XRAY_INSTALLER"; then
+    rm -f "$XRAY_INSTALLER"
+    die "Xray installer is not valid bash (a download cut halfway looks like this); refusing to run it. Check the network and rerun the same install command."
+fi
+if ! bash "$XRAY_INSTALLER" install; then
+    rm -f "$XRAY_INSTALLER"
+    die "the official Xray installer failed; its output is above. Rerun the same install command once the cause is fixed."
+fi
 rm -f "$XRAY_INSTALLER"
 [[ -x /usr/local/bin/xray ]] || die "Xray binary missing after official install"
 /usr/local/bin/xray version | awk 'NR == 1'  # not head: pipefail+SIGPIPE

@@ -6,6 +6,16 @@ with a web panel. Newest first.
 Every change in VPS-AUTOSCRIPT is included here. For the full list,
 see the [main changelog](https://github.com/techclin/vps-autoscript/blob/main/CHANGELOG.md).
 
+## 1.0.4
+
+*2026-12-16 — safer downloads*
+
+- If a download is cut halfway during an install or update, your
+  working files stay as they were. Each new file is checked in full
+  before it replaces the old one, so a bad network cannot break the
+  menu. Just rerun the same command.
+- Nothing else changed: same ports, links, menus and accounts.
+
 ## 1.0.3
 
 *2026-12-16 — Ports menu, all open by default*
