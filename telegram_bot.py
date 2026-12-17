@@ -1770,6 +1770,10 @@ class Panel:
                 rows.append([btn("⏻ Disable DNSTT", "dnstt|disable")])
         if proto == "openvpn":
             rows.append([btn("⬇️ Client files", "ovpnfiles")])
+        if proto == "ssh":
+            rows.append([btn(
+                f"🔐 {self.mg._db_t('Dropbear version')} · "
+                f"{self.mg.dropbear_choice()}", "dropbear")])
         rows.append([btn("⬅️ Main menu", "menu")])
         return fit(lines), kb(*rows)
 
@@ -1894,10 +1898,13 @@ class Panel:
                 "🔒 SSH-SSL <code>445 / 777</code>",
                 "✨ WS TLS <code>443 / 8443 / 2096 / 2087</code>",
                 "✨ WS plain <code>80 / 8080 / 8880</code>",
-                "🧩 Any payload: <b>YES</b> · path <code>/ssh-ws</code>",
+                "🧩 Any payload: <b>YES</b> · SSH + OpenVPN · 101 or no-response · paths <code>/ssh-ws</code> <code>/ovpn-ws</code>",
                 "🛡 OpenVPN <code>TCP+UDP 1194</code> · SOCKS5 "
                 "<code>1080</code>",
                 "📦 UDP gw <code>7100 / 7200 / 7300</code>",
+                'While on OpenVPN, some apps block the server domain/IP. Use the tunnel gateway: TCP profile 10.8.0.1 · UDP profile 10.9.0.1.',
+                'Panel while on OpenVPN: https://10.8.0.1:2083 (TCP) · https://10.9.0.1:2083 (UDP). Certificate warning is expected (cert is for the domain): Advanced → Proceed.',
+                'SSH while on OpenVPN: gateway above, ports 22 / 109 / 143.',
             ]
             url = mg.download_url(state)
             if url:
@@ -2113,6 +2120,63 @@ class Panel:
                                       "mtu", mtu=value)
         return self.dnstt_mtu_screen("✅ " + esc(text.strip()))
 
+
+    def dropbear_screen(self, notice=None, group=None):
+        mg = self.mg
+        status = mg.dropbear_status()
+        groups = dict(mg.dropbear_groups())
+        heading = {"older": "Older versions",
+                   "newer": "Newer versions"}.get(group)
+        lines = [f"🔐 <b>{esc(mg._db_t('Dropbear version'))}</b>", ""]
+        if notice:
+            lines += [notice, ""]
+        lines += [
+            mg._db_t("Current: {p0} (running {p1}; system package {p2})",
+                     p0=f"<code>{esc(status['choice'])}</code>",
+                     p1=f"<code>{esc(status['running'] or '?')}</code>",
+                     p2=f"<code>{esc(status['system'] or '?')}</code>"),
+            "", f"⚠️ {esc(mg._db_t(mg.DROPBEAR_OLD_WARNING))}"]
+        if status.get("fallback_from"):
+            lines += ["", "⚠️ " + esc(mg._db_t(
+                "Dropbear fallback: {p0} failed, {p1} is running "
+                "instead", p0=status["fallback_from"],
+                p1=status["choice"]))]
+        if heading:
+            lines += ["", f"<b>{esc(mg._db_t(heading))}</b>"]
+            rows = [[btn(("✅ " if status["choice"] == version else "")
+                          + version
+                          + (f" · {mg._db_t('default')}"
+                             if version == mg.DROPBEAR_DEFAULT_CHOICE
+                             else ""),
+                          f"dropbear|{version}")]
+                    for version in groups[heading]]
+            rows.append([btn(f"⬅️ {mg._db_t('Back')}", "dropbear")])
+        else:
+            default = mg.DROPBEAR_DEFAULT_CHOICE
+            rows = [
+                [btn(("✅ " if status["choice"] == "latest" else "")
+                     + mg._db_t("Latest (system)"),
+                     "dropbear|latest")],
+                [btn(("✅ " if status["choice"] == default else "")
+                     + f"{default} · {mg._db_t('default')}",
+                     f"dropbear|{default}")],
+                [btn(f"{mg._db_t('Older versions')} ›",
+                     "dropbear|older")],
+                [btn(f"{mg._db_t('Newer versions')} ›",
+                     "dropbear|newer")],
+                [btn("⬅️ SSH", "p|ssh")],
+            ]
+        return fit(lines), kb(*rows)
+
+
+    def do_dropbear(self, choice):
+        record = self.mg.start_dropbear_job(choice, surface="telegram")
+        return self.dropbear_screen(
+            "⏳ " + esc(self.mg._db_t(
+                "Switching Dropbear to {p0} in the background; "
+                "tap Dropbear version again to check (job {p1})",
+                p0=choice, p1=record["id"])))
+
     def dnstt_setup_screen(self, error=None):
         state = self.state()
         enabled = bool(state.get("dnstt", {}).get("enabled"))
@@ -2233,7 +2297,7 @@ class Panel:
             lines += ["", f"🟡 {esc(status['warning'])}"]
         buttons = [btn(("✅ " if option["value"] == status["interval"]
                         else "")
-                       + option["label"].removeprefix("Every "),
+                       + (option["label"][6:] if option["label"].startswith("Every ") else option["label"]),
                        f"autoreboot|set|{option['value']}")
                    for option in status["options"]]
         rows = [buttons[:2], buttons[2:]]
@@ -2282,6 +2346,7 @@ class Panel:
                      "<b>UDP</b>", f"<code>{esc(url)}client-udp.ovpn</code>",
                      "", "<b>TCP</b>",
                      f"<code>{esc(url)}client-tcp.ovpn</code>"]
+        lines += ["", 'While on OpenVPN, some apps block the server domain/IP. Use the tunnel gateway: TCP profile 10.8.0.1 · UDP profile 10.9.0.1.', 'Panel while on OpenVPN: https://10.8.0.1:2083 (TCP) · https://10.9.0.1:2083 (UDP). Certificate warning is expected (cert is for the domain): Advanced → Proceed.', 'SSH while on OpenVPN: gateway above, ports 22 / 109 / 143.']
         return fit(lines), kb([btn("⬅️ OpenVPN", "p|openvpn")])
 
     def backup_screen(self):
@@ -2382,6 +2447,18 @@ class Panel:
     def flow_screen(self, flow, error=None):
         if flow["type"] == "system":
             return self._system_flow_screen(flow, error)
+        if flow["type"] == "dropbear":
+            choice = flow["data"]["choice"]
+            lines = [f"🔐 <b>{esc(self.mg._db_t('Dropbear version'))}"
+                     "</b>", ""]
+            if error:
+                lines += [f"🟡 {esc(error)}", ""]
+            if choice != "latest":
+                lines += ["⚠️ " + esc(self.mg._db_t(
+                    self.mg.DROPBEAR_OLD_WARNING)), ""]
+            lines.append(esc(self.mg._db_t(
+                "Type RUN to switch Dropbear to {p0}", p0=choice)))
+            return fit(lines), kb([btn("✖️ Cancel", "cancel")])
         if flow["type"] == "banner_edit":
             lines = ["📜 <b>Edit banner</b>", ""]
             if error:
@@ -2447,6 +2524,11 @@ class Panel:
         text = raw.strip()
         if flow["type"] == "system":
             return self._advance_system_flow(flow, text)
+        if flow["type"] == "dropbear":
+            if text != "RUN":
+                return self.flow_screen(
+                    flow, self.mg._db_t("Not switched")), False
+            return self.do_dropbear(flow["data"]["choice"]), True
         if flow["type"] == "banner_edit":
             try:
                 return self.do_banner("set", raw.strip() + "\n"), True
@@ -2681,6 +2763,21 @@ class Panel:
             if sub == "disableyes":
                 return self.do_dnstt_disable(), None, True
             return self.dnstt_screen(), None, False
+        if action == "dropbear":
+            sub = parts[1] if len(parts) > 1 else None
+            if sub is None:
+                return self.dropbear_screen(), None, False
+            if sub in ("older", "newer"):
+                return self.dropbear_screen(group=sub), None, False
+            if sub != "latest" and sub not in self.mg.DROPBEAR_VERSIONS:
+                raise ValueError("that button is out of date — tap /menu")
+            if sub == self.mg.dropbear_choice():
+                return self.dropbear_screen(
+                    "✅ " + esc(self.mg._db_t("Already on {p0}",
+                                              p0=sub))), None, False
+            flow = {"type": "dropbear", "proto": "ssh", "step": 0,
+                    "data": {"choice": sub}}
+            return self.flow_screen(flow), flow, False
         if action == "banner":
             sub = parts[1] if len(parts) > 1 else None
             if sub == "edit":

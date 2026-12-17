@@ -58,6 +58,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import ssl
 import string
 import sys
@@ -1151,6 +1152,339 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:rgba(4,7,15,.78);bord
  *,*:before,*:after{animation-duration:.001s!important;animation-iteration-count:1!important;transition-duration:.001s!important}
  html{scroll-behavior:auto}.dot.green,.livedot{animation:none}
 }
+/* ===== Liquid glass app shell (layout C, approved 2026-12-17) =====
+   Dark glass over a dim static wallpaper (darkened 2026-12-17: near-black navy, very subtle glow): the colour fields, rings
+   and grid show straight through every panel. Real backdrop-filter is
+   capped to the frame surfaces only, never cards/rows/inputs:
+     desktop dashboard 2 (.side, .hero); other desktop pages 1 (.side)
+     mobile closed 3 (.topbar, .hero, .tabbar; drawer blur is applied
+       only while body.menu-open, so a closed drawer costs nothing)
+     mobile drawer open 4 (the 3 above + .side); login/setup 2
+       (.apphead, .loginbox .card)
+   Everything else fakes glass with a dark navy tint, a subtle
+   refraction edge and specular inset highlights, painted once.
+   Breakpoint is 980px, not the old 880px: the floating sidebar takes
+   284px (252 + insets) before the 760px app column starts, so between
+   881-980px the column would be squeezed to ~580px and the resource
+   cards and tables would cramp; those widths get the drawer + tab
+   bar and the full-width column instead. Logical properties
+   (inset-inline, margin-inline, text-align:start/end) mirror the
+   sidebar/drawer for Arabic/Urdu. */
+:root{--bg:#02050d;--ink:#f4f7ff;--mut:#c7d2e8;--dim:#a9b8d0;
+--line:rgba(170,205,255,.18);--r:22px;
+--glass:linear-gradient(155deg,rgba(11,23,47,.62),rgba(6,15,34,.54) 48%,rgba(3,9,22,.60));
+--edge:linear-gradient(160deg,rgba(210,235,255,.38),rgba(170,220,255,.16) 28%,rgba(255,255,255,0.0288) 55%,rgba(110,210,235,.24) 82%,rgba(110,200,235,.20));
+--spec:inset 0 1px 0 rgba(220,240,255,0.144),inset 0 -1px 0 rgba(255,255,255,0.0384),inset 1px 0 0 rgba(255,255,255,0.0576),inset -1px 0 0 rgba(170,220,255,.09),inset 0 22px 34px -20px rgba(160,210,255,.14);
+--shadow:0 24px 54px rgba(0,0,0,.55),0 4px 16px rgba(0,0,0,.42)}
+body{background:var(--bg)}
+/* vivid wallpaper: saturated colour fields + rings + grid, static,
+   painted once; no filter:blur() on a huge element, no image */
+body:before{background:
+ repeating-linear-gradient(0deg,rgba(160,200,255,.022) 0 1px,transparent 1px 72px),
+ repeating-linear-gradient(90deg,rgba(160,200,255,.022) 0 1px,transparent 1px 72px),
+ radial-gradient(circle 340px at 88% 12%,transparent 58%,rgba(90,115,200,.10) 59%,rgba(90,115,200,.025) 63%,transparent 64%),
+ radial-gradient(circle 460px at 6% 88%,transparent 60%,rgba(60,160,190,.11) 61%,rgba(60,180,200,.035) 65%,transparent 66%),
+ radial-gradient(900px 620px at 2% -10%,rgba(0,90,140,.10),rgba(0,150,220,0) 62%),
+ radial-gradient(860px 620px at 102% -6%,rgba(70,60,150,.08),rgba(110,90,220,0) 62%),
+ radial-gradient(760px 580px at 88% 112%,rgba(12,75,120,.075),rgba(20,120,180,0) 64%),
+ radial-gradient(720px 560px at 4% 108%,rgba(0,105,95,.08),rgba(0,180,160,0) 64%),
+ radial-gradient(640px 520px at 52% 46%,rgba(25,55,130,.06),rgba(40,90,200,0) 68%),
+ linear-gradient(160deg,#03101f,#020a18 46%,#020714 78%,#01040a)}
+.card,.side,.topbar,.tabbar,.apphead,.greet,.statusline,.top,.foot,.credit,
+.quick a,.rowitem,.label{text-shadow:0 1px 10px rgba(0,0,0,.65),0 1px 3px rgba(0,0,0,.55)}
+a{color:#8fd3ea}
+::selection{background:rgba(120,190,230,.28)}
+/* brand / nav */
+.mark{overflow:hidden;box-shadow:0 14px 32px rgba(10,0,60,.45),inset 0 1px 0 rgba(255,255,255,0.264),inset 0 -8px 14px rgba(30,20,90,.35)}
+.mark:after{content:"";position:absolute;inset:0;background:linear-gradient(180deg,rgba(200,230,255,.14),rgba(255,255,255,0) 46%)}
+.mark .ic{position:relative;z-index:1}
+.brand b{background:none;-webkit-background-clip:initial;background-clip:initial;color:#fff}
+.brand small{display:block;color:var(--mut);font-size:11.5px;font-weight:800;letter-spacing:.1em}
+.version-badge{display:inline-block;margin-top:5px;padding:2px 9px;border-radius:99px;font-size:11px;font-weight:900;letter-spacing:.05em;white-space:nowrap;color:#fff;background:rgba(255,255,255,0.096);border:1px solid rgba(255,255,255,0.288);box-shadow:inset 0 1px 0 rgba(255,255,255,0.288)}
+.topbar .version-badge{margin:0 6px 0 0;padding:0 6px}
+.navlabel{color:#e0f2fe}
+.nav a{border-radius:99px;color:#f2f6ff;padding:9px 12px}
+.nav a .ic{color:#bae6fd}
+.nav a:hover{background:rgba(255,255,255,0.0768);color:#fff}
+[dir=rtl] .nav a:hover{transform:translateX(-2px)}
+.nav a:hover .ic{color:#fff}
+.nav a.on{color:#fff;background:linear-gradient(180deg,rgba(45,105,160,.34),rgba(20,55,100,.22));box-shadow:inset 0 1px 0 rgba(255,255,255,0.384),inset 0 0 0 1px rgba(255,255,255,0.168),0 8px 22px rgba(10,0,60,.35)}
+.nav a.on:before{display:none}
+.nav a.on .ic{color:#fff}
+.nav em{margin-inline-start:auto;color:#fff;background:rgba(255,255,255,0.0864);border-color:rgba(255,255,255,0.168);box-shadow:inset 0 1px 0 rgba(255,255,255,0.192)}
+.sidefoot{background:linear-gradient(150deg,rgba(10,22,46,.58),rgba(4,11,26,.52));border:1px solid rgba(255,255,255,0.192);border-radius:18px;color:#eef3ff;box-shadow:var(--spec)}
+.sidefoot b{color:#fff}
+.side{display:flex;flex-direction:column;overflow:hidden}
+.sidescroll{flex:1;min-height:0;overflow-y:auto;scrollbar-width:none;margin:0 -4px;padding:0 4px}
+.sidescroll::-webkit-scrollbar{display:none}
+.sideuser{display:flex;align-items:center;gap:8px;margin-top:14px;padding:10px;border-radius:18px;flex:none;background:linear-gradient(180deg,rgba(16,34,66,.66),rgba(7,17,38,.58));border:1px solid rgba(255,255,255,0.216);box-shadow:var(--spec),0 14px 30px rgba(10,0,60,.35)}
+.sideuser .avatar{width:34px;height:34px}
+.sideuser b{display:block;font-size:14px;max-width:104px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sideuser small{color:#dbeafe;display:block;font-size:11px}
+.sideuser form{margin-inline-start:auto;flex:none}
+.sideuser .btn{border-radius:99px;padding:7px 10px;min-height:36px;font-size:13px;white-space:nowrap}
+.sideclose{display:none}
+/* header / headings */
+.eyebrow{color:#bdf3ff}
+h1{background:none;-webkit-background-clip:initial;background-clip:initial;color:#fff}
+.lede,.muted{color:#f0f4ff}
+.lede{font-weight:600}
+.userbox{background:linear-gradient(180deg,rgba(12,26,52,.66),rgba(5,13,30,.58));border:1px solid rgba(255,255,255,0.216);box-shadow:var(--spec)}
+.avatar{box-shadow:0 8px 20px rgba(10,0,60,.4),inset 0 1px 0 rgba(255,255,255,0.312),inset 0 -6px 12px rgba(40,20,110,.35)}
+.label{color:#fff}
+.foot{color:rgba(255,255,255,0.422)}
+.credit{color:rgba(255,255,255,0.422)}
+.credit a{color:#8fd3ea}
+/* cards: fake glass everywhere except .hero (real blur, capped) */
+.card{border:1px solid transparent;background:var(--glass) padding-box,var(--edge) border-box;box-shadow:var(--shadow),var(--spec)}
+.hero{background:linear-gradient(155deg,rgba(13,28,56,.60),rgba(7,17,38,.52) 52%,rgba(3,9,22,.58)) padding-box,var(--edge) border-box;
+ -webkit-backdrop-filter:blur(18px) saturate(105%) brightness(.78);backdrop-filter:blur(18px) saturate(105%) brightness(.78)}
+.hero:before{content:"";position:absolute;inset:0;pointer-events:none;background:linear-gradient(180deg,rgba(200,230,255,.10),rgba(255,255,255,0) 44%)}
+.hero-grid{position:relative;flex-direction:column;align-items:stretch;gap:18px}
+.hero-sub{color:#f0f4ff;font-weight:600}
+.livedot{box-shadow:0 0 10px rgba(46,230,168,.8)}
+.hero-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.hero-stat{min-width:0;padding:13px 15px;border-radius:18px;background:linear-gradient(180deg,rgba(12,26,52,.64),rgba(5,13,30,.56));border:1px solid rgba(255,255,255,0.23);box-shadow:var(--spec)}
+.hero-stat span{color:#fff}
+.stat small{color:var(--dim)}
+/* dashboard quick tiles + protocol list (preview layout, real links) */
+.quick{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:18px 0 2px}
+.quick a{display:flex;flex-direction:column;align-items:center;gap:8px;text-align:center;padding:16px 6px;border-radius:20px;color:#fff;font-weight:750;border:1px solid transparent;background:linear-gradient(160deg,rgba(10,22,46,.60),rgba(5,13,30,.54)) padding-box,var(--edge) border-box;box-shadow:var(--shadow),var(--spec);transition:transform .18s}
+.quick a:hover{text-decoration:none;transform:translateY(-3px)}
+.quick .tile,.rowitem .tile{position:relative;overflow:hidden;flex:none;display:grid;place-items:center;color:#fff;background:linear-gradient(135deg,var(--ac,#0891b2),var(--ac2,#6366f1));box-shadow:inset 0 1px 0 rgba(255,255,255,0.312),inset 0 -10px 16px rgba(20,16,70,.38),0 14px 28px rgba(10,0,60,.42),0 0 14px -6px var(--ac,rgba(80,180,210,.30))}
+.quick .tile{width:46px;height:46px;border-radius:15px}
+.quick .tile,.rowitem .tile,.proto .tile,.mark,.avatar{filter:saturate(.68) brightness(.74)}
+.quick .tile:after,.rowitem .tile:after,.proto .tile:after{content:"";position:absolute;inset:0;background:linear-gradient(180deg,rgba(200,230,255,.16),rgba(255,255,255,0) 50%)}
+.quick .tile .ic,.rowitem .tile .ic,.proto .tile .ic{position:relative;z-index:1}
+#protocols{scroll-margin-top:96px}
+.listcard{padding:8px;overflow:hidden;background:linear-gradient(160deg,rgba(10,22,46,.60),rgba(5,13,30,.54)) padding-box,var(--edge) border-box}
+.rowitem{display:flex;align-items:center;gap:14px;padding:14px 12px;border-radius:16px;color:inherit;transition:background .18s}
+.rowitem+.rowitem{border-top:1px solid rgba(255,255,255,0.134)}
+.rowitem:hover{background:linear-gradient(90deg,rgba(35,85,140,.26),rgba(10,30,60,.10));text-decoration:none}
+.rowitem .tile{width:44px;height:44px;border-radius:14px}
+.rowitem b{display:block}
+.rowitem small{color:#f4f8ff;font-weight:620}
+.rowitem .end{margin-inline-start:auto;text-align:end;flex:none}
+.rowitem .end b{font-size:20px;letter-spacing:-.03em}
+.rowitem .end small{display:block}
+/* resources / network */
+.main:not(.wide) .res-top{flex-direction:column;text-align:center}
+.main:not(.wide) .ring{width:98px;height:98px}
+.ring{background:conic-gradient(from -90deg,var(--c1),var(--c2) calc(var(--p)*1%),rgba(255,255,255,0.134) calc(var(--p)*1%));box-shadow:0 14px 32px rgba(10,0,60,.42),inset 0 1px 0 rgba(255,255,255,0.192)}
+.ring:before{background:linear-gradient(180deg,rgba(12,26,52,.64),rgba(5,13,30,.56));border:1px solid rgba(255,255,255,0.216);box-shadow:inset 0 1px 0 rgba(255,255,255,0.24)}
+.ring-in span{color:#fff}
+.legend{color:#f0f4ff}
+.legend i{margin-inline-end:6px;margin-right:0}
+.net-rates small{color:#fff}
+.bar{background:rgba(20,0,70,.35);box-shadow:inset 0 2px 6px rgba(10,0,60,.55),inset 0 -1px 0 rgba(255,255,255,0.168)}
+.bar span{background:linear-gradient(180deg,rgba(200,230,255,.14),rgba(255,255,255,0) 45%),linear-gradient(90deg,#047857,#0e7490)}
+.quota-top span{text-align:end;color:#f0f4ff}
+/* services / protocol tiles / pills */
+.service{background:linear-gradient(180deg,rgba(10,22,46,.62),rgba(4,11,26,.55));border:1px solid rgba(255,255,255,0.202);box-shadow:var(--spec)}
+.service:hover{border-color:rgba(255,255,255,0.36)}
+.dot{background:rgba(255,255,255,0.264)}
+.dot.green{background:var(--mint);box-shadow:0 0 10px rgba(46,230,168,.75)}
+.proto:hover{border-color:transparent;box-shadow:0 26px 52px rgba(10,0,60,.5),var(--spec)}
+.proto .tile{overflow:hidden;box-shadow:inset 0 1px 0 rgba(255,255,255,0.312),inset 0 -10px 16px rgba(20,16,70,.38),0 14px 28px rgba(10,0,60,.42)}
+.proto p{color:#f0f4ff}
+.pill{box-shadow:inset 0 1px 0 rgba(255,255,255,0.192)}
+.pill.good{background:rgba(30,150,110,.22);color:#e2fff2;border-color:rgba(140,255,205,.65)}
+.pill.bad{background:rgba(170,60,90,.24);color:#ffe4ea;border-color:rgba(255,170,190,.65)}
+.pill.dim{background:rgba(255,255,255,0.0768);color:#fff;border-color:rgba(255,255,255,0.216)}
+.pill.info{background:rgba(25,130,160,.24);color:#e6fbff;border-color:rgba(160,245,255,.65)}
+.pill.warn{background:rgba(170,125,25,.24);color:#fff3d6;border-color:rgba(255,220,130,.65)}
+/* controls: glossy glass buttons, clear inset inputs */
+.btn,button.btn{border:1px solid rgba(255,255,255,0.264);color:#fff;border-radius:14px;background:linear-gradient(180deg,rgba(16,34,66,.68),rgba(8,19,42,.58) 52%,rgba(5,13,30,.55));box-shadow:var(--spec),0 10px 24px rgba(10,0,60,.35)}
+.btn:hover{border-color:rgba(255,255,255,0.408);filter:brightness(1.08)}
+.btn.primary{background:linear-gradient(180deg,rgba(200,230,255,.16),rgba(255,255,255,0) 48%),linear-gradient(135deg,#0a5a73,#1d3f8f 58%,#3a2f78);border:1px solid rgba(255,255,255,0.192);color:#fff;box-shadow:0 14px 34px rgba(30,50,140,.40),inset 0 1px 0 rgba(255,255,255,0.336),inset 0 -12px 20px rgba(40,24,110,.4),0 0 22px -8px rgba(100,80,200,.35)}
+.btn.danger{background:linear-gradient(180deg,rgba(251,113,133,.34),rgba(244,63,94,.16));border-color:rgba(255,170,190,.65);color:#ffe4ea}
+.btn.ghost{background:rgba(255,255,255,0.048)}
+.mini{border:1px solid rgba(255,255,255,0.24);background:rgba(255,255,255,0.0768);color:#fff;box-shadow:inset 0 1px 0 rgba(255,255,255,0.24)}
+.mini:hover{border-color:#fff;color:#fff}
+.field>span{color:#fff}
+.field small{color:#f0f4ff}
+.check{color:#fff}
+input,textarea,select{border:1px solid rgba(255,255,255,0.25);background:linear-gradient(180deg,rgba(8,18,40,.72),rgba(3,9,22,.66));color:#fff;border-radius:14px;box-shadow:inset 0 2px 9px rgba(16,0,70,.35),inset 0 -1px 0 rgba(255,255,255,0.168)}
+input:hover,textarea:hover,select:hover{border-color:rgba(255,255,255,0.384)}
+input:focus,textarea:focus,select:focus{border-color:#fff;box-shadow:0 0 0 4px rgba(103,232,249,.35),inset 0 2px 9px rgba(16,0,70,.35)}
+input::placeholder,textarea::placeholder{color:rgba(255,255,255,0.36)}
+select option{background:#0a1226;color:#fff}
+/* toasts / modal: fake glass (blur cap), tinted so text stays clear */
+.flash{box-shadow:var(--shadow),var(--spec)}
+.flash.ok{background:linear-gradient(160deg,rgba(25,120,90,.34),rgba(4,55,42,.48));border-color:rgba(140,255,205,.65);color:#eafff5}
+.flash.warn{background:linear-gradient(160deg,rgba(150,110,20,.34),rgba(80,55,4,.48));border-color:rgba(255,220,130,.65);color:#fff8e6}
+.flash.error{background:linear-gradient(160deg,rgba(160,55,85,.36),rgba(80,8,28,.50));border-color:rgba(255,170,190,.65);color:#fff0f3}
+.modalwrap{background:rgba(1,3,10,.62)}
+.modal{border:1px solid transparent;background:linear-gradient(160deg,rgba(14,30,60,.72),rgba(6,15,34,.66)) padding-box,var(--edge) border-box;box-shadow:var(--shadow),var(--spec)}
+.modal p{color:#f0f4ff}
+.modal .tile{background:rgba(170,60,90,.24);border-color:rgba(255,170,190,.6);color:#ffe4ea}
+/* tables / rows / code: clear wrap, darker inset for long links */
+.tablewrap{overflow:auto;border:1px solid rgba(255,255,255,0.192);background:linear-gradient(180deg,rgba(9,20,42,.58),rgba(4,11,26,.52));box-shadow:var(--spec)}
+th{text-align:start;color:#fff;background:rgba(24,4,80,.34);border-bottom:1px solid rgba(255,255,255,0.144)}
+td{border-top:1px solid rgba(255,255,255,0.096)}
+tbody tr:hover td{background:rgba(255,255,255,0.0576)}
+.sub{color:#f4f8ff;font-weight:620}
+.kv{border-bottom:1px solid rgba(255,255,255,0.106)}
+.kv span{color:#f0f4ff}
+.copy{background:rgba(16,0,70,.38);border:1px solid rgba(255,255,255,0.182);box-shadow:var(--spec)}
+.copy-head{color:#fff}
+.copy code{color:#bdf3ff}
+pre{background:rgba(16,0,70,.38);border:1px solid rgba(255,255,255,0.182);color:#f2f6ff;box-shadow:var(--spec)}
+.empty{color:#fff}
+.once{border:1px solid rgba(255,220,130,.65);background:linear-gradient(160deg,rgba(150,110,20,.30),rgba(20,30,55,.40)) padding-box,var(--edge) border-box}
+/* auto reboot / choices */
+.reboot-hero{background:linear-gradient(155deg,rgba(13,28,56,.60),rgba(7,17,38,.52) 52%,rgba(3,9,22,.58)) padding-box,var(--edge) border-box}
+.countdown{background:none;-webkit-background-clip:initial;background-clip:initial;color:#fff;text-shadow:0 2px 30px rgba(103,232,249,.35)}
+.choice .face{background:linear-gradient(160deg,rgba(10,22,46,.60),rgba(5,13,30,.54));border:1px solid rgba(255,255,255,0.202);box-shadow:var(--spec)}
+.choice .face .ic{color:#bae6fd}
+.choice span{color:#f0f4ff}
+.choice:hover .face{border-color:rgba(255,255,255,0.384)}
+.choice input:checked+.face{border-color:#fff;background:linear-gradient(155deg,rgba(25,130,160,.24),rgba(124,108,220,.30));box-shadow:0 16px 38px rgba(10,0,60,.45),var(--spec)}
+.choice input:checked+.face .ic{color:#fff}
+.choice .now{color:#a7f3d0}
+/* speedtest */
+.gauge{background:conic-gradient(from -90deg,var(--c1) 0,var(--c2) calc(var(--p)*1%),rgba(255,255,255,0.134) calc(var(--p)*1%));box-shadow:0 14px 32px rgba(10,0,60,.42),inset 0 1px 0 rgba(255,255,255,0.192)}
+.gauge:before{background:linear-gradient(180deg,rgba(12,26,52,.64),rgba(5,13,30,.56));border:1px solid rgba(255,255,255,0.216)}
+.gauge-inner span{color:#fff}
+.speedmeta>div{background:linear-gradient(180deg,rgba(10,22,46,.62),rgba(4,11,26,.55));border:1px solid rgba(255,255,255,0.202);box-shadow:var(--spec)}
+.speedmeta small{color:#f0f4ff}
+.gaugescale,.terms{color:rgba(255,255,255,0.422)}
+/* login / setup: header pill + clear glass card (the 2 blur surfaces) */
+.login{padding:26px 18px}
+.loginbox{width:min(480px,100%)}
+.apphead{display:flex;align-items:center;justify-content:center;gap:12px;padding:10px 14px;border-radius:99px;border:1px solid rgba(255,255,255,0.264);background:linear-gradient(180deg,rgba(12,26,52,.66),rgba(5,13,30,.58));box-shadow:var(--spec),0 16px 38px rgba(10,0,60,.42);
+ -webkit-backdrop-filter:blur(16px) saturate(105%) brightness(.78);backdrop-filter:blur(16px) saturate(105%) brightness(.78)}
+.apphead .mark{width:40px;height:40px;border-radius:13px}
+.apphead b{letter-spacing:.09em;font-size:13px;display:block;line-height:1.2}
+.apphead small{color:#f0f4ff;font-size:11.5px;font-weight:800;letter-spacing:.1em;display:block}
+.apphead .version-badge{margin:0}
+.greet{margin:30px 2px 4px;font-size:clamp(30px,6vw,42px);letter-spacing:-.03em;line-height:1.08;text-align:center;font-weight:850}
+.statusline{color:#f0f4ff;font-weight:600;margin:0 2px 20px;text-align:center}
+.loginbox .card{border-radius:28px;background:linear-gradient(160deg,rgba(12,26,52,.62),rgba(5,13,30,.56)) padding-box,var(--edge) border-box;
+ -webkit-backdrop-filter:blur(16px) saturate(105%) brightness(.78);backdrop-filter:blur(16px) saturate(105%) brightness(.78)}
+.login-body{padding:26px}
+.login-feats span{background:rgba(255,255,255,0.0768);border:1px solid rgba(255,255,255,0.23);color:#fff;box-shadow:inset 0 1px 0 rgba(255,255,255,0.24)}
+/* ---- desktop >980px: floating glass sidebar + centred app column.
+   Dashboard column 760px; wide pages (tables/forms/system grids)
+   1020px so a wide table scrolls inside its wrap, not the page. ---- */
+@media(min-width:981px){
+ .shell{display:block;padding-inline-start:284px;min-height:100vh}
+ .side{position:fixed;inset-inline-start:16px;inset-inline-end:auto;top:16px;bottom:16px;width:252px;height:auto;z-index:50;
+  padding:22px 16px 18px;border-radius:28px;border:1px solid rgba(255,255,255,0.216);
+  background:linear-gradient(165deg,rgba(10,22,46,.66),rgba(5,13,30,.58) 45%,rgba(20,80,110,.30));
+  box-shadow:0 24px 60px rgba(10,0,60,.45),inset 0 1px 0 rgba(255,255,255,0.36),inset 0 -1px 0 rgba(255,255,255,0.0864);
+  -webkit-backdrop-filter:blur(18px) saturate(105%) brightness(.78);backdrop-filter:blur(18px) saturate(105%) brightness(.78)}
+ .side .brand{padding-bottom:16px}
+ .main{max-width:760px;padding:30px 16px 64px}
+ .main.wide{max-width:1020px}
+ .top{margin-bottom:20px}
+ .userbox{display:none}
+ .topbar,.tabbar,.scrim{display:none}
+}
+/* ---- mobile <=980px: header pill, drawer sidebar, floating tab bar.
+   Same aside markup as desktop (single nav source); the drawer blur
+   exists only under body.menu-open. ---- */
+@media(max-width:980px){
+ .shell{display:block}
+ .topbar{position:sticky;top:12px;z-index:50;display:flex;align-items:center;gap:11px;
+  margin:12px 12px 0;padding:9px 10px 9px 14px;border-radius:99px;
+  border:1px solid rgba(255,255,255,0.264);
+  background:linear-gradient(180deg,rgba(12,26,52,.66),rgba(5,13,30,.58));
+  box-shadow:var(--spec),0 16px 38px rgba(10,0,60,.42);
+  -webkit-backdrop-filter:blur(16px) saturate(105%) brightness(.78);backdrop-filter:blur(16px) saturate(105%) brightness(.78)}
+ .topbar .mark{width:38px;height:38px;border-radius:12px}
+ .topbar>div{min-width:0}
+ .topbar b{letter-spacing:.08em;font-size:12.5px;display:block;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+ .topbar small{color:#f0f4ff;font-size:11px;display:block;max-width:56vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+ .burger{margin-inline-start:auto;margin-left:auto;width:42px;height:42px;flex:none;display:grid;place-items:center;border-radius:50%;cursor:pointer;
+  border:1px solid rgba(255,255,255,0.24);color:#fff;
+  background:linear-gradient(180deg,rgba(18,38,72,.70),rgba(8,19,42,.60));
+  box-shadow:inset 0 1px 0 rgba(255,255,255,0.384),0 8px 20px rgba(10,0,60,.35)}
+ [dir=rtl] .burger{margin-left:0;margin-right:auto}
+ .side{position:fixed;inset-inline-start:12px;inset-inline-end:auto;top:12px;bottom:12px;width:min(290px,84vw);height:auto;z-index:70;
+  padding:22px 16px 18px;border-radius:28px;border:1px solid rgba(255,255,255,0.24);
+  background:linear-gradient(165deg,rgba(11,24,50,.72),rgba(5,13,30,.64) 45%,rgba(20,80,110,.32));
+  box-shadow:0 24px 60px rgba(10,0,60,.5),inset 0 1px 0 rgba(255,255,255,0.384),inset 0 -1px 0 rgba(255,255,255,0.096);
+  transform:translateX(-112%);visibility:hidden;
+  transition:transform .32s cubic-bezier(.2,.8,.2,1),visibility 0s linear .32s}
+ [dir=rtl] .side{transform:translateX(112%)}
+ body.menu-open .side{transform:none;visibility:visible;transition:transform .32s cubic-bezier(.2,.8,.2,1);
+  -webkit-backdrop-filter:blur(18px) saturate(105%) brightness(.78);backdrop-filter:blur(18px) saturate(105%) brightness(.78)}
+ .side .brand{padding-bottom:16px;padding-inline-end:46px}
+ .sideclose{display:grid;place-items:center;position:absolute;top:14px;inset-inline-end:14px;width:38px;height:38px;
+  border-radius:50%;cursor:pointer;border:1px solid rgba(255,255,255,0.24);color:#fff;
+  background:linear-gradient(180deg,rgba(18,38,72,.70),rgba(8,19,42,.60));
+  box-shadow:inset 0 1px 0 rgba(255,255,255,0.384)}
+ .sideclose .ic{width:17px;height:17px}
+ .scrim{display:block;position:fixed;inset:0;z-index:60;background:rgba(1,3,10,.60);
+  opacity:0;pointer-events:none;transition:opacity .3s}
+ body.menu-open .scrim{opacity:1;pointer-events:auto}
+ body.menu-open{overflow:hidden}
+ .tabbar{position:fixed;inset-inline:12px;left:12px;right:12px;bottom:calc(12px + env(safe-area-inset-bottom));z-index:50;
+  display:grid;grid-template-columns:repeat(5,1fr);gap:2px;padding:7px;border-radius:99px;
+  border:1px solid rgba(255,255,255,0.278);
+  background:linear-gradient(180deg,rgba(12,26,52,.70),rgba(5,13,30,.62));
+  box-shadow:var(--spec),0 22px 48px rgba(10,0,60,.55),0 0 20px -10px rgba(70,160,200,.25);
+  -webkit-backdrop-filter:blur(18px) saturate(105%) brightness(.78);backdrop-filter:blur(18px) saturate(105%) brightness(.78)}
+ .tabbar a,.tabbar button{display:grid;justify-items:center;gap:2px;padding:7px 2px 5px;border-radius:99px;border:0;background:transparent;
+  color:#f2f6ff;font:inherit;font-size:10px;font-weight:800;letter-spacing:.02em;cursor:pointer}
+ .tabbar .ic{width:21px;height:21px}
+ .tabbar a:hover{text-decoration:none}
+ .tabbar a.on{color:#fff;background:linear-gradient(180deg,rgba(45,105,160,.36),rgba(20,55,100,.24));
+  box-shadow:inset 0 1px 0 rgba(255,255,255,0.408),inset 0 0 0 1px rgba(255,255,255,0.216),0 12px 28px rgba(20,0,90,.35)}
+ .tabbar a.on .ic{color:#fff}
+ .main{max-width:760px;padding:22px 16px calc(112px + env(safe-area-inset-bottom))}
+ .main.wide{max-width:1020px}
+ .top{display:block;margin-bottom:18px}
+ .userbox{margin-top:15px;width:fit-content;max-width:100%}
+ .toasts{top:calc(82px + env(safe-area-inset-top));inset-inline:12px;left:12px;right:12px;width:auto}
+}
+@media(max-width:640px){
+ .quick{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .hero-stats{gap:8px}
+ .hero-stat{padding:11px 10px}
+ .hero-stat b{font-size:20px}
+ .card{border-radius:20px}
+ .listcard{border-radius:22px}
+ .login-body{padding:22px}
+ /* phone tables stay cards (JS copies headings onto cells), in glass */
+ .tablewrap{overflow:visible;border:0;background:transparent;border-radius:0;box-shadow:none}
+ tbody tr{background:linear-gradient(160deg,rgba(10,22,46,.60),rgba(5,13,30,.54));border:1px solid rgba(255,255,255,0.202);box-shadow:var(--shadow),var(--spec)}
+ td{border-top:1px solid rgba(255,255,255,0.106)}
+ td[data-label]:before{color:#fff}
+}
+/* fallbacks: no backdrop-filter, or reduced transparency asked for,
+   means opaque navy surfaces on a plain dark background, no blur */
+@supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
+ body{background:#02050d}
+ body:before{background:linear-gradient(180deg,#030a18,#01040a 62%)}
+ .side,.topbar,.tabbar,.apphead,.hero,.loginbox .card,.card,.quick a,.listcard,
+ .sidefoot,.sideuser,.userbox,.service,.modal,.choice .face,.speedmeta>div,
+ .hero-stat,.ring:before,.gauge:before,.tablewrap{
+  background:linear-gradient(180deg,#0b142c,#040a1a)}
+ .card,.hero,.loginbox .card,.quick a,.listcard,.modal{border:1px solid rgba(190,215,255,.28)}
+ input,textarea,select,.btn,.mini{background:linear-gradient(180deg,#0e1934,#060d20)}
+ .copy,pre{background:#030712}
+ tbody tr{background:#060d20}
+}
+@media(prefers-reduced-transparency:reduce){
+ body{background:#02050d}
+ body:before{background:linear-gradient(180deg,#030a18,#01040a 62%)}
+ .side,.topbar,.tabbar,.apphead,.hero,.loginbox .card{
+  -webkit-backdrop-filter:none!important;backdrop-filter:none!important}
+ .side,.topbar,.tabbar,.apphead,.hero,.loginbox .card,.card,.quick a,.listcard,
+ .sidefoot,.sideuser,.userbox,.service,.modal,.choice .face,.speedmeta>div,
+ .hero-stat,.ring:before,.gauge:before,.tablewrap{
+  background:linear-gradient(180deg,#0b142c,#040a1a)}
+ .card,.hero,.loginbox .card,.quick a,.listcard,.modal{border:1px solid rgba(190,215,255,.28)}
+ input,textarea,select,.btn,.mini{background:linear-gradient(180deg,#0e1934,#060d20)}
+ .copy,pre{background:#030712}
+ tbody tr{background:#060d20}
+ .scrim{background:rgba(5,7,13,.7)}
+ .card,.side,.topbar,.tabbar,.apphead,.greet,.statusline,.top,.foot,.credit,
+ .quick a,.rowitem,.label{text-shadow:none}
+}
+
 """
 
 JS = """
@@ -1162,6 +1496,7 @@ function $$(s,r){return Array.prototype.slice.call((r||document).querySelectorAl
 function menu(open){document.body.classList.toggle('menu-open',open);
  $$('[data-menu]').forEach(function(b){b.setAttribute('aria-expanded',open?'true':'false')})}
 document.addEventListener('click',function(ev){
+ if(ev.target.closest('[data-menu-close]')){menu(false);return}
  if(ev.target.closest('[data-menu]')){menu(!document.body.classList.contains('menu-open'));return}
  if(ev.target.closest('.scrim')||ev.target.closest('.side a'))menu(false);
  var x=ev.target.closest('[data-dismiss]');
@@ -1463,6 +1798,7 @@ _ICONS = {
                 '<circle cx="13.2" cy="7" r="2.2"/><circle cx="9.8" cy="12" r="2.2"/>'
                 '<circle cx="16.2" cy="17" r="2.2"/>',
     "menu": '<path d="M4 7h16M4 12h16M4 17h10"/>',
+    "close": '<path d="M6 6l12 12M18 6L6 18"/>',
     "check": '<circle cx="12" cy="12" r="8.5"/><path d="m8.5 12.2 2.5 2.5 4.5-5.2"/>',
     "warn": '<path d="M12 3 2.5 20h19L12 3z"/><path d="M12 10v4.5"/>'
             '<path d="M12 17.4h.01"/>',
@@ -1506,7 +1842,7 @@ def _head(title):
 
 
 def page(session, title, body, active="", state=None, eyebrow=None,
-         lede=""):
+         lede="", heading=None):
     eyebrow = manage.DISPLAY_NAME if eyebrow is None else eyebrow
     flashes = session.pop("flash", []) if session else []
     toasts = "".join(
@@ -1563,18 +1899,26 @@ def page(session, title, body, active="", state=None, eyebrow=None,
 <div class="scrim"></div>
 <div class="shell">
 <aside class="side">
+ <button type="button" class="sideclose" data-menu-close
+  aria-label="Close menu">{icon('close')}</button>
  <div class="brand"><div class="mark">{icon('logo')}</div>
  <div><b>{e(manage.BRAND)}</b><small>{e(manage.DISPLAY_NAME)}</small>{version_badge_html}</div></div>
+ <div class="sidescroll">
  <div class="navlabel">Overview</div><nav class="nav">{''.join(nav)}</nav>
  <div class="navlabel">Protocols</div><nav class="nav">{''.join(protos)}</nav>
  <div class="navlabel">Server</div><nav class="nav">{''.join(tools)}</nav>
  <div class="sidefoot"><b><span class="livedot"></span>One source of truth</b>
  Terminal, Telegram and this panel all run manage.py — the same accounts,
  quotas and service logic, never three copies.</div>
+ </div>
+ <div class="sideuser"><div class="avatar">{e((user or '?')[:1].upper())}</div>
+ <div><b>{e(user)}</b><small>administrator</small></div>
+ <form method="post" action="/logout">{csrf_field(session)}
+ <button class="btn ghost">Log out</button></form></div>
 </aside>
-<main class="main">
+<main class="main{' wide' if active != 'dashboard' else ''}">
  <div class="top"><div><div class="eyebrow">{e(eyebrow)}</div>
- <h1>{e(title)}</h1>{f'<p class="lede">{e(lede)}</p>' if lede else ''}</div>
+ <h1>{e(heading or title)}</h1>{f'<p class="lede">{e(lede)}</p>' if lede else ''}</div>
  <div class="userbox"><div class="avatar">{e((user or '?')[:1].upper())}</div>
  <div><b>{e(user)}</b><div class="sub">administrator</div></div>
  <form method="post" action="/logout">{csrf_field(session)}
@@ -1594,13 +1938,13 @@ def _auth_shell(title, heading, sub, inner):
     """The login/setup hero: same glass and aurora as the panel behind it,
     and still not one external byte."""
     return f"""{_head(title)}
-<body><div class="login"><div class="loginbox"><div class="card">
-<div class="login-hero"><div class="mark">{icon('logo')}</div>
-<div class="word">{e(manage.BRAND)}</div>
-<div class="edition">{e(manage.DISPLAY_NAME)}{_version_badge()}</div>
-<h1>{e(heading)}</h1>
-<p>{e(sub)}</p></div>
-<div class="login-body">{inner}
+<body><div class="login"><div class="loginbox">
+<div class="apphead"><div class="mark">{icon('logo')}</div>
+<div><b>{e(manage.BRAND)}</b><small>{e(manage.DISPLAY_NAME)}</small></div>
+{_version_badge()}</div>
+<h1 class="greet">{e(heading)}</h1>
+<p class="statusline">{e(sub)}</p>
+<div class="card"><div class="login-body">{inner}
 <div class="login-feats"><span>SSH · Xray · Hysteria2</span><span>DNSTT</span>
 <span>OpenVPN</span><span>No default password</span></div>
 </div></div>{FOOTER_CREDIT}</div></div></body></html>"""
@@ -1799,7 +2143,7 @@ def dashboard_page(session, state):
   <div class="hero-stats">
    <div class="hero-stat"><a href="/online"><b>{online}</b>
     <span>Online now</span></a></div>
-   <div class="hero-stat"><b>{green}<small style="color:#6d7a99">/{len(states)}</small></b>
+   <div class="hero-stat"><b>{green}<small style="opacity:.75">/{len(states)}</small></b>
     <span>Services up</span></div>
    <div class="hero-stat"><b>{e(cert_text)}</b><span>Certificate</span></div>
   </div>
@@ -1847,25 +2191,36 @@ def dashboard_page(session, state):
     services = "".join(
         f'<div class="service"><span class="dot {e(value or "")}"></span>'
         f'{e(label)}</div>' for label, value in states.items())
-    proto_cards = []
+    # Quick tiles: only real destinations (the protocol list below,
+    # Speedtest, System & Tools, Online now) -- no placeholder buttons.
+    quick = "".join(
+        f'<a href="{e(href)}" style="--ac:{first};--ac2:{second}">'
+        f'<span class="tile">{icon(name)}</span>{e(label)}</a>'
+        for href, name, label, first, second in (
+            ("#protocols", "server", "Protocols", "#0891b2", "#6366f1"),
+            ("/speedtest", "speedtest", "Speedtest", "#7c3aed", "#db2777"),
+            ("/system", "system", "System & Tools", "#059669", "#0891b2"),
+            ("/online", "online", "Online now", "#d97706", "#dc2626")))
+    proto_rows = []
     for proto, (label, kind, note, _glyph) in PROTOCOLS.items():
         first, second = _PROTO_COLOURS[proto]
-        proto_cards.append(f"""<a class="card proto" href="/protocols/{e(proto)}"
+        shared = (' · shared SSH accounts'
+                  if proto in ('dnstt', 'openvpn') else '')
+        proto_rows.append(f"""<a class="rowitem" href="/protocols/{e(proto)}"
  style="--ac:{first};--ac2:{second}">
-<div class="tile">{icon(proto)}</div><h2>{e(label)}</h2><p>{e(note)}</p>
-<div class="stat">{counts[kind]}<small> account(s)</small></div>
-{'<div class="sub">shared SSH accounts</div>' if proto in ('dnstt', 'openvpn') else ''}
-</a>""")
-    body = hero + cards + f"""
+<span class="tile">{icon(proto)}</span>
+<span><b>{e(label)}</b><small>{e(note)}{e(shared)}</small></span>
+<span class="end"><b>{counts[kind]}</b><small>account(s)</small></span></a>""")
+    body = hero + f'<div class="quick">{quick}</div>' + cards + f"""
 {_speedtest_strip()}
 <div class="card section"><div class="cardhead"><div><h2>Services</h2>
 <div class="muted">Green means running and its key ports listening — not
 just a systemd word.</div></div><span class="pill {'good' if green == len(states) else 'dim'}">
 {green}/{len(states)} healthy</span></div>
 <div class="services">{services}</div></div>
-<div class="cardhead section"><div><h2>Protocols</h2>
+<div class="cardhead section" id="protocols"><div><h2>Protocols</h2>
 <div class="muted">DNSTT and OpenVPN share the SSH accounts.</div></div></div>
-<div class="grid cols4">{''.join(proto_cards)}</div>
+<div class="card listcard">{''.join(proto_rows)}</div>
 <div class="grid cols2 section">
  <div class="card"><div class="label">Server</div>{kv_rows([
     ('Domain', state.get('domain')), ('IPv4', manage.server_ipv4() or 'unknown'),
@@ -1878,9 +2233,12 @@ just a systemd word.</div></div><span class="pill {'good' if green == len(states
   <div class="actions"><a class="btn" href="/system">{icon('system')}System status</a>
   <a class="btn" href="/auto-reboot">{icon('reboot')}Auto Reboot</a></div></div>
 </div>"""
+    greeting = ("Server is running well."
+                if states and green == len(states)
+                else "Server needs attention.")
     return page(session, "Dashboard", body, "dashboard", state,
                 lede=f"{state.get('domain', '')} · everything the terminal "
-                     "menu can do, in the browser.")
+                     "menu can do, in the browser.", heading=greeting)
 
 
 def protocol_page(session, state, proto, query=""):
@@ -1928,6 +2286,10 @@ def protocol_page(session, state, proto, query=""):
 <button class="btn">Refresh usage</button></form>
 <a class="btn" href="/expired">Expired</a></div></div>"""
     extra = ""
+    if proto == "ssh":
+        extra = f"""<div class="card section"><div class="cardhead"><div>
+<h2>{e(manage._db_t("Dropbear version"))}</h2><div class="muted">{e(manage.dropbear_choice())}</div></div>
+<a class="btn" href="/dropbear">{e(manage._db_t("Dropbear version"))}</a></div></div>"""
     if proto == "dnstt":
         info = state.get("dnstt", {})
         extra = f"""<div class="flash {'ok' if info.get('enabled') else 'warn'}">
@@ -2000,9 +2362,9 @@ def _detail_pairs_and_links(state, proto, acct, once_password):
                   ("SSH-WS TLS", "443 / 8443 / 2096 / 2087"),
                   ("SSH-WS plain", "80 / 8080 / 8880"),
                   ("WS path", "/ssh-ws (real WebSocket framing)"),
-                  ("Any payload", "YES — any method/path/Host, any blocks"),
+                  ("Any payload", "YES — any method/path/Host; 101 or no-response, both work"),
                   ("Host / SNI", f"{domain} (or any value, payload mode)"),
-                  ("OpenVPN", "TCP + UDP 1194 · WS path /ovpn-ws"),
+                  ("OpenVPN", "TCP + UDP 1194 · WS /ovpn-ws · any-payload 443/80"),
                   ("UDP gateway", "127.0.0.1:7100 / 7200 / 7300 (in tunnel)"),
                   ("SOCKS5", "1080 (same username/password)")]
         url = manage.download_url(state)
@@ -2015,7 +2377,8 @@ def _detail_pairs_and_links(state, proto, acct, once_password):
         notes += [f"Example payload: GET / HTTP/1.1[crlf]Host: {domain}"
                   "[crlf]Upgrade: websocket[crlf][crlf]",
                   "Reserved first paths: /vmess /vless /trojan /ss /ssh-ws /ovpn-ws. On 80/443, a first line exactly PRI * HTTP/2.0 goes to gRPC, not SSH.",
-                  "Quota counts SSH traffic only; OpenVPN/SOCKS5 excluded."]
+                  "Quota counts SSH traffic only; OpenVPN/SOCKS5 excluded.",
+                  'While on OpenVPN, some apps block the server domain/IP. Use the tunnel gateway: TCP profile 10.8.0.1 · UDP profile 10.9.0.1.', 'Panel while on OpenVPN: https://10.8.0.1:2083 (TCP) · https://10.9.0.1:2083 (UDP). Certificate warning is expected (cert is for the domain): Advanced → Proceed.', 'SSH while on OpenVPN: gateway above, ports 22 / 109 / 143.']
     elif proto == "hysteria":
         pairs += [("Password", acct["secret"]),
                   ("Auth (apps)", f"{acct['name']}:{acct['secret']}"),
@@ -2281,6 +2644,65 @@ scripts, images and event handlers.</div></div>
 </form></div><p class="muted">Disabling keeps the text; enabling restores it.</p>
 </div></div></div>"""
     return page(session, "Banner", body, "banner", state)
+
+
+
+def dropbear_page(session, state, group=None):
+    status = manage.dropbear_status()
+    groups = dict(manage.dropbear_groups())
+    heading = {"older": "Older versions",
+               "newer": "Newer versions"}.get(group)
+    def _option(value, label):
+        return ('<label class="check"><input type="radio" name="choice" '
+                f'value="{e(value)}" required'
+                f'{" checked" if status["choice"] == value else ""}> '
+                f'{e(label)}'
+                f'{" · ● current" if status["choice"] == value else ""}'
+                '</label>')
+    def _version_option(version):
+        return _option(
+            version,
+            f"{version} · {manage._db_t('default')}"
+            if version == manage.DROPBEAR_DEFAULT_CHOICE else version)
+    if heading:
+        options = f"<h3>{e(manage._db_t(heading))}</h3>" + "".join(
+            _version_option(v) for v in groups[heading])
+        nav = (f'<p><a class="btn" href="/dropbear">'
+               f'{e(manage._db_t("Back"))}</a></p>')
+    else:
+        options = (
+            _option("latest", manage._db_t("Latest (system)"))
+            + _version_option(manage.DROPBEAR_DEFAULT_CHOICE))
+        nav = (
+            '<div class="actions">'
+            f'<a class="btn" href="/dropbear/older">'
+            f'{e(manage._db_t("Older versions"))} ›</a>'
+            f'<a class="btn" href="/dropbear/newer">'
+            f'{e(manage._db_t("Newer versions"))} ›</a></div>'
+            '<p><a class="btn" href="/protocols/ssh">SSH</a></p>')
+    body = f"""<div class="card"><h2>{e(manage._db_t("Dropbear version"))}</h2>
+<p class="muted">{e(manage._db_t(
+    "Current: {p0} (running {p1}; system package {p2})",
+    p0=status["choice"], p1=status["running"] or "?",
+    p2=status["system"] or "?"))}</p>
+{('<div class="flash warn">' + e(manage._db_t(
+    "Dropbear fallback: {p0} failed, {p1} is running instead",
+    p0=status["fallback_from"], p1=status["choice"])) + "</div>")
+  if status.get("fallback_from") else ""}
+<div class="flash warn">{e(manage._db_t(manage.DROPBEAR_OLD_WARNING))}</div>
+<form method="post" action="/dropbear">{csrf_field(session)}
+{options}
+{field(manage._db_t("Type RUN to switch"), "confirm", required=True,
+       hint="RUN", attrs='autocomplete="off" spellcheck="false"')}
+<button class="btn primary">{e(manage._db_t("Switch Dropbear"))}</button>
+</form>
+<p class="muted">{e(manage._db_t(
+    "Building an old version can take a minute; the switch runs in "
+    "the background and reverts by itself if anything fails. Host "
+    "keys are kept."))}</p>
+{nav}</div>"""
+    return page(session, manage._db_t("Dropbear version"), body,
+                "ssh", state)
 
 
 def dnstt_page(session, state):
@@ -3619,6 +4041,11 @@ class PanelHandler(BaseHTTPRequestHandler):
                 return self.send_html(auto_reboot_page(session, state))
             if path == "/banner":
                 return self.send_html(banner_page(session, state))
+            if path == "/dropbear":
+                return self.send_html(dropbear_page(session, state))
+            if path in ("/dropbear/older", "/dropbear/newer"):
+                return self.send_html(dropbear_page(
+                    session, state, group=path.rsplit("/", 1)[1]))
             if path == "/dnstt":
                 return self.send_html(dnstt_page(session, state))
             if path == "/system":
@@ -3796,6 +4223,17 @@ class PanelHandler(BaseHTTPRequestHandler):
                        "last recorded state.")
 
     def _action(self, token, session, path, form):
+        if path == "/dropbear":
+            choice = (form.get("choice") or "").strip()
+            if choice != "latest" and choice not in manage.DROPBEAR_VERSIONS:
+                raise ValueError(manage._db_t(
+                    "unknown Dropbear version {p0}; choose latest "
+                    "or one of: {p1}", p0=choice,
+                    p1=", ".join(manage.DROPBEAR_VERSIONS)))
+            if (form.get("confirm") or "") != "RUN":
+                raise ValueError(manage._db_t("Not switched"))
+            record = manage.start_dropbear_job(choice, surface="web")
+            return self.redirect(f"/system/jobs/{record['id']}")
         parts = [urllib.parse.unquote(p) for p in path.split("/") if p]
         if len(parts) == 3 and parts[0] == "protocols" \
                 and parts[1] in PROTOCOLS:
@@ -4135,13 +4573,116 @@ class PanelHandler(BaseHTTPRequestHandler):
 
 class PanelServer(ThreadingHTTPServer):
     daemon_threads = True
+    tls_context = None
 
     def handle_error(self, request, client_address):
         # A browser that hung up, or an oversized body we refused to read,
         # is not a journal traceback.
         if not isinstance(sys.exc_info()[1],
-                          (BrokenPipeError, ConnectionResetError)):
+                          (BrokenPipeError, ConnectionResetError,
+                           ssl.SSLError, TimeoutError)):
             super().handle_error(request, client_address)
+
+    # Chrome opens several connections at once, some speculative and
+    # idle; a small listen backlog drops the real ones behind them.
+    request_queue_size = 128
+
+    def process_request(self, sock, addr):
+        """Handle each connection in its own thread from the start.
+
+        The first-byte peek and the TLS handshake used to run in
+        get_request(), i.e. in the single accept loop: one slow,
+        stalled or speculative preconnect client (common from a phone
+        browser, worse through a VPN tunnel) blocked every other
+        panel connection behind its handshake timeout, so the panel
+        appeared not to load. Now only accept() runs in the loop."""
+        thread = threading.Thread(
+            target=self._process_request_thread, args=(sock, addr),
+            daemon=True)
+        thread.start()
+
+    def _process_request_thread(self, sock, addr):
+        try:
+            prepared = self._prepare_request(sock, addr)
+        except (ConnectionResetError, ssl.SSLError, OSError):
+            return  # redirected plain HTTP, or a dead/stalled client
+        if prepared is None:
+            return
+        wrapped, addr = prepared
+        self.process_request_thread(wrapped, addr)
+
+    def _prepare_request(self, sock, addr):
+        """With TLS on, peek the first byte: a TLS ClientHello (0x16)
+        is wrapped as before, while a plain HTTP request (Chrome
+        guessing http:// for host:2083) gets a 302 to the same
+        host/path over HTTPS instead of an empty reply. NO_TLS
+        loopback mode is plain HTTP on purpose. Runs in the
+        connection's own thread, never in the accept loop."""
+        if addr and isinstance(addr[0], str) \
+                and addr[0].startswith("::ffff:"):
+            addr = (addr[0][7:],) + addr[1:]
+        if self.tls_context is None:
+            return sock, addr
+        sock.settimeout(10)
+        try:
+            first = sock.recv(1, socket.MSG_PEEK)
+        except OSError:
+            sock.close()
+            raise
+        if first == b"\x16":
+            try:
+                wrapped = self.tls_context.wrap_socket(
+                    sock, server_side=True)
+            except (ssl.SSLError, OSError):
+                with contextlib.suppress(OSError):
+                    sock.close()
+                raise
+            wrapped.settimeout(None)
+            return wrapped, addr
+        try:
+            self._redirect_plain_http(sock)
+        finally:
+            with contextlib.suppress(OSError):
+                sock.close()
+        raise ConnectionResetError("plain HTTP redirected to HTTPS")
+
+    def _redirect_plain_http(self, sock):
+        data = b""
+        while b"\r\n\r\n" not in data and len(data) < 16384:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        lines = data.decode("iso-8859-1", "replace").split("\r\n")
+        parts = lines[0].split(" ") if lines else []
+        target = parts[1] if len(parts) > 1 else "/"
+        if not target.startswith("/") or "\\" in target \
+                or any(ord(c) < 33 for c in target):
+            target = "/"
+        host = ""
+        for line in lines[1:]:
+            if line.lower().startswith("host:"):
+                host = line[5:].strip()
+                break
+        host = re.sub(r":\d+$", "", host).strip("[]")
+        if not re.match(r"^[A-Za-z0-9._-]+$", host or ""):
+            host = _domain() or "localhost"
+        if ":" in host:  # bare IPv6 literal needs brackets
+            host = f"[{host}]"
+        port = self.server_address[1]
+        location = f"https://{host}" + ("" if port == 443
+                                         else f":{port}") + target
+        body = (f"<!doctype html><title>Redirect</title>"
+                f'<a href="{location}">Continue to HTTPS</a>')
+        sock.sendall(
+            f"HTTP/1.1 302 Found\r\nLocation: {location}\r\n"
+            f"Content-Type: text/html; charset=utf-8\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            f"Connection: close\r\n\r\n{body}".encode())
+
+
+class PanelServer6(PanelServer):
+    address_family = socket.AF_INET6
 
 
 def make_server(bind=None, port=None, no_tls=None):
@@ -4151,7 +4692,24 @@ def make_server(bind=None, port=None, no_tls=None):
     if no_tls and bind not in ("127.0.0.1", "localhost", "::1"):
         raise ValueError("VPS_AUTOSCRIPT_PANEL_NO_TLS=1 is loopback only; "
                          f"refusing plain HTTP on {bind}")
-    server = PanelServer((bind, port), PanelHandler)
+    if bind == "0.0.0.0":
+        # Dual-stack where IPv6 exists (V6ONLY off), IPv4-only boxes
+        # fall back to the old bind; an explicit bind is respected.
+        try:
+            server = PanelServer6(("::", port), PanelHandler,
+                                  bind_and_activate=False)
+            server.socket.setsockopt(socket.IPPROTO_IPV6,
+                                     socket.IPV6_V6ONLY, 0)
+            server.server_bind()
+            server.server_activate()
+        except OSError:
+            with contextlib.suppress(Exception):
+                server.server_close()
+            server = PanelServer((bind, port), PanelHandler)
+    elif ":" in bind:
+        server = PanelServer6((bind, port), PanelHandler)
+    else:
+        server = PanelServer((bind, port), PanelHandler)
     server.tls = not no_tls
     if not no_tls:
         cert = f"{manage.TLS_DIR}/fullchain.pem"
@@ -4164,7 +4722,7 @@ def make_server(bind=None, port=None, no_tls=None):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(cert, key)
-        server.socket = context.wrap_socket(server.socket, server_side=True)
+        server.tls_context = context
     return server
 
 

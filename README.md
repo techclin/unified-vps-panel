@@ -41,7 +41,7 @@ Same server, same accounts, whichever you open: web, `menu`, or Telegram.
 
 ## Install
 
-You need a fresh VPS with **Ubuntu 22.04, 24.04 or 26.04 (x86_64)**, root
+You need a fresh VPS with **Ubuntu 20.04, 22.04, 24.04 or 26.04, or Debian 10, 11, 12 or 13 (x86_64)**, root
 access, and a domain already pointed to the VPS IP (an `A` record).
 
 ```bash
@@ -82,6 +82,10 @@ Free forever. If it saved you money, a tip helps keep it maintained:
 ## Licence
 
 Copyright (C) 2026 techclin. GPLv3, see [LICENSE](LICENSE). Upstream tools
-keep their own licences (Hysteria2 MIT, DNSTT CC0, Xray and Ubuntu packages
+keep their own licences (Hysteria2 MIT, DNSTT CC0, Xray and OS packages
 their own); the Ookla Speedtest CLI is proprietary and downloaded from Ookla
 at install time, never bundled here.
+
+Dropbear version: SSH menu → Dropbear version (or `menu dropbear-version`). 2019.78 is the default (more stable in our tests), then Older versions and Newer versions grouped, with Latest (system) selectable; 2019.78 is old, has no ed25519 host key and misses later security fixes.
+
+Web panel: `https://your-domain:2083` — plain `http://your-domain:2083` redirects there.

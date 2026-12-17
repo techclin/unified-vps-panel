@@ -542,7 +542,7 @@ class CliAndTerminal(Base):
             _c, out = self.run_cli(["rollback"])
         self.assertIn("v1.0.0", out)
         self.assertIn("not a snapshot", out)
-        self.assertIn("Ubuntu packages are not downgraded", out)
+        self.assertIn("OS packages are not downgraded", out)
         with serve(self.manifest, self.scripts), \
                 mock.patch.object(manage, "run_update") as run:
             _c, out = self.run_cli(["rollback", "v1.0.0"])
@@ -740,7 +740,7 @@ class Installer(Base):
     def test_version_only_in_install_sh_and_after_verification(self):
         script = (ROOT / "install.sh").read_text()
         self.assertEqual(re.findall(r'(?m)^SCRIPT_VERSION="([^"]+)"$',
-                                    script), ["1.0.4"])
+                                    script), ["1.0.5"])
         self.assertEqual(re.findall(r'(?m)^SCRIPT_EDITION="([^"]+)"$',
                                     script), ["unified-vps-panel"])
         for name in ("manage.py", "telegram_bot.py", "web_panel.py"):
@@ -758,6 +758,7 @@ class Installer(Base):
                 "TELEGRAM_SHA256": "telegram_bot.py",
                 "UDP53_SHA256": "udp53_mux.py",
                 "PAYLOAD_SHA256": "ssh_payload_proxy.py",
+                "SOCKS_SHA256": "socks5_proxy.py",
                 "PANEL_SHA256": "web_panel.py"}
         for name, filename in pins.items():
             pinned = re.search(rf'(?m)^{name}="([0-9a-f]{{64}})"$',

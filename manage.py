@@ -24,7 +24,9 @@ Layout this file expects (created by install.sh):
            /ovpn-ws 10012); ACME and the tokenised downloads go to nginx
            on 127.0.0.1:10080, and every other payload, however malformed
            or pipelined, goes to the SSH payload proxy on 10016, which
-           answers one 101 and bridges Dropbear (143).
+           answers one 101 to an app that waits, no response at
+           all to an app that pipelines its SSH banner, and bridges
+           Dropbear (143) either way.
   nginx    gRPC on 443/80 behind HAProxy (loopback h2c 10008, by HTTP/2
            preface) and over TLS on 2053 (/vmess-grpc 10005, /vless-grpc
            10006, /trojan-grpc 10007), ACME webroot and client downloads.
@@ -83,7 +85,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-import zoneinfo
+try:
+    import zoneinfo
+except ImportError:  # Python 3.7/3.8: Debian 10, Ubuntu 20.04
+    zoneinfo = None
 
 TEST_MODE = os.environ.get("VPS_AUTOSCRIPT_TEST") == "1"
 ETC_DIR = os.environ.get("VPS_AUTOSCRIPT_ETC_DIR", "/etc/vps-autoscript")
@@ -138,9 +143,9 @@ VERSIONS_URL = os.environ.get("VPS_AUTOSCRIPT_VERSIONS_URL",
                               f"{REPO_RAW_BASE}/main/versions.json")
 ROLLBACK_WARNING = (
     "Rollback reruns that version's installer, keeping accounts, "
-    "settings and certificates. It is not a snapshot: Ubuntu packages "
+    "settings and certificates. It is not a snapshot: OS packages "
     "are not downgraded, newer files or units may remain, and an old "
-    "installer may refuse a newer Ubuntu. An automatic backup is taken "
+    "installer may refuse a newer OS. An automatic backup is taken "
     "first, and nothing runs if that backup fails.")
 OPENVPN_STATUS_LOGS = os.environ.get(
     "VPS_AUTOSCRIPT_OPENVPN_STATUS",
@@ -159,6 +164,7 @@ HYSTERIA_STATS = os.environ.get("VPS_AUTOSCRIPT_HYSTERIA_STATS",
 UDP53_CONFIG = os.environ.get("VPS_AUTOSCRIPT_UDP53_CONFIG",
                               f"{ETC_DIR}/udp53.json")
 UDP53_UNIT = "vps-autoscript-udp53"
+OPENVPN_DNS_UNIT = "vps-autoscript-openvpn-dns"
 DNSTT_BIN = os.environ.get("VPS_AUTOSCRIPT_DNSTT_BIN",
                            f"{LIB_DIR}/dnstt-server")
 DNSTT_DIR = os.environ.get("VPS_AUTOSCRIPT_DNSTT_DIR", f"{ETC_DIR}/dnstt")
@@ -306,7 +312,7 @@ ALIASES = {"ss": "shadowsocks", "shadow-socks": "shadowsocks",
 SERVICES = ["ssh", "dropbear", "haproxy", "nginx", "xray", "ssh-ws",
             "ovpn-ws", "openvpn-server@server-tcp",
             "openvpn-server@server-udp", "danted", "vnstat", "fail2ban",
-            "chrony", HYSTERIA_UNIT, UDP53_UNIT, PAYLOAD_UNIT]
+            "chrony", HYSTERIA_UNIT, UDP53_UNIT, PAYLOAD_UNIT, OPENVPN_DNS_UNIT]
 OPTIONAL_SERVICES = ["stunnel4", "stunnel", "vps-autoscript-stunnel",
                      "vps-autoscript-udpgw@7100", "vps-autoscript-udpgw@7200",
                      "vps-autoscript-udpgw@7300", "badvpn-udpgw@7100",
@@ -331,6 +337,633 @@ ACCOUNT_DEFAULTS = {"quota_bytes": 0, "ip_limit": 0, "used_bytes": 0,
                     "last_counter": 0, "disabled": False,
                     "disabled_reason": ""}
 GB = 1024 ** 3  # quotas are sold in "GB"; count 1 GB as 1024 MiB, openly
+
+
+# --- Dropbear version menu -------------------------------------------------
+# Default is 2019.78 (Clinton: more stable in his tests); the
+# distro package stays selectable as "latest" in the menu, and an
+# explicit saved choice is never overridden. Picking a release downloads
+# its tarball from the Dropbear site, checks the pinned SHA-256 below
+# (from upstream's signed SHA256SUM.asc), builds it on this box, caches
+# the binary under LIB_DIR and points the dropbear unit at it with a
+# systemd drop-in; the packaged binary and host keys are never touched,
+# so switching back to Latest is removing the drop-in. The choice is
+# saved in DROPBEAR_STATE_PATH and reapplied by the installer on every
+# rerun/update, so it survives updates and reboots. Old releases miss
+# later security fixes (2019.78 predates the Terrapin fix and has no
+# ed25519 host key; 2024.84-2025.88 carry CVE-2025-14282), so every
+# surface shows DROPBEAR_OLD_WARNING and asks for a typed RUN first.
+DROPBEAR_RELEASES = (
+    ("2013.62", "c6656302bbcc54b0a9c361f505822f6994039117ec32d2897ead3364da079ffa"),
+    ("2014.66", "ab3fe2670a517cc0bbe398ff5d15e9ca12cd14f2fc18930a8111ae2baa64ab76"),
+    ("2015.71", "376214169c0e187ee9f48ae1a99b3f835016ad5b98ede4bfd1cf581deba783af"),
+    ("2016.74", "2720ea54ed009af812701bcc290a2a601d5c107d12993e5d92c0f5f81f718891"),
+    ("2017.75", "6cbc1dcb1c9709d226dff669e5604172a18cf5dbf9a201474d5618ae4465098c"),
+    ("2018.76", "f2fb9167eca8cf93456a5fc1d4faf709902a3ab70dd44e352f3acbc3ffdaea65"),
+    ("2019.78", "525965971272270995364a0eb01f35180d793182e63dd0b0c3eb0292291644a4"),
+    ("2020.81", "48235d10b37775dbda59341ac0c4b239b82ad6318c31568b985730c788aac53b"),
+    ("2022.83", "bc5a121ffbc94b5171ad5ebe01be42746d50aa797c9549a4639894a16749443b"),
+    ("2024.85", "86b036c433a69d89ce51ebae335d65c47738ccf90d13e5eb0fea832e556da502"),
+    ("2024.86", "e78936dffc395f2e0db099321d6be659190966b99712b55c530dd0a1822e0a5e"),
+    ("2025.88", "783f50ea27b17c16da89578fafdb6decfa44bb8f6590e5698a4e4d3672dc53d4"),
+    ("2025.89", "0d1f7ca711cfc336dc8a85e672cab9cfd8223a02fe2da0a4a7aeb58c9e113634"),
+    ("2026.95", "931b8ed5e8f5493951af656bf0e52164e7cc49a073f8942fabb580472680ad36"),
+)
+DROPBEAR_VERSIONS = tuple(v for v, _sha in DROPBEAR_RELEASES)
+# 2011.54/2012.55 excluded: only group1/group14-sha1 + ssh-rsa,
+# modern clients refuse them by default (lockout risk).
+# Menu grouping (Clinton: "list everything grouped"): Latest (system)
+# first, then every older release, then every newer one. The split is
+# fixed so all panels/editions list identically on every OS.
+DROPBEAR_DEFAULT_CHOICE = "2019.78"
+DROPBEAR_OLDER_VERSIONS = tuple(
+    v for v in DROPBEAR_VERSIONS if v <= "2020.81")
+DROPBEAR_NEWER_VERSIONS = tuple(
+    v for v in DROPBEAR_VERSIONS if v > "2020.81")
+
+
+def dropbear_groups():
+    """[(heading, [versions...]), ...] in menu order."""
+    return [("Older versions", list(reversed(DROPBEAR_OLDER_VERSIONS))),
+            ("Newer versions", list(DROPBEAR_NEWER_VERSIONS))]
+DROPBEAR_URLS = ("https://matt.ucc.asn.au/dropbear/releases/"
+                 "dropbear-{version}.tar.bz2",
+                 "https://dropbear.nl/mirror/releases/"
+                 "dropbear-{version}.tar.bz2")
+DROPBEAR_STATE_PATH = os.environ.get(
+    "VPS_AUTOSCRIPT_DROPBEAR_STATE", f"{ETC_DIR}/dropbear-version.json")
+DROPBEAR_CACHE_DIR = os.environ.get(
+    "VPS_AUTOSCRIPT_DROPBEAR_DIR", f"{LIB_DIR}/dropbear-versions")
+DROPBEAR_DROPIN = os.environ.get(
+    "VPS_AUTOSCRIPT_DROPBEAR_DROPIN",
+    f"{SYSTEMD_DIR}/dropbear.service.d/override-vps-autoscript.conf")
+DROPBEAR_LEGACY_DROPIN = os.environ.get(
+    "VPS_AUTOSCRIPT_DROPBEAR_LEGACY_DROPIN",
+    f"{SYSTEMD_DIR}/dropbear.service.d/override-2019.78.conf")
+DROPBEAR_DEFAULTS = os.environ.get(
+    "VPS_AUTOSCRIPT_DROPBEAR_DEFAULTS", "/etc/default/dropbear")
+DROPBEAR_OLD_WARNING = (
+    "Old Dropbear versions miss later security fixes. Very old "
+    "versions (2018 and earlier) are unsafe and some apps may not "
+    "connect at all. 2019.78 has no ed25519 host key, so apps may "
+    "ask to accept a new host key once. 2019.78 is the default "
+    "because it is more stable in our tests, but Latest (system) "
+    "is safer.")
+try:
+    _db_t = t  # Global edition: the i18n catalogue lookup
+except NameError:
+    def _db_t(message, **kwargs):
+        text = str(message)
+        for key, value in kwargs.items():
+            text = text.replace("{" + key + "}", str(value))
+        return text
+
+
+def _dropbear_read(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def _dropbear_saved_choice():
+    raw = _dropbear_read(DROPBEAR_STATE_PATH)
+    if raw:
+        try:
+            choice = json.loads(raw).get("choice")
+        except ValueError:
+            choice = None
+        if choice == "latest" or choice in DROPBEAR_VERSIONS:
+            return choice
+    return None
+
+
+def _dropbear_fallback_from():
+    raw = _dropbear_read(DROPBEAR_STATE_PATH)
+    if raw:
+        try:
+            value = json.loads(raw).get("fallback_from")
+        except ValueError:
+            value = None
+        if value in DROPBEAR_VERSIONS:
+            return value
+    return None
+
+
+def _dropbear_fallback_chain(choice):
+    """[choice, next version up, Latest] -- the install-time chain.
+
+    2019.78 failing goes to 2020.81, then to the system Latest;
+    an explicit choice is always tried first, then its next-up."""
+    chain = [choice]
+    if choice in DROPBEAR_VERSIONS:
+        index = DROPBEAR_VERSIONS.index(choice)
+        if index + 1 < len(DROPBEAR_VERSIONS):
+            chain.append(DROPBEAR_VERSIONS[index + 1])
+    if "latest" not in chain:
+        chain.append("latest")
+    return chain
+
+
+def _dropbear_dropin_choice(path):
+    text = _dropbear_read(path) or ""
+    match = re.search(r"dropbear-(\d{4}\.\d+)", text)
+    if match and match.group(1) in DROPBEAR_VERSIONS:
+        return match.group(1)
+    return None
+
+
+def dropbear_choice():
+    """Explicit saved choice, else a drop-in already on the box (the
+    manual 2019.78 override included), else the 2019.78 default.
+    An explicit Latest/other choice is preserved on update/rerun."""
+    return (_dropbear_saved_choice()
+            or _dropbear_dropin_choice(DROPBEAR_DROPIN)
+            or _dropbear_dropin_choice(DROPBEAR_LEGACY_DROPIN)
+            or DROPBEAR_DEFAULT_CHOICE)
+
+
+def _dropbear_banner(port=143, timeout=3):
+    try:
+        with socket.create_connection(("127.0.0.1", port),
+                                      timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            data = sock.recv(128).decode("utf-8", "replace").strip()
+    except OSError:
+        return ""
+    return data
+
+
+def dropbear_running_version():
+    match = re.search(r"dropbear_(\d{4}\.\d+)", _dropbear_banner())
+    return match.group(1) if match else ""
+
+
+def dropbear_system_version():
+    try:
+        result = subprocess.run(
+            ["dpkg-query", "-W", "-f=${Version}", "dropbear"],
+            capture_output=True, text=True, timeout=10)
+        version = result.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        version = ""
+    match = re.match(r"(\d{4}\.\d+)", version)
+    return match.group(1) if match else version
+
+
+def dropbear_status():
+    choice = dropbear_choice()
+    return {"choice": choice, "default": DROPBEAR_DEFAULT_CHOICE,
+            "fallback_from": _dropbear_fallback_from(),
+            "running": dropbear_running_version(),
+            "system": dropbear_system_version(),
+            "versions": list(DROPBEAR_VERSIONS),
+            "groups": [(heading, versions)
+                       for heading, versions in dropbear_groups()]}
+
+
+def _dropbear_cache_binary(version):
+    return os.path.join(DROPBEAR_CACHE_DIR, version, "dropbear")
+
+
+def _dropbear_manual_binary(version):
+    for candidate in (f"/usr/local/sbin/dropbear-{version}",
+                      f"/usr/local/bin/dropbear-{version}"):
+        if os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _dropbear_run(cmd, timeout=900):
+    print("+ " + " ".join(str(part) for part in cmd), flush=True)
+    result = subprocess.run(cmd, capture_output=True, text=True,
+                            timeout=timeout)
+    if result.stdout:
+        print(result.stdout[-4000:], flush=True)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()[-800:]
+        die(f"command failed ({result.returncode}): "
+            f"{' '.join(map(str, cmd))}"
+            + (f"\n{detail}" if detail else ""))
+    return result
+
+
+def _dropbear_ensure_build_deps():
+    if shutil.which("cc") and shutil.which("make"):
+        return
+    print(_db_t("Installing build tools (build-essential, zlib and "
+                "libtomcrypt/libtommath headers)"), flush=True)
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+    packages = ["build-essential", "zlib1g-dev", "libtomcrypt-dev",
+                "libtommath-dev", "bzip2"]
+    result = subprocess.run(
+        ["apt-get", "install", "-y", "--no-install-recommends"] + packages,
+        capture_output=True, text=True, timeout=900, env=env)
+    if result.returncode != 0:
+        subprocess.run(["apt-get", "update"], capture_output=True,
+                       text=True, timeout=900, env=env)
+        result = subprocess.run(
+            ["apt-get", "install", "-y", "--no-install-recommends"]
+            + packages, capture_output=True, text=True, timeout=900,
+            env=env)
+    if result.returncode != 0:
+        die("could not install the build tools Dropbear needs: "
+            + (result.stderr or result.stdout or "")[-500:])
+
+
+def _dropbear_download(version, sha256, dest):
+    last = ""
+    for template in DROPBEAR_URLS:
+        url = template.format(version=version)
+        try:
+            print(_db_t("Downloading Dropbear {p0} from {p1}",
+                        p0=version, p1=url), flush=True)
+            request = urllib.request.Request(
+                url, headers={"User-Agent": "vps-autoscript"})
+            with urllib.request.urlopen(request, timeout=120) as response, \
+                    open(dest, "wb") as fh:
+                shutil.copyfileobj(response, fh)
+        except (OSError, urllib.error.URLError) as exc:
+            last = str(exc)
+            continue
+        digest = hashlib.sha256()
+        with open(dest, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                digest.update(chunk)
+        if digest.hexdigest() != sha256:
+            die(_db_t("Dropbear {p0} download hash mismatch; "
+                      "nothing was changed", p0=version))
+        return
+    die(_db_t("could not download Dropbear {p0}: {p1}",
+              p0=version, p1=last))
+
+
+def _dropbear_candidate_banner(binary, version):
+    """Run the candidate on a loopback side port with the real host
+    keys and read its banner, before it ever owns 109/143."""
+    keys = []
+    for keytype in ("rsa", "ecdsa", "ed25519"):
+        path = f"/etc/dropbear/dropbear_{keytype}_host_key"
+        if os.path.isfile(path):
+            keys += ["-r", path]
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    proc = subprocess.Popen(
+        [binary, "-F", "-E", "-p", f"127.0.0.1:{port}"] + keys,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _attempt in range(30):
+            banner = _dropbear_banner(port, timeout=1)
+            if banner:
+                return banner
+            if proc.poll() is not None:
+                break
+            time.sleep(0.2)
+        return ""
+    finally:
+        proc.terminate()
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=5)
+
+
+def _dropbear_build(version):
+    """Cached binary for version, built from the pinned tarball."""
+    cached = _dropbear_cache_binary(version)
+    if os.access(cached, os.X_OK):
+        return cached
+    manual = _dropbear_manual_binary(version)
+    if manual:
+        os.makedirs(os.path.dirname(cached), exist_ok=True)
+        tmp = cached + ".tmp"
+        shutil.copyfile(manual, tmp)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, cached)
+        return cached
+    sha256 = dict(DROPBEAR_RELEASES)[version]
+    _dropbear_ensure_build_deps()
+    work = tempfile.mkdtemp(prefix="dropbear-build-")
+    try:
+        tarball = os.path.join(work, f"dropbear-{version}.tar.bz2")
+        _dropbear_download(version, sha256, tarball)
+        with tarfile.open(tarball, "r:bz2") as archive:
+            for member in archive.getmembers():
+                target = os.path.realpath(os.path.join(work, member.name))
+                if not target.startswith(os.path.realpath(work) + os.sep):
+                    die("unsafe path in the Dropbear tarball")
+            archive.extractall(work)
+        source = os.path.join(work, f"dropbear-{version}")
+        if not os.path.isdir(source):
+            die(f"Dropbear {version} tarball has no source directory")
+        configured = False
+        for flags in (["--disable-pam", "--enable-bundled-libtom"],
+                      ["--disable-pam"]):
+            result = subprocess.run(
+                ["./configure"] + flags, cwd=source, capture_output=True,
+                text=True, timeout=300)
+            if result.returncode == 0:
+                configured = True
+                break
+        if not configured:
+            die(f"Dropbear {version} configure failed: "
+                + (result.stderr or result.stdout or "")[-500:])
+        jobs = str(min(4, os.cpu_count() or 1))
+        built = subprocess.run(["make", "-j" + jobs, "dropbear"],
+                               cwd=source, capture_output=True, text=True,
+                               timeout=900)
+        if built.returncode != 0:
+            built = subprocess.run(["make", "-j" + jobs], cwd=source,
+                                   capture_output=True, text=True,
+                                   timeout=900)
+        binary = os.path.join(source, "dropbear")
+        if built.returncode != 0 or not os.access(binary, os.X_OK):
+            die(f"Dropbear {version} build failed: "
+                + (built.stderr or built.stdout or "")[-500:])
+        banner = _dropbear_candidate_banner(binary, version)
+        if f"dropbear_{version}" not in banner:
+            die(_db_t("built Dropbear {p0} did not answer with its "
+                      "banner (got: {p1}); nothing was changed",
+                      p0=version, p1=banner or "no answer"))
+        os.makedirs(os.path.dirname(cached), exist_ok=True)
+        tmp = cached + ".tmp"
+        shutil.copyfile(binary, tmp)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, cached)
+        return cached
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _dropbear_defaults():
+    values = {}
+    for line in (_dropbear_read(DROPBEAR_DEFAULTS) or "").splitlines():
+        match = re.match(r'\s*([A-Z_]+)=(.*)$', line)
+        if match:
+            values[match.group(1)] = match.group(2).strip().strip('"')
+    port = values.get("DROPBEAR_PORT") or "109"
+    window = values.get("DROPBEAR_RECEIVE_WINDOW") or "524288"
+    extra = values.get("DROPBEAR_EXTRA_ARGS") or (
+        f"-p 143 -w -T 5 -K 60 -b {ETC_DIR}/banner.txt")
+    return port, window, extra
+
+
+def _dropbear_supported_flags(binary):
+    """Flag letters the built binary's -h lists, or None if the probe
+    fails (then nothing is filtered). Very old releases lack newer
+    flags (-W/-K/-T and friends); passing one would stop the unit."""
+    try:
+        result = subprocess.run([binary, "-h"], capture_output=True,
+                                text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    text = (result.stdout or "") + (result.stderr or "")
+    flags = set(re.findall(r"(?<![\w-])-([A-Za-z])\b", text))
+    return flags or None
+
+
+def _dropbear_filter_args(binary, args):
+    supported = _dropbear_supported_flags(binary)
+    if not supported:
+        return args
+    takes_value = {"p", "W", "T", "K", "b", "r", "P", "I", "J", "c"}
+    tokens, kept, index = args.split(), [], 0
+    while index < len(tokens):
+        token = tokens[index]
+        match = re.match(r"^-([A-Za-z])$", token)
+        if match and match.group(1) not in supported:
+            index += 2 if match.group(1) in takes_value else 1
+            continue
+        kept.append(token)
+        index += 1
+    return " ".join(kept)
+
+
+def _dropbear_dropin_text(binary):
+    port, window, extra = _dropbear_defaults()
+    args = _dropbear_filter_args(
+        binary, f"-EF -p {port} -W {window} {extra}")
+    return ("# Managed by the Dropbear version menu; switching back to\n"
+            "# Latest removes this file. Host keys are untouched.\n"
+            "[Service]\n"
+            "Type=simple\n"
+            "KillMode=control-group\n"
+            "ExecStart=\n"
+            f"ExecStart={binary} {args}\n")
+
+
+def _dropbear_snapshot():
+    return {path: _dropbear_read(path) for path in
+            (DROPBEAR_DROPIN, DROPBEAR_LEGACY_DROPIN,
+             DROPBEAR_STATE_PATH)}
+
+
+def _dropbear_restore(snapshot):
+    for path, content in snapshot.items():
+        if content is None:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+        else:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            atomic_write(path, content, 0o644)
+
+
+def _dropbear_restart_and_verify(expected):
+    _dropbear_run(["systemctl", "daemon-reload"], timeout=60)
+    _dropbear_run(["systemctl", "restart", "dropbear"], timeout=120)
+    banner = ""
+    for _attempt in range(20):
+        banner = _dropbear_banner(143, timeout=2)
+        if banner and _dropbear_banner(109, timeout=2):
+            break
+        time.sleep(0.5)
+    match = re.search(r"dropbear_(\d{4}\.\d+)", banner)
+    running = match.group(1) if match else ""
+    wanted = (dropbear_system_version() if expected == "latest"
+              else expected)
+    if not running or (wanted and running != wanted):
+        die(_db_t("Dropbear did not come up as {p0} "
+                  "(banner: {p1})", p0=wanted or expected,
+                  p1=banner or "no answer"))
+    return running
+
+
+def dropbear_switch(choice, restart=True):
+    """Switch to latest or a pinned release; auto-revert on failure."""
+    if choice != "latest" and choice not in DROPBEAR_VERSIONS:
+        die(_db_t("unknown Dropbear version {p0}; choose latest or "
+                  "one of: {p1}", p0=choice,
+                  p1=", ".join(DROPBEAR_VERSIONS)))
+    snapshot = _dropbear_snapshot()
+    try:
+        if choice == "latest":
+            for path in (DROPBEAR_DROPIN, DROPBEAR_LEGACY_DROPIN):
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
+        else:
+            binary = _dropbear_build(choice)
+            os.makedirs(os.path.dirname(DROPBEAR_DROPIN), exist_ok=True)
+            atomic_write(DROPBEAR_DROPIN, _dropbear_dropin_text(binary),
+                         0o644)
+            with contextlib.suppress(OSError):
+                os.unlink(DROPBEAR_LEGACY_DROPIN)
+        os.makedirs(os.path.dirname(DROPBEAR_STATE_PATH), exist_ok=True)
+        atomic_write(DROPBEAR_STATE_PATH,
+                     json.dumps({"choice": choice}, indent=2) + "\n",
+                     0o600)
+        running = (_dropbear_restart_and_verify(choice) if restart
+                   else dropbear_running_version())
+    except BaseException as exc:
+        _dropbear_restore(snapshot)
+        if restart:
+            with contextlib.suppress(Exception):
+                _dropbear_run(["systemctl", "daemon-reload"], timeout=60)
+                _dropbear_run(["systemctl", "restart", "dropbear"],
+                              timeout=120)
+        if isinstance(exc, ManageError):
+            die(_db_t("Dropbear switch failed and was reverted: {p0}",
+                      p0=str(exc)))
+        raise
+    print(_db_t("Dropbear {p0} is running on 109/143",
+                p0=running or choice))
+    return running or choice
+
+
+def dropbear_apply(restart=True):
+    """Apply the explicit choice, else the 2019.78 default, with a
+    fallback chain: chosen/default first, then the next version up
+    (2019.78 -> 2020.81), then Latest (system) last. The installer
+    calls this on every rerun; an explicit choice is tried first and
+    never silently overridden -- a fallback is printed, saved as
+    fallback_from in the state, and the menu shows the actual
+    version running. The install never breaks on Dropbear."""
+    choice = dropbear_choice()
+    chain = _dropbear_fallback_chain(choice)
+    last_error = None
+    for attempt in chain:
+        try:
+            running = dropbear_switch(attempt, restart=restart)
+        except ManageError as exc:
+            last_error = exc
+            print(_warn(_db_t(
+                "Dropbear {p0} could not be set up; trying the "
+                "next version", p0=attempt)), flush=True)
+            continue
+        if attempt != choice:
+            print(_warn(_db_t(
+                "Dropbear fallback: {p0} failed, {p1} is running "
+                "instead", p0=choice, p1=attempt)), flush=True)
+            with contextlib.suppress(OSError):
+                os.makedirs(os.path.dirname(DROPBEAR_STATE_PATH),
+                            exist_ok=True)
+                atomic_write(
+                    DROPBEAR_STATE_PATH,
+                    json.dumps({"choice": attempt,
+                                "fallback_from": choice},
+                               indent=2) + "\n", 0o600)
+        return running
+    raise last_error
+
+def start_dropbear_job(choice, surface="panel"):
+    return start_system_job("dropbear-version",
+                            {"choice": choice}, surface=surface)
+
+
+def _dropbear_group_menu(status, heading, versions):
+    """One divided group; returns a version or None for Back."""
+    print(_head(_db_t(heading)))
+    for number, version in enumerate(versions, 1):
+        label = (f"{version} · {_db_t('default')}"
+                 if version == DROPBEAR_DEFAULT_CHOICE else version)
+        print(f"  {_num(str(number).rjust(2))}  {label}"
+              + ("  ● current" if status["choice"] == version else ""))
+    print(f"  {_num(' 0')}  {_db_t('Back')}")
+    index = _choose([(version, "") for version in versions])
+    return None if index is None else versions[index]
+
+
+def _dropbear_version_menu(state):
+    while True:
+        status = dropbear_status()
+        print(_head(_db_t("Dropbear version")))
+        print(_db_t("Current: {p0} (running {p1}; system package {p2})",
+                    p0=status["choice"],
+                    p1=status["running"] or "?",
+                    p2=status["system"] or "?"))
+        if status.get("fallback_from"):
+            print(_warn(_db_t(
+                "Dropbear fallback: {p0} failed, {p1} is running "
+                "instead", p0=status["fallback_from"],
+                p1=status["choice"])))
+        print(_dim(_db_t(DROPBEAR_OLD_WARNING)))
+        groups = dropbear_groups()
+        actions = ["latest", DROPBEAR_DEFAULT_CHOICE, "older", "newer"]
+        labels = [
+            _head(_db_t("Latest (system)")),
+            f"{DROPBEAR_DEFAULT_CHOICE} · {_db_t('default')}",
+            f"{_db_t(groups[0][0])} ›",
+            f"{_db_t(groups[1][0])} ›",
+        ]
+        for number, (action, label) in enumerate(
+                zip(actions, labels), 1):
+            print(f"  {_num(str(number).rjust(2))}  {label}"
+                  + ("  ● current"
+                     if status["choice"] == action else ""))
+        print(f"  {_num(' 0')}  {_db_t('Back')}")
+        index = _choose([(action, "") for action in actions])
+        if index is None:
+            return
+        choice = actions[index]
+        if choice in ("older", "newer"):
+            heading, versions = groups[0 if choice == "older" else 1]
+            choice = _dropbear_group_menu(status, heading, versions)
+            if choice is None:
+                continue
+        if choice == status["choice"]:
+            print(_db_t("Already on {p0}", p0=choice))
+            return
+        if choice != "latest":
+            print(_warn("  " + _db_t(DROPBEAR_OLD_WARNING)))
+        if _ask(_db_t("Type RUN to switch Dropbear to {p0}",
+                      p0=choice)) != "RUN":
+            print(_db_t("Not switched"))
+            return
+        dropbear_switch(choice)
+        return
+
+
+def dropbear_version_cli(action=None, yes=False, restart=True):
+    if action in (None, "status"):
+        status = dropbear_status()
+        print(_db_t("Dropbear choice: {p0}", p0=status["choice"]))
+        print(_db_t("Running: {p0}", p0=status["running"] or "unknown"))
+        print(_db_t("System package: {p0}",
+                    p0=status["system"] or "unknown"))
+        print(_db_t("Available: latest (system), {p0} (default {p1})",
+                    p0=", ".join(DROPBEAR_VERSIONS),
+                    p1=DROPBEAR_DEFAULT_CHOICE))
+        for heading, versions in dropbear_groups():
+            print(f"{_db_t(heading)}: {', '.join(versions)}")
+        print(_db_t(DROPBEAR_OLD_WARNING))
+        return status
+    if action == "apply":
+        return dropbear_apply(restart=restart)
+    choice = action
+    if choice != "latest" and choice not in DROPBEAR_VERSIONS:
+        die(_db_t("usage: menu dropbear-version "
+                  "[status|apply|latest|{p0}] [--yes]",
+                  p0="|".join(DROPBEAR_VERSIONS)))
+    if not yes:
+        if choice != "latest":
+            print(_warn("  " + _db_t(DROPBEAR_OLD_WARNING)))
+        if not sys.stdin.isatty() or _ask(
+                _db_t("Type RUN to switch Dropbear to {p0}",
+                      p0=choice)) != "RUN":
+            die(_db_t("not switched: use menu dropbear-version {p0} "
+                      "--yes", p0=choice))
+    return dropbear_switch(choice, restart=restart)
+
 
 # --- System & Tools: one registry for every surface -------------------
 # (stable untranslated id, exact terminal label, exact terminal hint, kind)
@@ -985,6 +1618,9 @@ def _vnstat_totals():
         result = subprocess.run(["vnstat", "--json"], capture_output=True,
                                 text=True, timeout=3)
         data = json.loads(result.stdout)
+        # vnstat 1.x (Debian 10) reports KiB where 2.x reports bytes.
+        version = str(data.get("vnstatversion") or data.get("version") or "")
+        multiplier = 1024 if version.startswith("1.") else 1
         today = datetime.date.today()
         sums = [0, 0, 0, 0]
         for iface in data.get("interfaces", []):
@@ -993,14 +1629,14 @@ def _vnstat_totals():
                 date = row.get("date", {})
                 if (date.get("year"), date.get("month"), date.get("day")) \
                         == (today.year, today.month, today.day):
-                    sums[0] += row.get("rx", 0)
-                    sums[1] += row.get("tx", 0)
+                    sums[0] += row.get("rx", 0) * multiplier
+                    sums[1] += row.get("tx", 0) * multiplier
             for row in traffic.get("month", traffic.get("months", [])):
                 date = row.get("date", {})
                 if (date.get("year"), date.get("month")) \
                         == (today.year, today.month):
-                    sums[2] += row.get("rx", 0)
-                    sums[3] += row.get("tx", 0)
+                    sums[2] += row.get("rx", 0) * multiplier
+                    sums[3] += row.get("tx", 0) * multiplier
         totals = tuple(sums)
     except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
         totals = None
@@ -1062,6 +1698,23 @@ def _status_groups(state=None):
     return groups
 
 
+def _status_file_exists(path):
+    """Runtime-file proof for a status group. vnstat 2.x keeps one
+    vnstat.db; vnstat 1.x (Debian 10) keeps one file per interface in
+    the same directory, so either shape proves the daemon records."""
+    if os.path.exists(path):
+        return True
+    if path != "/var/lib/vnstat/vnstat.db":
+        return False
+    try:
+        names = os.listdir("/var/lib/vnstat")
+    except OSError:
+        return False
+    return any(name and not name.startswith(".")
+               and os.path.isfile(os.path.join("/var/lib/vnstat", name))
+               for name in names)
+
+
 def _service_states(state=None):
     """{label: 'green'/'amber'/'red'/None}.
 
@@ -1097,11 +1750,11 @@ def _service_states(state=None):
         units_ok = (all(active.get(u) for u in required)
                     and (not any_of or any(active.get(u) for u in any_of)))
         ports_ok = all(port in listening[proto] for proto, port in ports)
-        files_ok = all(os.path.exists(path) for path in files)
+        files_ok = all(_status_file_exists(path) for path in files)
         something_up = (any(active.get(u) for u in required + any_of)
                         or any(port in listening[proto]
                                for proto, port in ports)
-                        or any(os.path.exists(path) for path in files))
+                        or any(_status_file_exists(path) for path in files))
         states[label] = ("green" if units_ok and ports_ok and files_ok
                          else "amber" if something_up else "red")
     _UI_CACHE["services"], _UI_CACHE["services_at"] = states, time.time()
@@ -1652,7 +2305,7 @@ def render_xray(state, restart=True):
 # certificate at all.
 #
 # No quic/bandwidth/congestion tuning is written, on purpose: the
-# pinned v2.14.0 defaults (8 MB stream / 20 MB connection receive
+# pinned v2.14.1 defaults (8 MB stream / 20 MB connection receive
 # windows, BBR standard) are already far above a phone uplink's
 # bandwidth-delay product, download is bounded by the client's own
 # windows, and a fixed server bandwidth cannot know a carrier's
@@ -1931,6 +2584,40 @@ def ensure_openvpn_client_files(state):
     os.makedirs(directory, exist_ok=True)
     written = []
     for proto in ("tcp", "udp"):
+        # Tunnel gateway for this protocol (see install.sh
+        # write_openvpn subnets); the profile carries it as the
+        # first/only DNS so it wins over app defaults.
+        gateway = "10.8.0.1" if proto == "tcp" else "10.9.0.1"
+        # Server-IP bypass route (see install.sh push): panel
+        # traffic goes direct via the physical gateway, so it
+        # loads even when the app/browser DNS bypasses the
+        # tunnel resolver and the domain resolves to the
+        # public IP the client core would drop inside the
+        # tunnel. Omitted if the public IPv4 is unknown; the
+        # server push still covers reconnects.
+        # The domain's public A record is the address clients
+        # resolve; the interface address can be private behind
+        # NAT, so prefer DNS and fall back to the interface.
+        try:
+            public_ip = socket.gethostbyname(state["domain"])
+        except OSError:
+            public_ip = server_ipv4()
+        bypass = (f"route {public_ip} 255.255.255.255 net_gateway\n"
+                  if public_ip else "")
+        # Explicit included routes for all IPv4 except the
+        # server /32 (mirrors the server push in install.sh):
+        # injector apps that ignore net_gateway exclusions
+        # still never route the panel IP into the tunnel.
+        routes = ""
+        if public_ip:
+            try:
+                excluded = ipaddress.IPv4Network(public_ip + "/32")
+                routes = "".join(
+                    "route %s %s\n" % (net.network_address, net.netmask)
+                    for net in ipaddress.IPv4Network(
+                        "0.0.0.0/0").address_exclude(excluded))
+            except ValueError:
+                routes = ""
         content = f"""client
 dev tun
 proto {proto}
@@ -1941,8 +2628,22 @@ persist-key
 persist-tun
 remote-cert-tls server
 auth-user-pass
-data-ciphers AES-256-GCM:AES-128-GCM
-auth SHA256
+auth-nocache
+cipher AES-256-GCM
+# Panel is on the server's own public IP, and some client
+# cores drop inner packets to that IP. allow-recursive-routing
+# helps where the app honours it. The gateway DNS below is the
+# reliable path: it resolves the domain inside the tunnel.
+# It is the profile's only DNS entry on purpose -- clients
+# accept at most 4 DNS servers total (profile + app defaults
+# + pushed), and extra entries overflowed that limit in
+# HTTP Custom, rejecting the gateway. pull-filter drops the
+# server's identical pushed entry so it is not counted twice;
+# older profiles without these lines still get the pushed one.
+dhcp-option DNS {gateway}
+pull-filter ignore "dhcp-option DNS"
+{routes}allow-recursive-routing
+{bypass}mssfix 1360
 verb 3
 <ca>
 {ca}
@@ -2196,9 +2897,9 @@ def show_ssh(state, acct, password=None, created=False):
         ("SSH-WS TLS", "443 / 8443 / 2096 / 2087"),
         ("SSH-WS plain", "80 / 8080 / 8880"),
         ("WS path", "/ssh-ws  (real WebSocket framing)"),
-        ("Any payload", "YES — any method/path/Host, any blocks"),
+        ("Any payload", "YES — any method/path/Host; 101 or no-response, both work"),
         ("Host / SNI", f"{domain}  (or any value, payload mode)"),
-        ("OpenVPN", "TCP + UDP 1194  ·  WS path /ovpn-ws"),
+        ("OpenVPN", "TCP + UDP 1194  ·  WS /ovpn-ws  ·  any-payload 443/80"),
         ("UDP gateway", "127.0.0.1:7100 / 7200 / 7300  (in tunnel)"),
         ("SOCKS5", "1080  (same username/password)"),
         (None, None),
@@ -2216,8 +2917,14 @@ def show_ssh(state, acct, password=None, created=False):
                "pipelined. For example:"))
     print(f"  GET / HTTP/1.1[crlf]Host: {domain}[crlf]"
           "Upgrade: websocket[crlf][crlf]")
+    print(_dim("  Wait for the 101, or start SSH straight away "
+               "(no response) — both work."))
     print(_dim("  Reserved first paths: /vmess /vless /trojan /ss /ssh-ws /ovpn-ws. On 80/443, a first line exactly PRI * HTTP/2.0 goes to gRPC, not SSH."))
-    print(_dim("  SSH traffic only; OpenVPN/SOCKS5 excluded."))
+    print(_dim("  Same any-payload works for OpenVPN too "
+               "(443/80); /ovpn-ws is real WebSocket framing."))
+    print(_dim('  ' + 'While on OpenVPN, some apps block the server domain/IP. Use the tunnel gateway: TCP profile 10.8.0.1 · UDP profile 10.9.0.1.'))
+    print(_dim('  ' + 'Panel while on OpenVPN: https://10.8.0.1:2083 (TCP) · https://10.9.0.1:2083 (UDP). Certificate warning is expected (cert is for the domain): Advanced → Proceed.'))
+    print(_dim('  ' + 'SSH while on OpenVPN: gateway above, ports 22 / 109 / 143.'))
     url = download_url(state)
     if url:
         try:
@@ -4289,7 +4996,8 @@ def _replace_domain_in_configs(old, new):
     candidates = ["/etc/nginx/sites-available/vps-autoscript",
                   "/etc/nginx/conf.d/vps-autoscript.conf",
                   "/etc/haproxy/haproxy.cfg",
-                  f"{ETC_DIR}/haproxy.cfg", f"{ETC_DIR}/nginx.conf"]
+                  f"{ETC_DIR}/haproxy.cfg", f"{ETC_DIR}/nginx.conf",
+                  f"{ETC_DIR}/openvpn-dns.json"]
     changed = []
     for path in candidates:
         try:
@@ -4338,6 +5046,33 @@ def _update_ovpn_remotes(new):
     return changed
 
 
+
+_CERTBOT_KEY_ARGS = None
+
+
+def _certbot_key_args():
+    """ECDSA request args only where certbot knows --key-type (1.10+).
+
+    Debian 10 (0.31) and Ubuntu 20.04 (0.40) reject the flag, so there
+    issuance falls back to certbot's RSA default instead of failing."""
+    global _CERTBOT_KEY_ARGS
+    if _CERTBOT_KEY_ARGS is None:
+        args = []
+        try:
+            result = subprocess.run(["certbot", "--help", "all"],
+                                    capture_output=True, text=True,
+                                    timeout=10)
+            if "--key-type" in (result.stdout + result.stderr):
+                args = ["--key-type", "ecdsa",
+                        "--elliptic-curve", "secp384r1"]
+        except (OSError, subprocess.TimeoutExpired):
+            args = []
+        _CERTBOT_KEY_ARGS = args
+    return list(_CERTBOT_KEY_ARGS)
+
+
+
+
 def check_new_domain(state, new, skip_dns_check=False):
     """The one new-domain validator: panels check before confirming,
     change_domain checks again inside the job."""
@@ -4366,7 +5101,7 @@ def change_domain(state, new, skip_dns_check=False, email=None):
     old = check_new_domain(state, new, skip_dns_check)
     cmd = ["certbot", "certonly", "--webroot", "-w", WEBROOT, "-d", new,
            "--cert-name", new, "--non-interactive", "--agree-tos",
-           "--key-type", "ecdsa", "--elliptic-curve", "secp384r1"]
+           ] + _certbot_key_args()
     cmd += ["--email", email] if email else ["--register-unsafely-without-email"]
     system_run(cmd)
     # Certificate in hand before anything is repointed: a failed issuance
@@ -4385,6 +5120,9 @@ def change_domain(state, new, skip_dns_check=False, email=None):
             subprocess.run(["haproxy", "-c", "-f", "/etc/haproxy/haproxy.cfg"],
                            check=True)
     _reload_proxies()
+    if TEST_MODE or unit_exists(OPENVPN_DNS_UNIT):
+        system_run(["systemctl", "restart", OPENVPN_DNS_UNIT],
+                   check=False)
     render_xray(state)
     # After the TLS bundle: Hysteria reads the same two files, and its
     # links carry the new domain as address and default SNI. A DNSTT zone
@@ -4445,8 +5183,9 @@ def backup(state, path=None):
         # Hysteria accounts and the stats secret are in the state above.
         # The DNSTT keypair is not, and losing it would change the public
         # key every client holds, so both files travel in this 0600 file.
-        "dnstt_keys": {name: text for name in ("server.key", "server.pub")
-                       if (text := _read_text(f"{DNSTT_DIR}/{name}"))},
+        "dnstt_keys": {name: _read_text(f"{DNSTT_DIR}/{name}")
+                       for name in ("server.key", "server.pub")
+                       if _read_text(f"{DNSTT_DIR}/{name}")},
         "banner": {"enabled": read_banner()[0], "text": read_banner()[1]},
     }
     # 0600 from the first byte (atomic_write chmods before the rename):
@@ -4641,11 +5380,17 @@ def _normalize_auto_reboot(interval):
 
 def _valid_timezone(name):
     name = str(name or "").strip()
-    if not re.fullmatch(r"[A-Za-z0-9_+\-/]+", name):
+    if name.startswith("/") or not re.fullmatch(r"[A-Za-z0-9_+\-/]+", name):
         return None
-    try:
-        zoneinfo.ZoneInfo(name)
-    except (KeyError, ValueError, OSError):
+    if zoneinfo is not None:
+        try:
+            zoneinfo.ZoneInfo(name)
+        except (KeyError, ValueError, OSError):
+            return None
+    elif not os.path.isfile(os.path.join("/usr/share/zoneinfo", name)):
+        # Python 3.7/3.8 has no zoneinfo module; the tzdata file the
+        # name points at is the same proof. The regex above allows no
+        # dots, so this cannot walk out of the zoneinfo directory.
         return None
     return name
 
@@ -4723,6 +5468,21 @@ def _auto_reboot_query():
                     query["next_us"] = int(nxt)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         pass
+    if query["next_us"] is None:
+        # Old systemd (Debian 10/11, Ubuntu 20.04) has no JSON
+        # list-timers; NextElapseUSecRealtime is the same schedule in
+        # the plain property form those versions do answer.
+        try:
+            result = subprocess.run(
+                ["systemctl", "show",
+                 "--property=NextElapseUSecRealtime", AUTO_REBOOT_TIMER],
+                capture_output=True, text=True, timeout=10)
+            for line in result.stdout.splitlines():
+                _key, _eq, value = line.partition("=")
+                if value.strip().isdigit() and int(value.strip()) > 0:
+                    query["next_us"] = int(value.strip())
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     return query
 
 
@@ -4802,7 +5562,16 @@ def auto_reboot_status():
     query = _auto_reboot_query()
     interval, legacy, exists = _auto_reboot_configured(query)
     tz_name = vps_timezone()
-    tz = zoneinfo.ZoneInfo(tz_name)
+    # tz_name is always the VPS system timezone, so on Python 3.7/3.8
+    # (no zoneinfo module) the system local tzinfo is that same zone;
+    # the Etc/UTC fallback name means it could not be determined, so
+    # UTC is the honest display zone there.
+    if zoneinfo is not None:
+        tz = zoneinfo.ZoneInfo(tz_name)
+    elif tz_name == "Etc/UTC":
+        tz = datetime.timezone.utc
+    else:
+        tz = datetime.datetime.now().astimezone().tzinfo
     now = datetime.datetime.now(tz)
     nxt = (datetime.datetime.fromtimestamp(query["next_us"] / 1e6, tz)
            if query["next_us"] else None)
@@ -5070,7 +5839,7 @@ OUR_UNITS = ["ssh-ws", "ovpn-ws", PAYLOAD_UNIT, "vps-autoscript-nat",
              # that is going away. Their binaries and configs live under
              # /usr/local/lib/vps-autoscript and ETC_DIR, both removed
              # below.
-             UDP53_UNIT, DNSTT_UNIT, HYSTERIA_UNIT,
+             UDP53_UNIT, DNSTT_UNIT, HYSTERIA_UNIT, OPENVPN_DNS_UNIT,
              # Stopped and disabled here by name; its unit file then goes
              # with every other vps-autoscript* unit below, its code with
              # /usr/local/lib/vps-autoscript and its credentials with
@@ -5114,6 +5883,47 @@ def uninstall(state, yes=False):
         if name.startswith(("vps-autoscript", "ssh-ws.", "ovpn-ws.",
                             "badvpn-udpgw")):
             _remove(os.path.join(SYSTEMD_DIR, name))
+    # Our own SOCKS5 unit exists only where the distro has no Dante
+    # (Debian 13); remove exactly that file, identified by what it
+    # runs, never a distro unit at another path.
+    try:
+        with open(os.path.join(SYSTEMD_DIR, "danted.service"),
+                  encoding="utf-8") as fh:
+            if "socks5_proxy.py" in fh.read():
+                _remove(os.path.join(SYSTEMD_DIR, "danted.service"))
+    except OSError:
+        pass
+    # Our own Dropbear unit exists only where the distro packaged
+    # none (before Debian 12); remove exactly that marked file.
+    try:
+        with open(os.path.join(SYSTEMD_DIR, "dropbear.service"),
+                  encoding="utf-8") as fh:
+            if "vps-autoscript: distro Dropbear" in fh.read():
+                _remove(os.path.join(SYSTEMD_DIR, "dropbear.service"))
+    except OSError:
+        pass
+    # OpenSSH before 8.2 (Debian 10) has no Include, so the installer
+    # put its sshd block between markers in sshd_config itself; strip
+    # exactly that block, leaving the rest of the file as found.
+    try:
+        with open("/etc/ssh/sshd_config", encoding="utf-8") as fh:
+            lines = fh.read().splitlines(keepends=True)
+        kept, skipping = [], False
+        for line in lines:
+            if line.rstrip("\n") == "# BEGIN vps-autoscript sshd":
+                skipping = True
+                continue
+            if line.rstrip("\n") == "# END vps-autoscript sshd":
+                skipping = False
+                continue
+            if not skipping:
+                kept.append(line)
+        if kept != lines and not TEST_MODE:
+            with open("/etc/ssh/sshd_config", "w", encoding="utf-8") as fh:
+                fh.writelines(kept)
+            print("removed the vps-autoscript block from sshd_config")
+    except OSError:
+        pass
     # HAProxy's config is a package file the installer replaced; only take
     # it away when it is recognisably ours.
     try:
@@ -5242,7 +6052,7 @@ PORT_TABLE = [
     ("tcp", "127.0.0.1:10001-10007", "Xray WS and gRPC inbounds (loopback)"),
     ("tcp", "127.0.0.1:10008", "nginx gRPC behind HAProxy (loopback)"),
     ("tcp", "127.0.0.1:10012/10015", "OpenVPN-WS and SSH-WS proxies (loopback)"),
-    ("tcp", "127.0.0.1:10016", "any-payload SSH injector proxy (loopback)"),
+    ("tcp", "127.0.0.1:10016", "any-payload SSH/OpenVPN injector proxy (loopback)"),
     ("tcp", "127.0.0.1:10080", "nginx default site (loopback)"),
     ("tcp", "127.0.0.1:10085", "Xray stats API (loopback only)"),
     ("udp", "53", "UDP 53 multiplexer: Hysteria, plus DNSTT TXT if set up"),
@@ -5949,8 +6759,7 @@ def fix_cert(state):
         print("no usable certbot lineage to force-renew; issuing afresh")
         system_run(["certbot", "certonly", "--webroot", "-w", WEBROOT,
                     "-d", domain, "--cert-name", domain, "--non-interactive",
-                    "--agree-tos", "--key-type", "ecdsa",
-                    "--elliptic-curve", "secp384r1",
+                    "--agree-tos"] + _certbot_key_args() + [
                     "--register-unsafely-without-email", "--force-renewal"])
     refresh_tls(domain)
     _reload_proxies()
@@ -7129,9 +7938,10 @@ def initcwnd_command(family, show):
             out.append(value)
             index += 1
         elif key == "expires":
-            if not value.removesuffix("sec").isdigit():
+            stripped = value[:-3] if value.endswith("sec") else value
+            if not stripped.isdigit():
                 return None
-            out += [key, value.removesuffix("sec")]
+            out += [key, stripped]
             index += 1
         elif key in _ROUTE_SIMPLE:
             out += [key, value]
@@ -8861,10 +9671,12 @@ def udp_status():
 # --------------------------------------------------------------------------
 
 _SYSTEM_JOB_TOOLS = ("restart-services", "change-domain",
+                     "dropbear-version",
                      "fix-tls-certificate", "renew-tls-certificate",
                      "clear-cache", "clear-logs", "update-script",
                      "uninstall")
 _SYSTEM_JOB_TIMEOUTS = {"restart-services": 600, "change-domain": 900,
+                        "dropbear-version": 1800,
                         "fix-tls-certificate": 900,
                         "renew-tls-certificate": 900, "clear-cache": 600,
                         "clear-logs": 600, "update-script": 3600,
@@ -9024,6 +9836,13 @@ def _validate_system_job(tool_id, params):
     if tool_id not in _SYSTEM_JOB_TOOLS:
         die(f"{tool_id} does not run as a detached system job")
     params = dict(params or {})
+    if tool_id == "dropbear-version":
+        choice = str(params.get("choice") or "")
+        if set(params) != {"choice"} or (
+                choice != "latest"
+                and choice not in DROPBEAR_VERSIONS):
+            die("dropbear-version needs latest or a pinned release")
+        return {"choice": choice}
     if tool_id == "change-domain":
         if set(params) != {"domain"} or not DOMAIN_RE.match(
                 str(params.get("domain") or "")):
@@ -9057,7 +9876,10 @@ def start_system_job(tool_id, params=None, surface="panel"):
     be a parameter: the validator above accepts a domain, an installer
     hash, or nothing.
     """
-    _number, tid, label, _hint, _kind = system_tool(tool_id)
+    if tool_id == "dropbear-version":
+        tid, label = tool_id, _db_t("Dropbear version")
+    else:
+        _number, tid, label, _hint, _kind = system_tool(tool_id)
     params = _validate_system_job(tid, params)
     if tid == "change-domain":
         check_new_domain(load_state(), params["domain"])
@@ -9121,6 +9943,8 @@ def _run_system_job_tool(record):
         clear_cache()
     elif tool_id == "clear-logs":
         clear_logs()
+    elif tool_id == "dropbear-version":
+        dropbear_switch(params["choice"])
     elif tool_id == "change-domain":
         change_domain(load_state(), params["domain"])
     elif tool_id in ("fix-tls-certificate", "renew-tls-certificate"):
@@ -9479,6 +10303,10 @@ def _protocol_menu(state, kind):
          lambda: kick(state, kind, _ask("username (blank = all)") or None)),
         ("Expired accounts", "", lambda: expired_report(state)),
     ]
+    if is_ssh:
+        entries.append((_db_t("Dropbear version"),
+                        dropbear_choice(),
+                        lambda: _dropbear_version_menu(state)))
     count = _account_counts(state)[kind]
     _submenu(state, f"{title} MENU", entries,
              note=f"{count} account(s)"
@@ -10457,6 +11285,17 @@ def build_parser():
                    help="one port number, for open or close")
     p.add_argument("--yes", action="store_true",
                    help="close-all without being asked again")
+    p = sub.add_parser("dropbear-version")
+    p.add_argument("action", nargs="?", default="status",
+                   help="status (default), apply, latest, or a "
+                        "pinned old release: "
+                        + ", ".join(DROPBEAR_VERSIONS))
+    p.add_argument("--yes", action="store_true",
+                   help="confirm the switch (old versions miss "
+                        "later security fixes)")
+    p.add_argument("--no-restart", action="store_true",
+                   help="with apply: write the drop-in only "
+                        "(the installer restarts Dropbear)")
     p = sub.add_parser("online", aliases=["check-login"])
     p.add_argument("kind", nargs="?")
     p = sub.add_parser("check-limit", aliases=["quota"])
@@ -10579,6 +11418,10 @@ def main(argv=None):
         return 0
     if args.command == "version":  # the marker only, no state, no network
         version_report()
+        return 0
+    if args.command == "dropbear-version":
+        dropbear_version_cli(args.action, args.yes,
+                             restart=not args.no_restart)
         return 0
     if args.command == "system-job":
         return run_system_job(args.job_id)   # reloads state itself

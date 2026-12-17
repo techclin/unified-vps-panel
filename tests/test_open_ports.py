@@ -392,7 +392,7 @@ class InstallerGuards(unittest.TestCase):
     def test_components_first_then_one_backend(self):
         fetch = INSTALL.index('fetch_component web_panel.py')
         log = INSTALL.index(
-            'log "Configuring UFW ports (TCP + UDP; all open by default)"')
+            'step "Configuring UFW ports (TCP + UDP; all open by default)"')
         apply = INSTALL.index('"$LIB_DIR/manage.py" ports apply')
         self.assertLess(fetch, log)
         self.assertLess(log, apply)
@@ -405,7 +405,8 @@ class InstallerGuards(unittest.TestCase):
 
     def test_verification_checks_the_saved_policy(self):
         self.assertIn('check_cmd "UFW ports setting applied (TCP + UDP)" '
-                      '"$LIB_DIR/manage.py" ports verify', INSTALL)
+                      'ports_verify_retry', INSTALL)
+        self.assertIn('"$LIB_DIR/manage.py" ports verify', INSTALL)
         for text in ("Status: active", "allow \\(outgoing\\)", "IPV6=yes",
                      'DEFAULT_FORWARD_POLICY="ACCEPT"'):
             self.assertIn(text, MANAGE)
@@ -443,7 +444,7 @@ class InstallerGuards(unittest.TestCase):
         checks = [line for line in nat.splitlines()
                   if not line.lstrip().startswith("#")
                   and "iptables" in line and " -C " in line]
-        self.assertEqual(len(checks), 4)
+        self.assertEqual(len(checks), 6)
         for line in checks:
             self.assertIn(">/dev/null 2>&1", line, line)
 
@@ -583,11 +584,11 @@ class Release(unittest.TestCase):
     def test_version_changelog_readme_and_manifest(self):
         self.assertEqual(
             re.findall(r'(?m)^SCRIPT_VERSION="([^"]+)"$', INSTALL),
-            ["1.0.4"])
+            ["1.0.5"])
         manifest = json.loads((ROOT / "versions.json").read_text())
         self.assertIn([v["version"] for v in manifest["versions"]],
-                      (["1.0.0", "1.0.1", "1.0.2", "1.0.3"],
-                       ["1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4"]))
+                      (["1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4"],
+                       ["1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4", "1.0.5"]))
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertRegex(changelog, r"(?m)^## v?1\.0\.3$")
         self.assertIn("All ports are open by default, TCP and UDP", changelog)

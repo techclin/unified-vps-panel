@@ -31,7 +31,7 @@
 # 80/8080/8880; the reserved paths are recognised from the first
 # request line and routed with PROXY protocol v2, and every other
 # HTTP-style payload, however malformed or pipelined, goes to an
-# original payload proxy that answers one 101 and bridges SSH), nginx
+# original payload proxy that answers 101 to waiting apps, stays silent for apps that start SSH at once, and bridges SSH), nginx
 # behind it (ACME webroot,
 # tokenised client downloads, gRPC on 443/80 behind HAProxy
 # and over TLS on 2053), Xray (VMess,
@@ -48,7 +48,8 @@
 # enforcement, expiry pruning, autobackup, and optional auto
 # reboot (6h/12h/24h/30d, off by default, owned by manage.py).
 #
-# Supported: Ubuntu 22.04, 24.04 and 26.04, x86_64 (fresh VPS recommended; other
+# Supported: Ubuntu 20.04, 22.04, 24.04 and 26.04 and
+# Debian 10, 11, 12 and 13, x86_64 (fresh VPS recommended; other
 # architectures are refused before anything is changed, because the
 # Hysteria2 binary is pinned for amd64 only). Run as root:
 #   ./install.sh
@@ -62,7 +63,7 @@ REPO_RAW="${VPS_AUTOSCRIPT_RAW:-https://raw.githubusercontent.com/techclin/unifi
 # manage.py reads these two lines back out of a downloaded installer
 # before offering it, so keep them exactly this shape, once each.
 SCRIPT_EDITION="unified-vps-panel"
-SCRIPT_VERSION="1.0.4"
+SCRIPT_VERSION="1.0.5"
 # Display names only, mirrored from manage.py because this header runs
 # before any component is fetched. SCRIPT_EDITION and every state,
 # service, file, unit and environment name are unchanged.
@@ -70,31 +71,40 @@ BRAND="© TECHCLIN"
 DISPLAY_NAME="UNIFIED VPS"
 # sha256 of the component files in this repo; update these in the same
 # commit whenever manage.py, ssh_ws_proxy.py, ssh_payload_proxy.py,
-# telegram_bot.py, udp53_mux.py or web_panel.py changes.
-MANAGE_SHA256="8c875943192ad0f54e6bbfc0e534d6edc13e9f430252e4288bf809d777b14be2"
+# telegram_bot.py, udp53_mux.py, web_panel.py, socks5_proxy.py or
+# openvpn_dns.py changes.
+MANAGE_SHA256="052c4d439f718ef017c0778f92d726f7ac2ee93ea260dd310d59c730a5240f7e"
 WS_SHA256="6cc655106eb292e8b0da00cbe2f38b770f16bd80c10bc675a6562db5a3d0714a"
-TELEGRAM_SHA256="f8df396ec172e2091aef86561a89920e6101c4f76b114e9a4f6b7eea6dce2138"
+TELEGRAM_SHA256="1316e96e9083a0b9d62a91b4e2babc8c945b421f570faf776d4b6d27d16e5bc3"
 UDP53_SHA256="978c4dcd8d35fd330e22f2773d924d8dc250123b014fd6ba1c56492ac32547b7"
-PAYLOAD_SHA256="4045138956e092ea84777af876c61c963b168ada0b96e9fe1c2440dfe7862830"
+PAYLOAD_SHA256="2bf0b559a8ebc35d5d7ba555f9d537b47302e68a2d2f87ed789c06a2227b8108"
+SOCKS_SHA256="ec1dd040780f4233b72470b4fe2569570ff4feb84ad6a05cc7dd110ae5b36d9b"
+OPENVPN_DNS_SHA256="4e8d334a61b06e790dcc56b52dbf07e97949788ada63dd53a711526571a62338"
 # PLACEHOLDER, all zeros on purpose: fetch_component requires an exact
 # pin, so the install refuses web_panel.py until this is set to the real
 # sha256 of the web_panel.py in this repo. Update it in the same commit
 # as any web_panel.py change, like every other pin above.
-PANEL_SHA256="65a7937270d5f6ff5c8ce978b919f7e373cb48d2d3f1eecb60efc24af701123d"
+PANEL_SHA256="837d90f4de0b93d0dd09f528566f2e15272e9c406df9109d09c2aa73197a8f6f"
 
-# Upstream tunnel daemons, pinned exactly. Hysteria2 v2.14.0 (MIT), the
+# Upstream tunnel daemons, pinned exactly. Hysteria2 v2.14.1 (MIT), the
 # plain linux-amd64 asset (not the AVX build, which older VPS CPUs cannot
 # run); the hash is checked before the binary is moved into place, and a
 # rerun whose installed binary already matches downloads nothing.
-HYSTERIA_VERSION="v2.14.0"
-HYSTERIA_URL="https://github.com/HyNetworks/hysteria/releases/download/app/v2.14.0/hysteria-linux-amd64"
-HYSTERIA_SHA256="fc25edff9948708cb00a4ff01f3bccde677660aca050133bb1ad46c6860362d2"
+HYSTERIA_VERSION="v2.14.1"
+HYSTERIA_URL="https://github.com/HyNetworks/hysteria/releases/download/app/v2.14.1/hysteria-linux-amd64"
+HYSTERIA_SHA256="365d2ad2c8c3c5318930ed85f9ed2c204154af4159da327d44253f66fc200115"
 # DNSTT by David Fifield (CC0 / public domain), built from source here:
 # the tag is what is cloned and the commit is what is verified, so a
 # moved tag cannot slip different code in.
 DNSTT_REPO="https://www.bamsoftware.com/git/dnstt.git"
 DNSTT_TAG="v1.20260501.0"
 DNSTT_COMMIT="0c5c52a57d899c05428c116898941761a2ed83c2"
+# Official Go toolchain, only for distros that package no Go new
+# enough for DNSTT (Debian 10/11/12): downloaded into a temp
+# directory for that one build, hash-checked, then removed.
+GO_VERSION="1.23.12"
+GO_TARBALL_URL="https://go.dev/dl/go1.23.12.linux-amd64.tar.gz"
+GO_TARBALL_SHA256="d3847fef834e9db11bf64e3fb34db9c04db14e068eeb064f49af747010454f90"
 # Official Ookla Speedtest CLI 1.2.0 (x86_64 static), for the speed test
 # in the menu, Telegram and, where it exists, the web panel. Proprietary
 # software under Ookla's own terms -- not GPL, and never bundled in this
@@ -129,6 +139,33 @@ PUBLIC_TCP=(22 80 109 143 443 445 777 1080 1194 2053 "$PANEL_PORT" 2087 2096
 PUBLIC_UDP=(53 443 1194 8388)
 
 log()  { printf '\n==> %s\n' "$*"; }
+
+# Step-by-step screens on a real terminal only: each phase clears the
+# screen and shows the header, Step N of 19 and a progress bar, with
+# only that step's live log under it. The full log still goes to
+# LOG_FILE through tee exactly as before; detached/non-tty runs and
+# TERM=dumb get the plain log with no escape codes at all. A failure
+# never clears: on_error prints on the step screen that failed.
+STEP_N=0
+STEP_TOTAL=19
+STEP_TTY=0
+if [[ -t 1 && "${TERM:-}" != "dumb" ]] && ( : <> /dev/tty ) 2>/dev/null; then
+    STEP_TTY=1
+fi
+step() {
+    STEP_N=$((STEP_N + 1))
+    if [[ $STEP_TTY -eq 1 ]]; then
+        local filled=$((STEP_N * 30 / STEP_TOTAL)) bar="" i
+        for ((i = 0; i < 30; i++)); do
+            if (( i < filled )); then bar+="█"; else bar+="░"; fi
+        done
+        printf '\033[2J\033[H' > /dev/tty
+        print_header > /dev/tty
+        printf '\n  %s\n  [%s] %s/%s\n' "Step $STEP_N of $STEP_TOTAL — $*" "$bar" \
+            "$STEP_N" "$STEP_TOTAL" > /dev/tty
+    fi
+    log "$*"
+}
 warn() { printf 'warning: %s\n' "$*" >&2; }
 die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
 on_error() {
@@ -192,15 +229,23 @@ mkdir -p "$(dirname "$LOG_FILE")" "$STATE_DIR" "$LIB_DIR"
 chmod 751 "$STATE_DIR"
 exec > >(tee -a "$LOG_FILE") 2>&1
 print_header
+step "Checking server and domain"
 
 # --- One OS check, from ID + VERSION_ID (never the pretty name, so point
 # --- releases like 22.04.5 still match 22.04) ---------------------------
 # shellcheck disable=SC1091
 source /etc/os-release
-if [[ "${ID:-}" != "ubuntu" || ( "${VERSION_ID:-}" != "22.04" && "${VERSION_ID:-}" != "24.04" && "${VERSION_ID:-}" != "26.04" ) ]]; then
-    die "unsupported OS: ${PRETTY_NAME:-unknown}. This supports Ubuntu 22.04, 24.04 and 26.04 only; refusing cleanly instead of half-installing."
-fi
-log "Ubuntu $VERSION_ID confirmed (${PRETTY_NAME})"
+OS_ID="${ID:-}"
+OS_VERSION="${VERSION_ID:-}"
+case "$OS_ID:$OS_VERSION" in
+    ubuntu:20.04|ubuntu:22.04|ubuntu:24.04|ubuntu:26.04|debian:10|debian:11|debian:12|debian:13) ;;
+    *) die "unsupported OS: ${PRETTY_NAME:-unknown}. This supports Ubuntu 20.04, 22.04, 24.04 and 26.04 and Debian 10, 11, 12 and 13 only; refusing cleanly instead of half-installing." ;;
+esac
+log "${PRETTY_NAME} confirmed (version $OS_VERSION)"
+case "$OS_ID:$OS_VERSION" in
+    ubuntu:20.04|debian:10|debian:11)
+        warn "${PRETTY_NAME} is end-of-life or near it: it no longer gets regular security updates. The install works, but a newer OS is the safer home for a tunnel server." ;;
+esac
 
 # x86_64 only, said before the domain is even asked for and before any
 # package or config is touched. The Hysteria2 binary above is pinned by
@@ -262,13 +307,40 @@ log "Domain: $DOMAIN"
 # below is written; see the Match note there.
 export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=l
-log "Installing distro packages"
+# Debian 10 and 11 are archived: their suites left deb.debian.org
+# (11's security pool 404s there now), so a stock image's sources
+# cannot install current packages. Point Debian hosts at
+# archive.debian.org, once, with the original kept beside each file
+# -- said out loud, never a silent rewrite. Newer releases still
+# live on the normal mirrors and are not touched.
+if [[ "$OS_ID:$OS_VERSION" == "debian:10" || "$OS_ID:$OS_VERSION" == "debian:11" ]]; then
+    for src in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
+        [[ -f "$src" ]] || continue
+        if grep -qE '(deb|security|ftp[0-9]*\.[a-z]+)\.debian\.org' "$src"; then
+            [[ -e "$src.vps-autoscript.bak" ]] || cp "$src" "$src.vps-autoscript.bak"
+            sed -i -E 's#(deb|security|ftp[0-9]*\.[a-z]+)\.debian\.org#archive.debian.org#g' "$src"
+            warn "$PRETTY_NAME is archived: $src now points at archive.debian.org (original kept as $src.vps-autoscript.bak)"
+        fi
+    done
+fi
+step "Installing distro packages"
 apt-get -o DPkg::Lock::Timeout=600 update -y
+# dig is bind9-dnsutils everywhere supported except Debian 10, whose
+# BIND 9.11 still calls it dnsutils (and Debian 13 has no dnsutils at
+# all). Dante is packaged everywhere except Debian 13, which dropped
+# it; there the SOCKS5 port is served by this script's own
+# socks5_proxy.py instead (same accounts, same rules, same log).
+DNS_PKG="bind9-dnsutils"
+[[ "$OS_ID:$OS_VERSION" == "debian:10" ]] && DNS_PKG="dnsutils"
+DANTE_PKG="dante-server"
+if ! apt-cache policy dante-server 2>/dev/null | grep 'Candidate: [0-9]' >/dev/null; then
+    DANTE_PKG=""
+fi
 apt-get -o DPkg::Lock::Timeout=600 install -y \
     ca-certificates curl wget unzip jq openssl python3 ssl-cert \
     nginx certbot haproxy dropbear openssh-server openvpn stunnel4 \
-    dante-server iodine rclone vnstat fail2ban chrony haveged sysstat \
-    iptables iproute2 bind9-dnsutils cron ufw logrotate rsyslog
+    $DANTE_PKG iodine rclone vnstat fail2ban chrony haveged sysstat \
+    iptables iproute2 $DNS_PKG cron ufw logrotate rsyslog
 # easy-rsa Recommends opensc, which Recommends pcscd (smart-card daemon):
 # nothing here uses a smart card, and pcscd's setup failure is the one
 # red herring in an otherwise clean install log. easy-rsa only Depends
@@ -369,14 +441,16 @@ fetch_component() {
     chmod 755 "$tmp"
     mv -f "$tmp" "$dest"
 }
-log "Fetching and verifying components"
+step "Fetching and verifying components"
 fetch_component manage.py "$MANAGE_SHA256" "$LIB_DIR/manage.py"
 fetch_component ssh_ws_proxy.py "$WS_SHA256" "$LIB_DIR/ssh_ws_proxy.py"
 fetch_component telegram_bot.py "$TELEGRAM_SHA256" "$LIB_DIR/telegram_bot.py"
 fetch_component udp53_mux.py "$UDP53_SHA256" "$LIB_DIR/udp53_mux.py"
+fetch_component socks5_proxy.py "$SOCKS_SHA256" "$LIB_DIR/socks5_proxy.py"
 fetch_component ssh_payload_proxy.py "$PAYLOAD_SHA256" "$LIB_DIR/ssh_payload_proxy.py"
+fetch_component openvpn_dns.py "$OPENVPN_DNS_SHA256" "$LIB_DIR/openvpn_dns.py"
 fetch_component web_panel.py "$PANEL_SHA256" "$LIB_DIR/web_panel.py"
-chmod 755 "$LIB_DIR/manage.py" "$LIB_DIR/ssh_ws_proxy.py" "$LIB_DIR/telegram_bot.py" "$LIB_DIR/udp53_mux.py" "$LIB_DIR/ssh_payload_proxy.py" "$LIB_DIR/web_panel.py"
+chmod 755 "$LIB_DIR/manage.py" "$LIB_DIR/ssh_ws_proxy.py" "$LIB_DIR/telegram_bot.py" "$LIB_DIR/udp53_mux.py" "$LIB_DIR/ssh_payload_proxy.py" "$LIB_DIR/socks5_proxy.py" "$LIB_DIR/openvpn_dns.py" "$LIB_DIR/web_panel.py"
 ln -sf "$LIB_DIR/manage.py" /usr/local/sbin/menu
 
 # --- Firewall: the saved Ports setting, applied by manage.py alone so
@@ -397,7 +471,7 @@ ln -sf "$LIB_DIR/manage.py" /usr/local/sbin/menu
 # --- hopping redirect live in nat.sh, reapplied on boot by
 # --- vps-autoscript-nat.service after UFW (no netfilter-persistent to
 # --- fight it) and by manage.py after every ports change. --------------
-log "Configuring UFW ports (TCP + UDP; all open by default)"
+step "Configuring UFW ports (TCP + UDP; all open by default)"
 "$LIB_DIR/manage.py" ports apply
 
 # Random path segment for client downloads, generated once and kept.
@@ -427,7 +501,7 @@ fi
 # --- Kernel tuning: forwarding always, BBR only when the kernel really
 # --- offers it (a missing congestion module is a warning, not a reason
 # --- to abandon an otherwise good install) -------------------------------
-log "Applying sysctl settings"
+step "Applying sysctl settings"
 modprobe tcp_bbr 2>/dev/null || true
 {
     echo 'net.ipv4.ip_forward=1'
@@ -535,18 +609,26 @@ chmod 644 "$STATE_DIR/banner.txt" "$STATE_DIR/banner.plain.txt"
 # once choked on Match LocalPort (LP #2076023, fixed in noble openssh
 # 1:9.6p1-3ubuntu13.7); openssh-server is in the package list above so
 # an old image is brought current before this file is written.
-# 26.04's OpenSSH 10.2 turns PerSourcePenalties on by default and does
+# OpenSSH 9.8+ turns PerSourcePenalties on by default and does
 # not exempt loopback: every DNSTT user shares 127.0.0.1, so a few
 # failed tunnel logins would refuse the tunnel for everyone. Exempt
-# loopback only there -- 22.04/24.04 sshd does not know the keyword
-# and would refuse to start -- and leave penalties on for the public
+# loopback only there -- older sshd does not know the keyword and
+# would refuse to start -- and leave penalties on for the public
 # ports. LoginGraceTime (120s), MaxStartups (10:30:100) and MaxSessions
 # (10) keep their defaults: live DNSTT auth took 1-2s, and there is no
 # evidence any of them is the limit.
 SSHD_PENALTY_EXEMPT=""
-if [[ "$VERSION_ID" == "26.04" ]]; then
-    SSHD_PENALTY_EXEMPT="PerSourcePenaltyExemptList 127.0.0.1/32,::1/128"
+# Keyed to the OpenSSH version, not the distro: PerSourcePenalties
+# arrived in 9.8 (Ubuntu 26.04, Debian 13) and older sshd refuses the
+# keyword outright.
+SSHD_VERSION="$(ssh -V 2>&1 | sed -nE 's/.*OpenSSH_([0-9]+)\.([0-9]+).*/\1 \2/p')"
+if [[ -n "$SSHD_VERSION" ]]; then
+    read -r SSHD_MAJOR SSHD_MINOR <<<"$SSHD_VERSION"
+    if (( SSHD_MAJOR > 9 || (SSHD_MAJOR == 9 && SSHD_MINOR >= 8) )); then
+        SSHD_PENALTY_EXEMPT="PerSourcePenaltyExemptList 127.0.0.1/32,::1/128"
+    fi
 fi
+mkdir -p /etc/ssh/sshd_config.d
 cat > /etc/ssh/sshd_config.d/99-vps-autoscript.conf <<EOF
 Port 22
 Port 2222
@@ -566,6 +648,27 @@ Match Address 127.0.0.1 LocalPort 2223
     PermitRootLogin no
 Match all
 EOF
+# How the drop-in reaches sshd depends on the OpenSSH version.
+# Include in sshd_config arrived in 8.2: Ubuntu 20.04 (8.2) may ship
+# no sshd_config.d and no Include line, so add the Include at the
+# top, where newer distros already have it. Debian 10's 7.9 rejects
+# Include outright, so there the same block goes into sshd_config
+# itself, between markers at the top (first value wins in sshd, and
+# Port lines accumulate), replaced cleanly on every rerun and
+# stripped again by uninstall.
+if [[ -n "$SSHD_VERSION" ]] && (( SSHD_MAJOR < 8 || (SSHD_MAJOR == 8 && SSHD_MINOR < 2) )); then
+    SSHD_MAIN_TMP="$(mktemp)"
+    awk '/^# BEGIN vps-autoscript sshd$/{skip=1} !skip{print} /^# END vps-autoscript sshd$/{skip=0}' \
+        /etc/ssh/sshd_config > "$SSHD_MAIN_TMP"
+    { echo "# BEGIN vps-autoscript sshd"
+      cat /etc/ssh/sshd_config.d/99-vps-autoscript.conf
+      echo "# END vps-autoscript sshd"
+      cat "$SSHD_MAIN_TMP"; } > /etc/ssh/sshd_config.new
+    cat /etc/ssh/sshd_config.new > /etc/ssh/sshd_config
+    rm -f "$SSHD_MAIN_TMP" /etc/ssh/sshd_config.new
+elif ! grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/' /etc/ssh/sshd_config; then
+    sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' /etc/ssh/sshd_config
+fi
 sshd -t
 # Ubuntu 24.04 and 26.04 socket-activate SSH, and it stays that way here.
 # An earlier version switched it to the traditional service (disable and
@@ -641,7 +744,7 @@ done
 log "SSH answering on 22/2222/2223"
 
 # --- Dropbear: distro package, not an old source build ---------------------
-log "Configuring Dropbear on 109/143"
+step "Configuring Dropbear on 109/143"
 set_default() {  # file key value, whether or not the line exists yet
     local file="$1" key="$2" value="$3"
     if grep -q "^${key}=" "$file"; then
@@ -665,8 +768,50 @@ set_default /etc/default/dropbear DROPBEAR_EXTRA_ARGS "\"-p 143 -w -T 5 -K 60 -b
 set_default /etc/default/dropbear DROPBEAR_RECEIVE_WINDOW 524288
 for keytype in rsa ecdsa ed25519; do
     key="/etc/dropbear/dropbear_${keytype}_host_key"
-    [[ -s "$key" ]] || dropbearkey -t "$keytype" -f "$key"
+    if [[ ! -s "$key" ]] && ! dropbearkey -t "$keytype" -f "$key"; then
+        # Dropbear before 2020.79 (Debian 10, Ubuntu 20.04) has no
+        # ed25519 host keys at all; rsa/ecdsa still serve every client.
+        if [[ "$keytype" == "ed25519" ]]; then
+            rm -f "$key"
+            warn "this Dropbear is too old for ed25519 host keys; rsa/ecdsa only"
+        else
+            die "could not generate the Dropbear $keytype host key"
+        fi
+    fi
 done
+# Dropbear before Debian 12 ships no systemd unit, only an init
+# script; systemd's generated unit cannot be enabled, so write the
+# same unit Debian 12 packages (same /etc/default/dropbear inputs)
+# where the distro has none. Identified by its marker comment so
+# uninstall removes exactly this file.
+if [[ ! -e /lib/systemd/system/dropbear.service \
+        && ! -e /usr/lib/systemd/system/dropbear.service ]]; then
+    cat > /etc/systemd/system/dropbear.service <<'EOF'
+# vps-autoscript: distro Dropbear has no systemd unit on this OS
+[Unit]
+Description=Lightweight SSH server
+Documentation=man:dropbear(8)
+After=network.target
+
+[Service]
+Environment=DROPBEAR_PORT=22 DROPBEAR_RECEIVE_WINDOW=65536
+EnvironmentFile=-/etc/default/dropbear
+ExecStart=/usr/sbin/dropbear -EF -p "$DROPBEAR_PORT" -W "$DROPBEAR_RECEIVE_WINDOW" $DROPBEAR_EXTRA_ARGS
+KillMode=process
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+fi
+# Dropbear 2019.78 is the default; a version explicitly chosen
+# in the menu (or a manual override already on the box) survives
+# reruns/updates and is never overridden. Apply before the
+# restart below; if the default cannot be built/verified, the
+# system Latest is used so the install never breaks.
+"$LIB_DIR/manage.py" dropbear-version apply --no-restart \
+    || warn "Dropbear version choice could not be reapplied; the previous Dropbear was kept"
 systemctl enable --now dropbear
 systemctl restart dropbear
 
@@ -674,7 +819,7 @@ systemctl restart dropbear
 # --- so the state file (which names the domain) already exists when the
 # --- certbot deploy hook first runs; every Xray inbound is plain
 # --- loopback or Shadowsocks, so none of them needs a certificate. ------
-log "Installing Xray (official XTLS installer)"
+step "Installing Xray (official XTLS installer)"
 XRAY_INSTALLER="$(mktemp)"
 # No pinned hash here on purpose: this is the official installer's
 # moving main, and an invented pin would break every install the day
@@ -834,13 +979,20 @@ EOF
 }
 
 write_nginx_config() {
-    # nginx 1.28 (26.04) deprecates "listen ... http2" for "http2 on";
-    # 22.04/24.04 ship nginx too old to know the new directive.
+    # nginx 1.25.1+ deprecates "listen ... http2" for "http2 on";
+    # older nginx (Debian 10-12, Ubuntu 20.04-24.04) does not know the
+    # new directive. Keyed to the nginx version, not the distro.
     local grpc_listen='listen 2053 ssl http2;'
     local h2c_listen='listen 127.0.0.1:10008 http2 proxy_protocol;'
-    if [[ "$VERSION_ID" == "26.04" ]]; then
-        grpc_listen=$'listen 2053 ssl;\n    http2 on;'
-        h2c_listen=$'listen 127.0.0.1:10008 proxy_protocol;\n    http2 on;'
+    local nginx_version nginx_major nginx_minor nginx_patch
+    nginx_version="$(nginx -v 2>&1 | sed -nE 's#.*nginx/([0-9]+)\.([0-9]+)\.([0-9]+).*#\1 \2 \3#p')"
+    if [[ -n "$nginx_version" ]]; then
+        read -r nginx_major nginx_minor nginx_patch <<<"$nginx_version"
+        if (( nginx_major > 1 || nginx_minor > 25 \
+                || (nginx_minor == 25 && nginx_patch >= 1) )); then
+            grpc_listen=$'listen 2053 ssl;\n    http2 on;'
+            h2c_listen=$'listen 127.0.0.1:10008 proxy_protocol;\n    http2 on;'
+        fi
     fi
     mkdir -p /var/www/html
     if [[ ! -s /var/www/html/index.html ]]; then
@@ -1123,7 +1275,7 @@ systemctl daemon-reload
 # --- every later renewal work through the real front door, then the full
 # --- configuration. ECDSA P-384, and the result is checked before any
 # --- daemon is pointed at it. ---------------------------------------------
-log "Starting nginx backend and HAProxy HTTP front for ACME"
+step "Starting nginx backend and HAProxy HTTP front for ACME"
 write_nginx_config
 systemctl enable --now nginx
 systemctl reload nginx
@@ -1131,10 +1283,16 @@ write_haproxy_config http
 systemctl enable --now haproxy
 systemctl restart haproxy
 
-log "Requesting TLS certificate for $DOMAIN"
+step "Requesting TLS certificate for $DOMAIN"
 CERTBOT_ARGS=(certonly --webroot -w /var/www/html -d "$DOMAIN"
-              --non-interactive --agree-tos --keep-until-expiring
-              --key-type ecdsa --elliptic-curve secp384r1)
+              --non-interactive --agree-tos --keep-until-expiring)
+# --key-type arrived in certbot 1.10; Debian 10 (0.31) and Ubuntu
+# 20.04 (0.40) reject it, so there the certificate is RSA.
+if certbot --help all 2>/dev/null | grep -- '--key-type' >/dev/null; then
+    CERTBOT_ARGS+=(--key-type ecdsa --elliptic-curve secp384r1)
+else
+    warn "this certbot is too old for ECDSA certificates; issuing RSA instead (same TLS, a slightly bigger handshake)"
+fi
 if [[ -n "$EMAIL" ]]; then
     CERTBOT_ARGS+=(--email "$EMAIL")
 else
@@ -1178,7 +1336,7 @@ for tls_file in fullchain.pem privkey.pem haproxy.pem; do
 done
 openssl x509 -in "$TLS_DIR/fullchain.pem" -noout -subject -enddate
 
-log "Switching HAProxy and nginx to the full TLS configuration"
+step "Switching HAProxy and nginx to the full TLS configuration"
 write_nginx_config
 systemctl reload nginx
 write_haproxy_config full
@@ -1189,7 +1347,7 @@ systemctl reload haproxy
 # --- per-config template is not used, so exactly one thing owns these
 # --- ports and the manager knows its name. foreground=yes because the
 # --- unit is Type=simple. --------------------------------------------------
-log "Configuring stunnel SSH-SSL on 445/777"
+step "Configuring stunnel SSH-SSL on 445/777"
 systemctl disable stunnel4.service >/dev/null 2>&1 || true
 mkdir -p /etc/stunnel
 cat > /etc/stunnel/vps-autoscript.conf <<EOF
@@ -1215,8 +1373,8 @@ EOF
 cat > /etc/systemd/system/vps-autoscript-stunnel.service <<'EOF'
 [Unit]
 Description=SSH over SSL (vps-autoscript stunnel)
-After=network.target dropbear.service
-Wants=dropbear.service
+After=network.target dropbear.service openvpn-server@server-tcp.service
+Wants=dropbear.service openvpn-server@server-tcp.service
 
 [Service]
 Type=simple
@@ -1261,21 +1419,26 @@ EOF
 write_ws_unit ssh-ws SSH 10015 143 dropbear.service
 write_ws_unit ovpn-ws OpenVPN 10012 1194 openvpn-server@server-tcp.service
 
-# --- SSH payload proxy: every non-reserved payload HAProxy sees ------------
-# Loopback only, fixed upstream (Dropbear 143), DynamicUser like the
-# WebSocket proxies. It absorbs however many header blocks the app
-# sent, answers one 101 and bridges raw SSH; see ssh_payload_proxy.py.
+# --- Payload proxy: every non-reserved payload HAProxy sees ----------------
+# Loopback only, fixed upstreams (Dropbear 143, OpenVPN TCP 1194),
+# DynamicUser like the WebSocket proxies. It absorbs however many
+# header blocks the app sent, answers one 101 to waiting apps
+# (silent if the protocol already started), then routes by the
+# first protocol bytes: SSH banner to Dropbear, OpenVPN packet to
+# OpenVPN; see ssh_payload_proxy.py.
 cat > /etc/systemd/system/vps-autoscript-ssh-payload.service <<EOF
 [Unit]
-Description=Any-payload SSH injector proxy (vps-autoscript)
-After=network.target dropbear.service
-Wants=dropbear.service
+Description=Any-payload SSH/OpenVPN injector proxy (vps-autoscript)
+After=network.target dropbear.service openvpn-server@server-tcp.service
+Wants=dropbear.service openvpn-server@server-tcp.service
 
 [Service]
 Environment=PAYLOAD_LISTEN_HOST=127.0.0.1
 Environment=PAYLOAD_LISTEN_PORT=10016
 Environment=PAYLOAD_UPSTREAM_HOST=127.0.0.1
 Environment=PAYLOAD_UPSTREAM_PORT=143
+Environment=PAYLOAD_OPENVPN_HOST=127.0.0.1
+Environment=PAYLOAD_OPENVPN_PORT=1194
 ExecStart=/usr/bin/python3 $LIB_DIR/ssh_payload_proxy.py
 Restart=on-failure
 RestartSec=3
@@ -1299,7 +1462,7 @@ EOF
 # Loopback only: it is reachable through an authenticated SSH tunnel,
 # and it refuses private destinations so it cannot be used to poke at
 # services on this box.
-log "Installing the UDP gateway on 127.0.0.1:7100/7200/7300"
+step "Installing the UDP gateway on 127.0.0.1:7100/7200/7300"
 cat > "$LIB_DIR/udpgw.py" <<'PYEOF'
 #!/usr/bin/env python3
 """UDP gateway for vps-autoscript: UDP datagrams over one TCP stream.
@@ -1485,7 +1648,7 @@ WantedBy=multi-user.target
 EOF
 
 # --- OpenVPN: PKI generated locally, PAM username/password auth -----------
-log "Setting up OpenVPN TCP/UDP 1194 with a local PKI"
+step "Setting up OpenVPN TCP/UDP 1194 with a local PKI"
 if [[ ! -s "$STATE_DIR/pki/pki/ca.crt" || ! -s "$STATE_DIR/pki/pki/issued/server.crt" \
         || ! -s "$STATE_DIR/pki/pki/private/server.key" || ! -s "$STATE_DIR/pki/ta.key" ]]; then
     rm -rf "$STATE_DIR/pki"
@@ -1499,7 +1662,13 @@ if [[ ! -s "$STATE_DIR/pki/pki/ca.crt" || ! -s "$STATE_DIR/pki/pki/issued/server
         EASYRSA_REQ_CN="vps-autoscript" ./easyrsa build-ca nopass
         ./easyrsa build-server-full server nopass
     )
-    openvpn --genkey secret "$STATE_DIR/pki/ta.key"
+    # --genkey secret is OpenVPN 2.5+ syntax; 2.4 (Debian 10, Ubuntu
+    # 20.04) wants --genkey --secret.
+    if [[ "$(openvpn --version 2>/dev/null)" =~ OpenVPN\ 2\.[0-4]\. ]]; then
+        openvpn --genkey --secret "$STATE_DIR/pki/ta.key"
+    else
+        openvpn --genkey secret "$STATE_DIR/pki/ta.key"
+    fi
 fi
 install -m 644 "$STATE_DIR/pki/pki/ca.crt" /etc/openvpn/server/ca.crt
 install -m 644 "$STATE_DIR/pki/pki/issued/server.crt" /etc/openvpn/server/server.crt
@@ -1513,7 +1682,39 @@ PAM_PLUGIN="$(dpkg -L openvpn | grep 'openvpn-plugin-auth-pam.so$' | awk 'NR == 
 
 write_openvpn() {
     local proto="$1" subnet="$2" mgmt=10020
+    # data-ciphers is OpenVPN 2.5+; 2.4 calls the same list ncp-ciphers
+    # and refuses the unknown option.
+    local cipher_directive="data-ciphers"
+    if [[ "$(openvpn --version 2>/dev/null)" =~ OpenVPN\ 2\.[0-4]\. ]]; then
+        cipher_directive="ncp-ciphers"
+    fi
     [[ "$proto" == "udp" ]] && mgmt=10021
+    local gateway="${subnet%.0}.1"
+    # Explicit routes covering all IPv4 EXCEPT this server's own
+    # /32, instead of redirect-gateway + a net_gateway exclusion.
+    # Live 2026-12-17: HTTP Custom ignored the pushed exclusion
+    # (zero panel hits after two reconnects, push reply correct),
+    # and its core dropped inner packets to the server IP. An
+    # explicit included-route list needs no exclusion support:
+    # Android VpnService simply never routes the server IP into
+    # the tunnel, so panel traffic goes direct. Fall back to
+    # redirect-gateway only if the public IPv4 is unknown.
+    local route_pushes=""
+    if [[ "$SERVER_IPV4" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        local -a octets
+        IFS=. read -ra octets <<< "$SERVER_IPV4"
+        local ip_int=$(( (octets[0]<<24) | (octets[1]<<16) | (octets[2]<<8) | octets[3] ))
+        local prefix bit keep sibling mask
+        for ((prefix=1; prefix<=32; prefix++)); do
+            bit=$((1 << (32-prefix)))
+            keep=$(( prefix == 1 ? 0 : (0xFFFFFFFF << (33-prefix)) & 0xFFFFFFFF ))
+            sibling=$(( (ip_int & (keep | bit)) ^ bit ))
+            mask=$(( (0xFFFFFFFF << (32-prefix)) & 0xFFFFFFFF ))
+            route_pushes+="push \"route $((sibling>>24&255)).$((sibling>>16&255)).$((sibling>>8&255)).$((sibling&255)) $((mask>>24&255)).$((mask>>16&255)).$((mask>>8&255)).$((mask&255))\""$'\n'
+        done
+    else
+        route_pushes='push "redirect-gateway def1 bypass-dhcp"'$'\n'
+    fi
     cat > "/etc/openvpn/server/server-${proto}.conf" <<EOF
 port 1194
 proto ${proto}
@@ -1530,12 +1731,47 @@ plugin $PAM_PLUGIN login
 verify-client-cert none
 username-as-common-name
 duplicate-cn
-push "redirect-gateway def1 bypass-dhcp"
-push "dhcp-option DNS 1.1.1.1"
-push "dhcp-option DNS 8.8.8.8"
+$route_pushes# Panel/domain live on this same public IP, and injector client
+# cores silently drop inner packets addressed to their own server
+# IP. allow-recursive-routing fixes that only inside the imported
+# profile; pushed, it is rejected ("cannot be used in this context
+# ([PUSH-OPTIONS])", seen live in HTTP Custom), and mssfix pushed
+# is rejected the same way -- both stay profile-only. The pushed
+# fix is DNS: the tunnel gateway resolver (openvpn_dns.py) answers
+# the script domain with the gateway address, so the browser
+# connects inside the tunnel to a different IP and the panel
+# loads even when the app strips the profile line. It applies on
+# reconnect, no profile re-download needed.
+mssfix 1360
+# Push ONLY the gateway resolver. OpenVPN clients accept at most
+# 4 DNS servers total (profile + app defaults + pushed), and
+# HTTP Custom already adds its own: pushing gateway + 1.1.1.1 +
+# 8.8.8.8 overflowed the limit live ("maximum of 4 DNS servers")
+# and the gateway entry was rejected, so the panel domain still
+# resolved to the dropped public IP. The gateway resolver
+# forwards everything else upstream (1.1.1.1/8.8.8.8), so no
+# pushed fallback is needed and the one pushed slot is ours.
+push "dhcp-option DNS $gateway"
+# Belt and braces that does not depend on client DNS at all:
+# route this server's own public IP via the client's physical
+# gateway, so panel/domain traffic bypasses the tunnel and
+# connects direct (TLS still encrypted; the endpoint IP is
+# already visible to the carrier as the VPN server). Live
+# proof 2026-12-17: HTTP Custom + Chrome/Android DNS bypassed
+# the tunnel resolver entirely, the domain resolved to the
+# public IP inside the tunnel, and the client core dropped
+# those inner packets -- no panel hit ever reached the box.
+# A pushed route applies on reconnect with the existing
+# profile; the fresh profile carries the same line in case an
+# app ignores pushed routes. IPv6 needs no line: the tunnel
+# is IPv4-only, so AAAA traffic already goes direct.
+push "route $SERVER_IPV4 255.255.255.255 net_gateway"
 keepalive 10 60
-data-ciphers AES-256-GCM:AES-128-GCM
-auth SHA256
+$cipher_directive AES-256-GCM
+# fallback for old clients that only send cipher; no auth line:
+# AEAD ciphers authenticate themselves, and an auth digest here only
+# produced inconsistent auth/keysize/link-mtu warnings.
+cipher AES-256-GCM
 persist-key
 persist-tun
 status /var/log/openvpn-${proto}-status.log 1
@@ -1548,6 +1784,37 @@ EOF
 }
 write_openvpn tcp 10.8.0.0
 write_openvpn udp 10.9.0.0
+
+# Tunnel-gateway DNS (see the push comment above). Binds only
+# 10.8.0.1/10.9.0.1 and answers only tunnel clients; the public
+# UDP 53 multiplexer is a different address and process.
+cat > "$STATE_DIR/openvpn-dns.json" <<EOF
+{"domain": "$DOMAIN", "listeners": [{"address": "10.8.0.1", "network": "10.8.0.0/24"}, {"address": "10.9.0.1", "network": "10.9.0.0/24"}], "upstreams": ["1.1.1.1", "8.8.8.8"], "port": 53}
+EOF
+chmod 644 "$STATE_DIR/openvpn-dns.json"
+cat > /etc/systemd/system/vps-autoscript-openvpn-dns.service <<EOF
+[Unit]
+Description=DNS for OpenVPN clients on the tunnel gateways (vps-autoscript)
+After=network-online.target openvpn-server@server-tcp.service openvpn-server@server-udp.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 $LIB_DIR/openvpn_dns.py $STATE_DIR/openvpn-dns.json
+Restart=on-failure
+RestartSec=3
+DynamicUser=yes
+AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+EOF
 
 # One generator, shared with account creation, writes client-tcp.ovpn,
 # client-udp.ovpn and the download index.html.
@@ -1575,6 +1842,15 @@ for net in 10.8.0.0/24 10.9.0.0/24 10.10.0.0/24; do
         || iptables -A FORWARD -s "$net" -j ACCEPT
     iptables -C FORWARD -d "$net" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT >/dev/null 2>&1 \
         || iptables -A FORWARD -d "$net" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+    # Clamp inner TCP MSS to the tunnel path MTU both ways, plus
+    # locally generated replies to tunnel clients (hairpin panel
+    # traffic), so big TLS flights never stall on fragmentation.
+    for chain in FORWARD OUTPUT; do
+        iptables -t mangle -C "$chain" -d "$net" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu >/dev/null 2>&1 \
+            || iptables -t mangle -A "$chain" -d "$net" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+    done
+    iptables -t mangle -C FORWARD -s "$net" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu >/dev/null 2>&1 \
+        || iptables -t mangle -A FORWARD -s "$net" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
 done
 # Hysteria2 port hopping: UDP 20000-30000 addressed to this box lands
 # on the one daemon on 443, so a client can hop ports without the server
@@ -1614,8 +1890,16 @@ EOF
 # system account out. Private destinations are blocked before the pass
 # rule, so a SOCKS login cannot be turned into a route to the loopback
 # Xray API or the UDP gateway. No open proxy, ever.
-log "Configuring authenticated SOCKS5 (Dante) on 1080"
-cat > /etc/pam.d/danted <<'EOF'
+step "Configuring authenticated SOCKS5 on 1080"
+if [[ -n "$DANTE_PKG" ]]; then
+# A rerun after an OS upgrade may find our own danted.service from a
+# distro without Dante; it would shadow the distro unit, so remove
+# exactly that file (identified by what it runs) and nothing else.
+if grep -qs 'socks5_proxy.py' /etc/systemd/system/danted.service; then
+    rm -f /etc/systemd/system/danted.service
+    systemctl daemon-reload
+fi
+cat > /etc/pam.d/danted <<'EOF' 
 auth required pam_succeed_if.so user ingroup vps-tunnel
 auth include common-auth
 account include common-account
@@ -1678,6 +1962,34 @@ ReadWritePaths=/var/log/vps-autoscript
 EOF2
 systemctl daemon-reload
 danted -V -f /etc/danted.conf
+else
+# No Dante in this distro (Debian 13 dropped it): the same port, the
+# same tunnel accounts, the same private-destination refusal and the
+# same log file, served by this script's own socks5_proxy.py under
+# the same unit name, so status, limits and verification do not care
+# which implementation is running.
+install -d -m 750 -o "$XRAY_USER" -g root /var/log/vps-autoscript
+touch /var/log/vps-autoscript/danted.log
+chown "$XRAY_USER":root /var/log/vps-autoscript/danted.log
+chmod 640 /var/log/vps-autoscript/danted.log
+cat > /etc/systemd/system/danted.service <<EOF
+[Unit]
+Description=Authenticated SOCKS5 on 1080 (vps-autoscript)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 $LIB_DIR/socks5_proxy.py 1080
+Restart=on-failure
+RestartSec=3
+PrivateTmp=yes
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+fi
 
 # --- SlowDNS (iodine), legacy and off ---------------------------------------
 # UDP 53 belongs to the Hysteria2/DNSTT multiplexer below, and one port
@@ -1810,7 +2122,7 @@ chmod 755 "$LIB_DIR/slowdns-setup.sh"
 # it on later; the summary at the end prints the records it will need.
 # This section runs after TLS and the state file on purpose: the config
 # the menu renders names the certificate and the accounts.
-log "Installing Hysteria2 $HYSTERIA_VERSION, the UDP 53 multiplexer and DNSTT"
+step "Installing Hysteria2 $HYSTERIA_VERSION, the UDP 53 multiplexer and DNSTT"
 
 sha256_of() { sha256sum "$1" | awk '{print $1}'; }
 
@@ -1835,22 +2147,44 @@ chmod 755 "$LIB_DIR/hysteria"
 
 # DNSTT from source, and only when it is actually missing or the pin has
 # moved: git and a Go toolchain are a few hundred megabytes a 1 GB VPS
-# should not be given on every rerun for nothing. Ubuntu 22.04's default
-# golang is too old for DNSTT's go.mod (go 1.21); 22.04, 24.04 and
-# 26.04 all package golang-1.23 alongside it, so that is what is used
-# on any of them. Both binaries are built -- the client costs
-# one more small build and is what an admin tests the tunnel with.
+# should not be given on every rerun for nothing. Both binaries are
+# built -- the client costs one more small build and is what an admin
+# tests the tunnel with. Toolchain choice is at the build below.
 DNSTT_MARKER="$LIB_DIR/dnstt.version"
 if [[ -x "$LIB_DIR/dnstt-server" && -x "$LIB_DIR/dnstt-client" ]] \
         && [[ "$(cat "$DNSTT_MARKER" 2>/dev/null || true)" == "$DNSTT_TAG $DNSTT_COMMIT" ]]; then
     log "DNSTT $DNSTT_TAG already built; not rebuilding it"
 else
     log "Building DNSTT $DNSTT_TAG from its pinned commit (needs network for Go modules)"
-    apt-get -o DPkg::Lock::Timeout=600 install -y git golang-1.23
-    GO_BIN="/usr/lib/go-1.23/bin/go"
-    [[ -x "$GO_BIN" ]] || die "golang-1.23 installed but $GO_BIN is missing"
+    apt-get -o DPkg::Lock::Timeout=600 install -y git
     DNSTT_TMP="$(mktemp -d)"
     trap 'rm -rf "$DNSTT_TMP"' EXIT
+    # DNSTT's go.mod needs Go 1.21+. Use the distro package where one
+    # is new enough (golang-1.23 on Ubuntu 22.04+, 1.22 on Ubuntu
+    # 20.04, 1.24 on Debian 13); Debian 10/11/12 package nothing new
+    # enough, so there the official Go tarball is downloaded pinned
+    # by sha256 into the temp directory, used for this build only,
+    # and removed with it. GOTOOLCHAIN=local below still stops Go
+    # fetching a different toolchain than the one chosen here.
+    GO_BIN=""
+    for go_pkg in golang-1.24 golang-1.23 golang-1.22 golang-1.21; do
+        if apt-cache policy "$go_pkg" 2>/dev/null | grep 'Candidate: [0-9]' >/dev/null; then
+            apt-get -o DPkg::Lock::Timeout=600 install -y "$go_pkg"
+            GO_BIN="/usr/lib/go-${go_pkg#golang-}/bin/go"
+            break
+        fi
+    done
+    if [[ -z "$GO_BIN" ]]; then
+        if ! curl -fsSL --retry 3 "$GO_TARBALL_URL" -o "$DNSTT_TMP/go.tgz"; then
+            die "Go $GO_VERSION download failed: $GO_TARBALL_URL"
+        fi
+        if [[ "$(sha256_of "$DNSTT_TMP/go.tgz")" != "$GO_TARBALL_SHA256" ]]; then
+            die "Go $GO_VERSION tarball hash mismatch against the pinned sha256; refusing it"
+        fi
+        tar -xzf "$DNSTT_TMP/go.tgz" -C "$DNSTT_TMP"
+        GO_BIN="$DNSTT_TMP/go/bin/go"
+    fi
+    [[ -x "$GO_BIN" ]] || die "Go toolchain installed but $GO_BIN is missing"
     # Upstream is dumb HTTP git: no shallow clones. Full clone, then the tag.
     git clone --quiet "$DNSTT_REPO" "$DNSTT_TMP/src"
     git -C "$DNSTT_TMP/src" checkout --quiet "$DNSTT_TAG"
@@ -1895,7 +2229,7 @@ fi
 # download on the first test. A hash mismatch is refused either way --
 # never installed, and an unverified binary already sitting there is
 # removed rather than quietly trusted by that retry.
-log "Installing the official Ookla Speedtest CLI $SPEEDTEST_VERSION"
+step "Installing the official Ookla Speedtest CLI $SPEEDTEST_VERSION"
 if [[ -x "$LIB_DIR/speedtest" && "$(sha256_of "$LIB_DIR/speedtest")" == "$SPEEDTEST_BIN_SHA256" ]]; then
     log "Ookla Speedtest $SPEEDTEST_VERSION already present and hash-verified; not downloading it again"
 else
@@ -2080,7 +2414,7 @@ if systemctl is-active --quiet vps-autoscript-slowdns 2>/dev/null \
 fi
 
 # --- Timers and boot units (the cron jobs of other scripts, as systemd) ---
-log "Installing timers and service units"
+step "Installing timers and service units"
 cat > /etc/systemd/system/vps-autoscript-enforce.service <<EOF
 [Unit]
 Description=Enforce vps-autoscript quotas and IP limits
@@ -2264,12 +2598,19 @@ systemctl enable --now vps-autoscript-stunnel ssh-ws ovpn-ws \
     vps-autoscript-udpgw@7100 vps-autoscript-udpgw@7200 \
     vps-autoscript-udpgw@7300 vps-autoscript-nat \
     openvpn-server@server-tcp openvpn-server@server-udp \
+    vps-autoscript-openvpn-dns \
     vps-autoscript-tc vps-autoscript-enforce.timer \
     vps-autoscript-session-watch \
     vps-autoscript-prune.timer vps-autoscript-autobackup.timer
 # Restarted as well as enabled, for the same rerun reason as Hysteria2
 # below: enable --now leaves a running Python proxy on the old code.
 systemctl restart ssh-ws ovpn-ws vps-autoscript-ssh-payload vps-autoscript-session-watch
+# OpenVPN too: enable --now left the servers running the old
+# config since before the update, so pushed options (the
+# tunnel-gateway DNS for the panel) never reached clients. A restart
+# drops current OpenVPN sessions; they reconnect on new config.
+systemctl restart openvpn-server@server-tcp openvpn-server@server-udp
+systemctl restart vps-autoscript-openvpn-dns
 # The UDP gateway for the same old-code reason, and the tc oneshot
 # because RemainAfterExit means enable --now never reruns it -- without
 # this a rerun would keep the old qdisc until the next reboot. A failed
@@ -2338,21 +2679,49 @@ systemctl enable --now fail2ban
 systemctl restart fail2ban
 
 # --- Verify everything before claiming success ------------------------------
-log "Verifying configurations, services and ports"
+# Debian 13: polkit is pulled in during apt and dbus tries to start
+# it before the polkitd user exists, leaving one failed unit that
+# starts fine afterwards (seen on every Debian 13 fresh install).
+# Clear that specific stale failure; a real polkit problem still
+# shows because the restart would fail again.
+if systemctl is-failed --quiet polkit.service 2>/dev/null; then
+    systemctl reset-failed polkit.service 2>/dev/null || true
+    systemctl start polkit.service 2>/dev/null || true
+fi
+step "Verifying configurations, services and ports"
 FAILED=0
 check_cmd() {
     local what="$1"; shift
-    if "$@" >/dev/null 2>&1; then
+    local out
+    if out="$("$@" 2>&1)"; then
         printf '  ok      %s\n' "$what"
     else
         printf '  FAILED  %s\n' "$what"; FAILED=1
+        # The reason belongs in the log, not swallowed: a bare FAILED
+        # with no cause is undebuggable after the fact.
+        [[ -n "$out" ]] && printf '%s\n' "$out" | sed 's/^/          /'
     fi
 }
-check_cmd "UFW ports setting applied (TCP + UDP)" "$LIB_DIR/manage.py" ports verify
+# UFW status can transiently fail while fail2ban/UFW settle right
+# after enable (seen live on Ubuntu 20.04: verify failed once at
+# install, passed immediately after). Retry briefly before failing.
+ports_verify_retry() {
+    local i
+    for i in 1 2 3 4 5; do
+        "$LIB_DIR/manage.py" ports verify && return 0
+        sleep 2
+    done
+    return 1
+}
+check_cmd "UFW ports setting applied (TCP + UDP)" ports_verify_retry
 check_cmd "haproxy config" haproxy -c -f /etc/haproxy/haproxy.cfg
 check_cmd "nginx config" nginx -t
 check_cmd "sshd config" sshd -t
-check_cmd "danted config" danted -V -f /etc/danted.conf
+if [[ -n "$DANTE_PKG" ]]; then
+    check_cmd "danted config" danted -V -f /etc/danted.conf
+else
+    check_cmd "socks5 proxy" python3 -c 'import sys; compile(open(sys.argv[1], "rb").read(), sys.argv[1], "exec")' "$LIB_DIR/socks5_proxy.py"
+fi
 if [[ -s /usr/local/etc/xray/config.json ]]; then
     check_cmd "xray config" /usr/local/bin/xray run -test -config /usr/local/etc/xray/config.json
 else
@@ -2389,6 +2758,7 @@ for svc in dropbear haproxy nginx xray ssh-ws ovpn-ws \
            vps-autoscript-udpgw@7200 vps-autoscript-udpgw@7300 \
            vps-autoscript-nat vps-autoscript-tc \
            openvpn-server@server-tcp openvpn-server@server-udp \
+           vps-autoscript-openvpn-dns \
            danted vnstat fail2ban chrony haveged cron \
            vps-autoscript-hysteria vps-autoscript-udp53 \
            vps-autoscript-enforce.timer vps-autoscript-session-watch \
@@ -2422,7 +2792,7 @@ for port in "${PUBLIC_UDP[@]}"; do
     # would make a bare port check pass with the multiplexer dead.
     [[ "$port" == "53" ]] || check_port udp "$port"
 done
-if ss -uln | awk '{print $4}' | grep -qFx "$MUX_IPV4:53"; then
+if ss -uln | awk '{print $4}' | grep -Fx "$MUX_IPV4:53" >/dev/null; then
     printf '  ok      53/udp multiplexer on %s\n' "$MUX_IPV4"
 else
     printf '  FAILED  53/udp multiplexer not listening on %s\n' "$MUX_IPV4"
@@ -2513,7 +2883,7 @@ else
                one-time code in menu 14 (no default password)"
 fi
 
-log "Install complete and verified"
+step "Install complete and verified"
 if [[ -s "$STATE_DIR/dnstt.env" ]]; then
     DNSTT_SUMMARY="configured; details and public key: menu dnstt status"
 else

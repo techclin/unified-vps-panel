@@ -8,7 +8,7 @@ version released, not a tag and not the code landing on `main`.
 ## Choosing the number
 
 - **Patch** (`1.0.1`) — a bug fix.
-- **Minor** (`1.1.0`) — a feature, or a new Ubuntu release supported.
+- **Minor** (`1.1.0`) — a feature, or a new OS release supported.
 - **Major** (`2.0.0`) — something breaking: state, ports, accounts or the
   way people connect changes in a way an update cannot just absorb.
 - README-only or test-only changes get **no bump** and no manifest entry.

@@ -410,11 +410,11 @@ class InstallerLines(unittest.TestCase):
     def test_version_and_manifest(self):
         self.assertEqual(
             re.findall(r'(?m)^SCRIPT_VERSION="([^"]+)"$', INSTALL),
-            ["1.0.4"])
+            ["1.0.5"])
         manifest = json.loads((ROOT / "versions.json").read_text())
         self.assertIn([v["version"] for v in manifest["versions"]],
-                      (["1.0.0", "1.0.1", "1.0.2", "1.0.3"],
-                       ["1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4"]))  # before/after manifest
+                      (["1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4"],
+                       ["1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4", "1.0.5"]))  # before/after manifest
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertRegex(changelog, r"(?m)^## v?1\.0\.2$")
 
@@ -493,11 +493,11 @@ class DnsttOnOpenSsh(unittest.TestCase):
         self.assertEqual(INSTALL.count("PermitRootLogin no"), 1)
         self.assertIn("ignoreip = 127.0.0.1/8 ::1", INSTALL)
         self.assertIn("openssh-server", INSTALL)
-        # PerSourcePenalties keyword exists only on 26.04's OpenSSH 10.2.
-        gated = INSTALL.index('if [[ "$VERSION_ID" == "26.04" ]]; then\n'
-                              '    SSHD_PENALTY_EXEMPT=')
+        # PerSourcePenalties keyword exists only on OpenSSH 9.8+
+        # (Ubuntu 26.04, Debian 13); gated on the daemon version.
+        gated = INSTALL.index("SSHD_MAJOR > 9")
         self.assertIn("PerSourcePenaltyExemptList 127.0.0.1/32,::1/128",
-                      INSTALL[gated:gated + 200])
+                      INSTALL[gated:gated + 300])
         for fake in ("LoginGraceTime", "MaxStartups", "MaxSessions"):
             self.assertNotRegex(INSTALL, rf"(?m)^{fake} ")  # defaults kept
 
@@ -681,6 +681,534 @@ class ConnectLatency(unittest.TestCase):
         # silent-client ceiling, not a delay on matched routes.
         self.assertIn("tcp-request inspect-delay 5s", INSTALL)
         self.assertIn("tcp-request content accept if", INSTALL)
+
+class AnyPayloadBothWays(unittest.TestCase):
+    """Any payload, both ways, automatically: an app that sends the
+    payload and waits gets exactly one 101; an app that pipelines the
+    payload and its SSH banner gets no response at all and raw SSH.
+    A fake Dropbear on loopback proves what each side actually reads,
+    and that exactly one upstream connection (one Dropbear session,
+    so session limit/kick/quota counting is unchanged) is made."""
+
+    SERVER_BANNER = b"SSH-2.0-dropbear\r\n"
+    CLIENT_BANNER = b"SSH-2.0-client\r\n"
+    PAYLOAD = (b"GET /anything HTTP/1.1\r\nHost: example.com\r\n"
+               b"Upgrade: websocket\r\n\r\n")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.pl = load("payload_both_ways_under_test",
+                      "ssh_payload_proxy.py")
+
+    @contextlib.contextmanager
+    def _bridge(self):
+        import threading
+        pl = self.pl
+        upstream_listener = socket.socket()
+        upstream_listener.bind(("127.0.0.1", 0))
+        upstream_listener.listen(5)
+        upstream_listener.settimeout(5)
+        client_listener = socket.socket()
+        client_listener.bind(("127.0.0.1", 0))
+        client_listener.listen(5)
+        received, accepts, ponged = [], [], []
+
+        def fake_dropbear():
+            try:
+                conn, _peer = upstream_listener.accept()
+                accepts.append(conn)
+                conn.settimeout(5)
+                conn.sendall(self.SERVER_BANNER)
+                while True:
+                    data = conn.recv(65536)
+                    if not data:
+                        break
+                    received.append(data)
+                    if b"ping-ssh" in b"".join(received) and not ponged:
+                        ponged.append(True)
+                        conn.sendall(b"pong-ssh\r\n")
+            except OSError:
+                pass
+
+        dropbear = threading.Thread(target=fake_dropbear, daemon=True)
+        dropbear.start()
+        old_upstream = pl.UPSTREAM
+        pl.UPSTREAM = upstream_listener.getsockname()
+        client = socket.create_connection(
+            client_listener.getsockname(), timeout=5)
+        server_side, _peer = client_listener.accept()
+        pl._slots.acquire()
+        handler = threading.Thread(
+            target=pl.handle, args=(server_side, ("127.0.0.1", 12345)),
+            daemon=True)
+        handler.start()
+        try:
+            yield client, received, accepts
+        finally:
+            client.close()
+            handler.join(timeout=5)
+            pl.UPSTREAM = old_upstream
+            for conn in accepts:
+                conn.close()
+            upstream_listener.close()
+            client_listener.close()
+            dropbear.join(timeout=5)
+            self.assertFalse(handler.is_alive())
+
+    def _recv_until(self, sock, marker):
+        data = b""
+        while marker not in data:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        return data
+
+    def _upstream_bytes(self, received, marker):
+        import time
+        deadline = time.monotonic() + 5
+        while marker not in b"".join(received):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        return b"".join(received)
+
+    def test_waiting_app_gets_one_101_with_ws_accept(self):
+        payload = (b"GET / HTTP/1.1\r\nHost: x\r\n"
+                   b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+        with self._bridge() as (client, received, accepts):
+            client.sendall(payload)
+            head = self._recv_until(client, b"\r\n\r\n")
+            self.assertTrue(head.startswith(
+                b"HTTP/1.1 101 Switching Protocols\r\n"), head)
+            # RFC 6455's own example key/accept pair.
+            self.assertIn(b"Sec-WebSocket-Accept: "
+                          b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n", head)
+            self.assertEqual(head.count(b"101 Switching"), 1)
+            client.sendall(self.CLIENT_BANNER + b"ping-ssh\r\n")
+            rest = self._recv_until(client, b"pong-ssh\r\n")
+            self.assertIn(self.SERVER_BANNER, head + rest)
+            self.assertEqual(
+                self._upstream_bytes(received, b"ping-ssh"),
+                self.CLIENT_BANNER + b"ping-ssh\r\n")
+            self.assertEqual(len(accepts), 1)
+
+    def test_waiting_banner_first_app_not_deadlocked_at_101(self):
+        # Clinton's phone: payload, read the 101, then the app waits
+        # for Dropbear's banner before sending its own. The peek must
+        # time out, assume SSH, and let the server banner flow --
+        # not sit silent for ever with the app stuck at the 101.
+        import time
+        with self._bridge() as (client, received, accepts):
+            client.sendall(self.PAYLOAD)
+            head = self._recv_until(client, b"\r\n\r\n")
+            self.assertTrue(head.startswith(
+                b"HTTP/1.1 101 Switching Protocols\r\n"), head)
+            self.assertEqual(head.count(b"101 Switching"), 1)
+            started = time.monotonic()
+            banner = self._recv_until(client, self.SERVER_BANNER)
+            waited = time.monotonic() - started
+            self.assertEqual(banner, self.SERVER_BANNER)
+            # The classify window really elapsed (an OpenVPN packet
+            # inside it would have won), but nowhere near a hang.
+            self.assertGreaterEqual(waited, 0.3)
+            self.assertLess(waited, 3)
+            client.sendall(self.CLIENT_BANNER + b"ping-ssh\r\n")
+            self._recv_until(client, b"pong-ssh\r\n")
+            self.assertEqual(
+                self._upstream_bytes(received, b"ping-ssh"),
+                self.CLIENT_BANNER + b"ping-ssh\r\n")
+            self.assertEqual(len(accepts), 1)
+
+    def test_late_split_block_then_silent_gets_server_banner(self):
+        # Split block after the 101, then the app waits for the
+        # server banner: the block is discarded, banner still flows.
+        with self._bridge() as (client, received, _accepts):
+            client.sendall(self.PAYLOAD)
+            self._recv_until(client, b"\r\n\r\n")
+            client.sendall(b"GET /b HTTP/1.1\r\nHost: y\r\n\r\n")
+            banner = self._recv_until(client, self.SERVER_BANNER)
+            self.assertEqual(banner, self.SERVER_BANNER)
+            client.sendall(self.CLIENT_BANNER + b"ping-ssh\r\n")
+            self._recv_until(client, b"pong-ssh\r\n")
+            self.assertEqual(
+                self._upstream_bytes(received, b"ping-ssh"),
+                self.CLIENT_BANNER + b"ping-ssh\r\n")
+
+    def test_pipelined_app_gets_no_response_at_all(self):
+        binary = b"\x00\x00\x00\x0c\x05\x14ping-ssh"
+        with self._bridge() as (client, received, accepts):
+            client.sendall(self.PAYLOAD + self.CLIENT_BANNER + binary)
+            data = self._recv_until(client, b"pong-ssh\r\n")
+            # Dropbear's banner is the first byte the app reads: no
+            # 101, no HTTP anything, in front of it.
+            self.assertEqual(data, self.SERVER_BANNER + b"pong-ssh\r\n")
+            self.assertEqual(self._upstream_bytes(received, b"ping-ssh"),
+                             self.CLIENT_BANNER + binary)
+            self.assertEqual(len(accepts), 1)
+
+    def test_pipelined_split_packets_and_split_banner(self):
+        with self._bridge() as (client, received, _accepts):
+            client.sendall(self.PAYLOAD)
+            client.sendall(self.CLIENT_BANNER + b"ping-ssh\r\n")
+            data = self._recv_until(client, b"pong-ssh\r\n")
+            self.assertNotIn(b"101", data)
+            self.assertTrue(data.startswith(self.SERVER_BANNER), data)
+            self.assertEqual(self._upstream_bytes(received, b"ping-ssh"),
+                             self.CLIENT_BANNER + b"ping-ssh\r\n")
+        with self._bridge() as (client, received, _accepts):
+            client.sendall(self.PAYLOAD + b"SSH-2.0-cli")
+            client.sendall(b"ent\r\nping-ssh\r\n")
+            data = self._recv_until(client, b"pong-ssh\r\n")
+            self.assertNotIn(b"101", data)
+            self.assertEqual(self._upstream_bytes(received, b"ping-ssh"),
+                             self.CLIENT_BANNER + b"ping-ssh\r\n")
+
+    def test_malformed_payload_waiting_and_pipelined(self):
+        malformed = b"GET / HTTP/1.1\r\nHost: x\r\n"   # no blank line
+        with self._bridge() as (client, received, _accepts):
+            client.sendall(malformed)
+            head = self._recv_until(client, b"\r\n\r\n")
+            self.assertIn(b"101 Switching Protocols", head)
+            client.sendall(self.CLIENT_BANNER + b"ping-ssh\r\n")
+            self._recv_until(client, b"pong-ssh\r\n")
+            self.assertEqual(self._upstream_bytes(received, b"ping-ssh"),
+                             self.CLIENT_BANNER + b"ping-ssh\r\n")
+        with self._bridge() as (client, received, _accepts):
+            # No blank line, banner straight after the header lines,
+            # then the app waits for the server banner. The grace
+            # quiet boundary settles it as pipelined: no 101.
+            client.sendall(malformed + self.CLIENT_BANNER)
+            data = self._recv_until(client, self.SERVER_BANNER)
+            self.assertEqual(data, self.SERVER_BANNER)
+            client.sendall(b"ping-ssh\r\n")
+            self._recv_until(client, b"pong-ssh\r\n")
+            self.assertEqual(self._upstream_bytes(received, b"ping-ssh"),
+                             self.CLIENT_BANNER + b"ping-ssh\r\n")
+
+    def test_banner_string_inside_headers_not_misdetected(self):
+        # In a header value, and as a whole header line before the
+        # blank line: neither is the banner, the app is waiting, and
+        # only the real banner ever reaches Dropbear.
+        for payload in (
+                b"GET / HTTP/1.1\r\nX-Note: SSH-2.0-fake\r\n"
+                b"Host: x\r\n\r\n",
+                b"GET / HTTP/1.1\r\nSSH-2.0-fake\r\nHost: x\r\n\r\n"):
+            with self._bridge() as (client, received, _accepts):
+                client.sendall(payload)
+                head = self._recv_until(client, b"\r\n\r\n")
+                self.assertIn(b"101 Switching Protocols", head)
+                client.sendall(self.CLIENT_BANNER + b"ping-ssh\r\n")
+                self._recv_until(client, b"pong-ssh\r\n")
+                upstream = self._upstream_bytes(received, b"ping-ssh")
+                self.assertEqual(upstream,
+                                 self.CLIENT_BANNER + b"ping-ssh\r\n")
+                self.assertNotIn(b"fake", upstream)
+        # The header-line shape split across packets, continuation
+        # arriving inside the grace.
+        with self._bridge() as (client, received, _accepts):
+            client.sendall(b"GET / HTTP/1.1\r\nSSH-2.0-fake\r\n")
+            client.sendall(b"Host: x\r\n\r\n")
+            head = self._recv_until(client, b"\r\n\r\n")
+            self.assertIn(b"101 Switching Protocols", head)
+            client.sendall(self.CLIENT_BANNER + b"ping-ssh\r\n")
+            self._recv_until(client, b"pong-ssh\r\n")
+            self.assertNotIn(b"fake",
+                             self._upstream_bytes(received, b"ping-ssh"))
+
+    def test_multiple_blocks_both_ways_and_late_split(self):
+        blocks = (b"GET /a HTTP/1.1\r\nSec-WebSocket-Key: aaaa\r\n\r\n"
+                  b"CONNECT x:443 HTTP/1.1\r\n"
+                  b"Sec-WebSocket-Key: bbbb\r\n\r\n")
+        with self._bridge() as (client, received, _accepts):
+            client.sendall(blocks)
+            head = self._recv_until(client, b"\r\n\r\n")
+            self.assertEqual(head.count(b"101 Switching"), 1)
+            self.assertTrue(head.startswith(
+                self.pl.switching_protocols(blocks)), head)
+            client.sendall(self.CLIENT_BANNER + b"ping-ssh\r\n")
+            self._recv_until(client, b"pong-ssh\r\n")
+        with self._bridge() as (client, received, _accepts):
+            client.sendall(blocks + self.CLIENT_BANNER + b"ping-ssh\r\n")
+            data = self._recv_until(client, b"pong-ssh\r\n")
+            self.assertEqual(data, self.SERVER_BANNER + b"pong-ssh\r\n")
+            self.assertEqual(self._upstream_bytes(received, b"ping-ssh"),
+                             self.CLIENT_BANNER + b"ping-ssh\r\n")
+        # A split block that only turns up after the 101 is still
+        # discarded line by line, banner and all.
+        with self._bridge() as (client, received, _accepts):
+            client.sendall(self.PAYLOAD)
+            self._recv_until(client, b"\r\n\r\n")
+            client.sendall(b"GET /b HTTP/1.1\r\nSSH-2.0-fake\r\n"
+                           b"Host: y\r\n\r\n"
+                           + self.CLIENT_BANNER + b"ping-ssh\r\n")
+            self._recv_until(client, b"pong-ssh\r\n")
+            self.assertEqual(self._upstream_bytes(received, b"ping-ssh"),
+                             self.CLIENT_BANNER + b"ping-ssh\r\n")
+
+    def test_raw_banner_no_payload(self):
+        with self._bridge() as (client, received, _accepts):
+            client.sendall(self.CLIENT_BANNER + b"ping-ssh\r\n")
+            data = self._recv_until(client, b"pong-ssh\r\n")
+            self.assertEqual(data, self.SERVER_BANNER + b"pong-ssh\r\n")
+            self.assertEqual(self._upstream_bytes(received, b"ping-ssh"),
+                             self.CLIENT_BANNER + b"ping-ssh\r\n")
+
+    def test_split_at_banner_detection_rules(self):
+        pl = self.pl
+        # After a blank line: pipelined, settled at once.
+        self.assertEqual(pl.split_at_banner(self.PAYLOAD
+                                            + self.CLIENT_BANNER),
+                         (self.PAYLOAD, self.CLIENT_BANNER))
+        # Inside headers, real banner after the blank line.
+        payload = b"GET / HTTP/1.1\r\nSSH-2.0-fake\r\nHost: x\r\n\r\n"
+        self.assertEqual(pl.split_at_banner(payload + self.CLIENT_BANNER),
+                         (payload, self.CLIENT_BANNER))
+        self.assertEqual(pl.split_at_banner(payload), (payload, b""))
+        # Malformed, no blank line: ambiguous until the quiet
+        # boundary, then pipelined; binary following settles at once.
+        malformed = b"GET / HTTP/1.1\r\nHost: x\r\n" + self.CLIENT_BANNER
+        self.assertEqual(pl.split_at_banner(malformed), (malformed, b""))
+        self.assertEqual(pl.split_at_banner(malformed, final=True),
+                         (b"GET / HTTP/1.1\r\nHost: x\r\n",
+                          self.CLIENT_BANNER))
+        binary = malformed + b"\x00\x00\x01\x14\x0e\x14kex"
+        self.assertEqual(pl.split_at_banner(binary)[1],
+                         self.CLIENT_BANNER + b"\x00\x00\x01\x14\x0e\x14kex")
+        # Header continuation after the candidate: not the banner,
+        # even at the quiet boundary.
+        inside = b"GET / HTTP/1.1\r\nSSH-2.0-fake\r\nHost: x\r\n"
+        self.assertEqual(pl.split_at_banner(inside, final=True),
+                         (inside, b""))
+        # No header block to be inside: settled at once.
+        self.assertEqual(pl.split_at_banner(b"HELLO\r\n"
+                                            + self.CLIENT_BANNER),
+                         (b"HELLO\r\n", self.CLIENT_BANNER))
+        # A short partial banner is not trusted yet.
+        partial = self.PAYLOAD + b"SSH-2"
+        self.assertEqual(pl.split_at_banner(partial, final=True),
+                         (partial, b""))
+
+    def test_card_text_says_both_ways(self):
+        for name in ("manage.py", "telegram_bot.py"):
+            text = (ROOT / name).read_text(encoding="utf-8")
+            self.assertIn("101 or no-response", text, name)
+            self.assertIn("OpenVPN", text, name)
+        if (ROOT / "i18n.py").exists():
+            i18n = load("i18n_both_ways_under_test", "i18n.py")
+            for source in (
+                    "YES — any method/path/Host; "
+                    "101 or no-response, both work",
+                    "  Wait for the 101, or start SSH straight away "
+                    "(no response) — both work.",
+                    "🧩 Any payload: <b>YES</b> · SSH + OpenVPN · "
+                    "101 or no-response · paths <code>/ssh-ws</code> "
+                    "<code>/ovpn-ws</code>"):
+                self.assertIn(source, i18n.MESSAGES, source)
+                index = i18n.MESSAGES.index(source)
+                for code, rows in i18n.TRANSLATIONS.items():
+                    self.assertIn("101", rows[index], (code, source))
+
+
+class AnyPayloadOpenVPN(unittest.TestCase):
+    """Generic injector OpenVPN payload mode (HTTP Custom): CONNECT
+    payload, one 101, then RAW OpenVPN -- not WebSocket framing, and
+    never a second HTTP response or Dropbear's banner in the stream
+    (OpenVPN reads those as a packet length and resets). The payload
+    proxy peeks at the first protocol bytes and routes SSH banners
+    to Dropbear, OpenVPN hard-reset packets to OpenVPN TCP."""
+
+    PAYLOAD = (b"CONNECT example.com:443 HTTP/1.1\r\n"
+               b"Host: example.com\r\n\r\n")
+    # 2-byte length 42, hard-reset-client V2 opcode, session id, body
+    PACKET = b"\x00\x2a\x38" + bytes(range(1, 41))
+    SERVER_HELLO = b"\x00\x0e\x40" + b"server-hello!!"
+    SSH_BANNER = b"SSH-2.0-dropbear\r\n"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.pl = load("payload_openvpn_under_test",
+                      "ssh_payload_proxy.py")
+
+    @contextlib.contextmanager
+    def _bridge(self):
+        import threading
+        pl = self.pl
+        listeners = {}
+        for name in ("ssh", "ovpn", "client"):
+            sock = socket.socket()
+            sock.bind(("127.0.0.1", 0))
+            sock.listen(5)
+            sock.settimeout(5)
+            listeners[name] = sock
+        got = {"ssh": [], "ovpn": []}
+        accepts = {"ssh": [], "ovpn": []}
+
+        def fake(name, hello, marker, pong):
+            try:
+                conn, _peer = listeners[name].accept()
+                accepts[name].append(conn)
+                conn.settimeout(5)
+                if hello:
+                    conn.sendall(hello)
+                while True:
+                    data = conn.recv(65536)
+                    if not data:
+                        break
+                    got[name].append(data)
+                    if marker in b"".join(got[name]):
+                        conn.sendall(pong)
+                        marker = b"\x00never-again"
+            except OSError:
+                pass
+
+        threads = [
+            threading.Thread(target=fake, daemon=True, args=(
+                "ssh", self.SSH_BANNER, b"ping-ssh", b"pong-ssh\r\n")),
+            threading.Thread(target=fake, daemon=True, args=(
+                "ovpn", self.SERVER_HELLO, b"ping-ovpn", b"pong-ovpn")),
+        ]
+        for thread in threads:
+            thread.start()
+        old = (pl.UPSTREAM, pl.OPENVPN_UPSTREAM)
+        pl.UPSTREAM = listeners["ssh"].getsockname()
+        pl.OPENVPN_UPSTREAM = listeners["ovpn"].getsockname()
+        client = socket.create_connection(
+            listeners["client"].getsockname(), timeout=5)
+        server_side, _peer = listeners["client"].accept()
+        pl._slots.acquire()
+        handler = threading.Thread(
+            target=pl.handle, args=(server_side, ("127.0.0.1", 12345)),
+            daemon=True)
+        handler.start()
+        try:
+            yield client, got, accepts
+        finally:
+            client.close()
+            handler.join(timeout=5)
+            pl.UPSTREAM, pl.OPENVPN_UPSTREAM = old
+            for conns in accepts.values():
+                for conn in conns:
+                    conn.close()
+            for sock in listeners.values():
+                sock.close()
+            for thread in threads:
+                thread.join(timeout=5)
+            self.assertFalse(handler.is_alive())
+
+    def _recv_until(self, sock, marker):
+        data = b""
+        while marker not in data:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        return data
+
+    def test_waiting_openvpn_gets_one_101_then_raw(self):
+        with self._bridge() as (client, got, accepts):
+            client.sendall(self.PAYLOAD)
+            head = self._recv_until(client, b"\r\n\r\n")
+            self.assertTrue(head.startswith(
+                b"HTTP/1.1 101 Switching Protocols\r\n"), head)
+            self.assertEqual(head.count(b"HTTP/"), 1)
+            self.assertNotIn(b"SSH-", head)
+            client.sendall(self.PACKET + b"ping-ovpn")
+            data = self._recv_until(client, b"pong-ovpn")
+            self.assertEqual(data, self.SERVER_HELLO + b"pong-ovpn")
+            self.assertEqual(b"".join(got["ovpn"]),
+                             self.PACKET + b"ping-ovpn")
+            self.assertEqual(accepts["ssh"], [])
+
+    def test_delayed_openvpn_inside_window_no_banner_leak(self):
+        # Hard-reset arriving a mobile round trip after the 101,
+        # still inside the classify window: OpenVPN wins, Dropbear
+        # is never connected, no banner byte reaches the app.
+        import time
+        with self._bridge() as (client, got, accepts):
+            client.sendall(self.PAYLOAD)
+            head = self._recv_until(client, b"\r\n\r\n")
+            self.assertEqual(head.count(b"HTTP/"), 1)
+            time.sleep(0.2)
+            client.sendall(self.PACKET + b"ping-ovpn")
+            data = self._recv_until(client, b"pong-ovpn")
+            self.assertEqual(data, self.SERVER_HELLO + b"pong-ovpn")
+            self.assertEqual(accepts["ssh"], [])
+
+    def test_partial_openvpn_packet_outlives_window(self):
+        # Length prefix inside the window, rest after it: the client
+        # has declared itself, so the silent-SSH assumption must not
+        # fire and leak Dropbear's banner into the packet.
+        import time
+        with self._bridge() as (client, got, accepts):
+            client.sendall(self.PAYLOAD)
+            self._recv_until(client, b"\r\n\r\n")
+            client.sendall(self.PACKET[:2])
+            time.sleep(0.7)
+            client.sendall(self.PACKET[2:] + b"ping-ovpn")
+            data = self._recv_until(client, b"pong-ovpn")
+            self.assertEqual(data, self.SERVER_HELLO + b"pong-ovpn")
+            self.assertEqual(b"".join(got["ovpn"]),
+                             self.PACKET + b"ping-ovpn")
+            self.assertEqual(accepts["ssh"], [])
+
+    def test_pipelined_openvpn_gets_no_response(self):
+        with self._bridge() as (client, got, accepts):
+            client.sendall(self.PAYLOAD + self.PACKET + b"ping-ovpn")
+            data = self._recv_until(client, b"pong-ovpn")
+            self.assertEqual(data, self.SERVER_HELLO + b"pong-ovpn")
+            self.assertEqual(b"".join(got["ovpn"]),
+                             self.PACKET + b"ping-ovpn")
+            self.assertEqual(accepts["ssh"], [])
+
+    def test_raw_openvpn_and_late_split_block(self):
+        with self._bridge() as (client, got, _accepts):
+            client.sendall(self.PACKET + b"ping-ovpn")
+            data = self._recv_until(client, b"pong-ovpn")
+            self.assertEqual(data, self.SERVER_HELLO + b"pong-ovpn")
+        with self._bridge() as (client, got, accepts):
+            client.sendall(self.PAYLOAD)
+            head = self._recv_until(client, b"\r\n\r\n")
+            self.assertEqual(head.count(b"HTTP/"), 1)
+            client.sendall(b"GET /b HTTP/1.1\r\nHost: y\r\n\r\n"
+                           + self.PACKET + b"ping-ovpn")
+            data = self._recv_until(client, b"pong-ovpn")
+            self.assertEqual(data, self.SERVER_HELLO + b"pong-ovpn")
+            self.assertEqual(b"".join(got["ovpn"]),
+                             self.PACKET + b"ping-ovpn")
+            self.assertEqual(accepts["ssh"], [])
+
+    def test_bad_bytes_still_reach_ssh_by_banner(self):
+        with self._bridge() as (client, got, accepts):
+            client.sendall(self.PAYLOAD)
+            self._recv_until(client, b"\r\n\r\n")
+            client.sendall(b"\x00\x02\x99junk\r\nnot a protocol\r\n"
+                           b"SSH-2.0-client\r\nping-ssh\r\n")
+            data = self._recv_until(client, b"pong-ssh\r\n")
+            self.assertIn(self.SSH_BANNER, data)
+            self.assertEqual(accepts["ovpn"], [])
+
+    def test_openvpn_detection_rules(self):
+        pl = self.pl
+        self.assertEqual(pl.split_opening(self.PAYLOAD + self.PACKET),
+                         (self.PAYLOAD, "openvpn", self.PACKET))
+        self.assertEqual(pl.split_opening(self.PACKET),
+                         (b"", "openvpn", self.PACKET))
+        # Header text is never a packet; waiting payload stays waiting.
+        self.assertEqual(pl.split_opening(self.PAYLOAD),
+                         (self.PAYLOAD, None, b""))
+        # Wrong opcode / implausible length: not OpenVPN.
+        for bad in (b"\x00\x2a\x99" + bytes(40),
+                    b"\x00\x05\x38" + bytes(10),
+                    b"\xff\xff\x38" + bytes(40)):
+            self.assertEqual(pl.split_opening(self.PAYLOAD + bad)[1],
+                             None, bad[:3])
+        # Whichever protocol starts first wins.
+        banner = b"SSH-2.0-client\r\n"
+        self.assertEqual(
+            pl.split_opening(self.PAYLOAD + banner + self.PACKET)[1],
+            "ssh")
+
+
 
 class Udp53FastValidationAndSingleSocket(unittest.TestCase):
     """Fast validation must classify exactly as the readable version it
