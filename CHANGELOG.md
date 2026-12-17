@@ -8,28 +8,25 @@ see the [main changelog](https://github.com/techclin/vps-autoscript/blob/main/CH
 
 ## 1.0.5
 
-*2026-12-17 — Hysteria2 updated, more systems supported*
+*2026-12-17*
 
-- **Hysteria2 v2.14.1.** Fixes leaks after failed logins and when
-  port-hopping connections close.
-- **Ubuntu 20.04 and Debian 10, 11, 12 and 13 now work too**
-  (Ubuntu 22.04, 24.04 and 26.04 as before). Old systems like
-  Ubuntu 20.04 and Debian 10/11 no longer get security updates,
-  so a newer system is safer where you can choose.
-- **New liquid-glass web panel.** Clear glass sidebar and cards,
-  slide-in menu and bottom tab bar on phones. Same pages and options.
-- **SSH payload, both ways.** Any payload works whether your app
-  waits for the 101 response or starts SSH straight away with no
-  response.
-- **Dropbear version menu** (SSH menu): 2019.78 default (more stable in our tests), short menu with Older versions and Newer versions submenus, Latest (system) selectable. 2019.78 is old, has no ed25519 host key and misses later security fixes, with a warning.
-- **Step-by-step installer screens** on a terminal; full log still saved.
-- **Panel colours toned down** (darker navy, less pink); plain http panel address redirects to https.
-- **Web panel loads reliably** even when a phone browser or VPN connection stalls: one slow panel connection no longer blocks the others.
-- **OpenVPN payload works too.** The same any-payload on 443/80 now routes OpenVPN apps to OpenVPN and SSH apps to SSH automatically; /ovpn-ws stays real WebSocket.
-- **Web panel much darker** (near-black navy glass).
-- **Web panel loads on OpenVPN.** The panel sits on the server's own public IP, which OpenVPN clients silently dropped, and some apps/browsers bypass tunnel DNS. Now traffic to the server IP goes direct while everything else stays in the VPN, so the panel loads while connected. Just disconnect and reconnect OpenVPN; downloading the fresh profile also works.
-- **Server access while on OpenVPN.** Some apps block the server domain/IP while connected, so the panel and SSH cannot reach it. The account card now shows the tunnel gateway (TCP profile 10.8.0.1, UDP profile 10.9.0.1): panel https://10.8.0.1:2083 or https://10.9.0.1:2083 (certificate warning is expected, tap Advanced then Proceed), SSH on the same gateway ports 22/109/143.
-- Same ports, links, menus and accounts.
+- **Hysteria2 updated to v2.14.1.**
+- **More systems supported:** Ubuntu 20.04, 22.04, 24.04 and 26.04,
+  and Debian 10, 11, 12 and 13. Ubuntu 20.04 and Debian 10/11 are
+  old and no longer get security updates, so use a newer system
+  where you can.
+- **SSH and OpenVPN any-payload** now work on ports 443 and 80,
+  whether your app waits for the 101 response or connects straight
+  away.
+- **Dropbear 2019.78 is now the default** for stability. SSH menu
+  → Dropbear version lets you switch to older, newer or Latest
+  (system). Older versions are less secure, and the menu warns
+  you first.
+- **Step-by-step installer screens** instead of one long scroll.
+  The full log is still saved on the server.
+- **New dark liquid-glass web panel.** Same pages and options.
+  A panel address typed without https now redirects to https.
+- Accounts, ports, links and menus stay the same.
 
 ## 1.0.4
 
