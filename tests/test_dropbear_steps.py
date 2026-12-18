@@ -192,6 +192,100 @@ class Releases(DropbearBase):
         self.assertIn("could not be set up", out.getvalue())
         self.assertIn("libc6-dev Depends libc6", out.getvalue())
 
+    def test_apply_retries_default_after_fallback(self):
+        # A fallback to Latest is not an explicit choice: the next
+        # install retries 2019.78 (deps may be fixed by then), and
+        # only an explicit switch (which clears fallback_from)
+        # makes Latest stick.
+        pathlib.Path(self.paths["DROPBEAR_STATE_PATH"]).write_text(
+            json.dumps({"choice": "latest",
+                        "fallback_from": "2019.78"}))
+        calls = []
+        def fake_switch(choice, restart=True):
+            calls.append(choice)
+            return choice
+        with mock.patch.object(manage, "dropbear_switch",
+                               side_effect=fake_switch):
+            self.assertEqual(manage.dropbear_apply(), "2019.78")
+        self.assertEqual(calls, ["2019.78"])
+        # Explicit Latest (no fallback_from) is preserved.
+        pathlib.Path(self.paths["DROPBEAR_STATE_PATH"]).write_text(
+            json.dumps({"choice": "latest"}))
+        calls.clear()
+        with mock.patch.object(manage, "dropbear_switch",
+                               side_effect=fake_switch):
+            self.assertEqual(manage.dropbear_apply(), "latest")
+        self.assertEqual(calls, ["latest"])
+
+    def test_build_deps_not_skipped_without_zlib_header(self):
+        # Update box shape: cc+make present, zlib1g-dev absent --
+        # configure died "zlib missing" and the default fell back.
+        real_isfile = os.path.isfile
+        def fake_isfile(path):
+            if path == "/usr/include/zlib.h":
+                return False
+            return real_isfile(path)
+        ok = subprocess.CompletedProcess([], 0, "", "")
+        with mock.patch.object(manage.shutil, "which",
+                               return_value="/usr/bin/cc"), \
+                mock.patch.object(manage.os.path, "isfile",
+                                  side_effect=fake_isfile), \
+                mock.patch.object(
+                    manage, "_ensure_archived_debian_sources",
+                    return_value=False), \
+                mock.patch.object(manage.subprocess, "run",
+                                  return_value=ok) as run, \
+                contextlib.redirect_stdout(io.StringIO()):
+            manage._dropbear_ensure_build_deps()
+        run.assert_called_once()
+        self.assertIn("zlib1g-dev", run.call_args[0][0])
+
+    def test_leftover_listener_identified_by_socket(self):
+        # Only the process holding a LISTEN socket on 109/143 is a
+        # leftover listener; a session child (same comm) is not.
+        proc = self.dir / "proc"
+        (proc / "net").mkdir(parents=True)
+        def tcp_line(port, state, inode):
+            return (f"  0: 00000000:{port:04X} 00000000:0000 "
+                    f"{state} 00000000:00000000 00:00000000 "
+                    f"00000000     0        0 {inode} 1 x\n")
+        (proc / "net" / "tcp").write_text(
+            "  sl  local_address rem_address   st tx_queue "
+            "rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+            + tcp_line(109, "0A", 111)
+            + tcp_line(143, "0A", 222)
+            + tcp_line(22, "0A", 333)
+            + tcp_line(143, "01", 444))
+        for pid, comm, inode in (("100", "dropbear", 111),
+                                 ("101", "dropbear", 444),
+                                 ("102", "sshd", 333)):
+            base = proc / pid
+            (base / "fd").mkdir(parents=True)
+            (base / "comm").write_text(comm + "\n")
+            os.symlink(f"socket:[{inode}]", base / "fd" / "4")
+        self.assertEqual(
+            manage._dropbear_leftover_listeners(str(proc)), [100])
+        killed = []
+        def fake_kill(pid, sig):
+            killed.append((pid, sig))
+            # Listener dies: its socket leaves the table.
+            (proc / "net" / "tcp").write_text(
+                "  sl  local_address rem_address   st\n")
+        with mock.patch.object(manage.os, "kill",
+                               side_effect=fake_kill):
+            self.assertEqual(
+                manage._dropbear_kill_leftover_listeners(str(proc)),
+                [100])
+        self.assertEqual(killed, [(100, manage.signal.SIGTERM)])
+
+    def test_installer_clears_leftover_dropbear(self):
+        self.assertIn("systemctl stop dropbear", INSTALL)
+        self.assertIn("sport = :109 or sport = :143", INSTALL)
+        self.assertIn("systemctl reset-failed dropbear", INSTALL)
+        stop = INSTALL.index("systemctl stop dropbear")
+        enable = INSTALL.index("systemctl enable --now dropbear")
+        self.assertLess(stop, enable)
+
     def test_archived_debian_sources_added_for_provider_mirror(self):
         # Linode Debian 11 shape: provider mirror main+updates,
         # security commented out. All three archive suites are

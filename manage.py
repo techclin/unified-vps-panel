@@ -650,7 +650,11 @@ def _ensure_archived_debian_sources(
 
 
 def _dropbear_ensure_build_deps():
-    if shutil.which("cc") and shutil.which("make"):
+    # cc+make alone are not enough: an update box can have both
+    # (left by other builds) yet no zlib header, and configure then
+    # dies with "zlib missing" and the default silently falls back.
+    if (shutil.which("cc") and shutil.which("make")
+            and os.path.isfile("/usr/include/zlib.h")):
         return
     print(_db_t("Installing build tools (build-essential, zlib and "
                 "libtomcrypt/libtommath headers)"), flush=True)
@@ -879,8 +883,97 @@ def _dropbear_restore(snapshot):
             atomic_write(path, content, 0o644)
 
 
+def _dropbear_leftover_listeners(proc_root="/proc", ports=(109, 143)):
+    """Pids of dropbear processes listening on our ports.
+
+    Identified by the listening socket itself (via /proc/net/tcp{,6}
+    inodes), not by name/parent: session children share the
+    listener's name and command line, and only the listener blocks
+    the unit from binding 109/143."""
+    inodes = set()
+    for name in ("net/tcp", "net/tcp6"):
+        try:
+            with open(os.path.join(proc_root, name),
+                      encoding="utf-8") as fh:
+                lines = fh.read().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            fields = line.split()
+            if len(fields) < 10 or fields[3] != "0A":  # LISTEN
+                continue
+            try:
+                port = int(fields[1].rsplit(":", 1)[1], 16)
+            except (IndexError, ValueError):
+                continue
+            if port in ports:
+                inodes.add(fields[9])
+    pids = []
+    if not inodes:
+        return pids
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return pids
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        base = os.path.join(proc_root, entry)
+        try:
+            with open(os.path.join(base, "comm"),
+                      encoding="utf-8") as fh:
+                if fh.read().strip() != "dropbear":
+                    continue
+            fds = os.listdir(os.path.join(base, "fd"))
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                target = os.readlink(os.path.join(base, "fd", fd))
+            except OSError:
+                continue
+            match = re.fullmatch(r"socket:\[(\d+)\]", target)
+            if match and match.group(1) in inodes:
+                pids.append(int(entry))
+                break
+    return pids
+
+
+def _dropbear_kill_leftover_listeners(proc_root="/proc"):
+    """Kill dropbear listeners the unit does not own.
+
+    A pre-systemd (sysv) Dropbear daemon can outlive updates: the
+    unit then fails to bind 109/143 ("Address already in use"),
+    verification fails and the update never completes, while the
+    old daemon keeps serving. Call only after stopping the unit,
+    so any listener left is by definition not the unit's. Only
+    the listener dies; established sessions are its children and
+    may survive, though the restart that follows can drop them."""
+    killed = []
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        pids = _dropbear_leftover_listeners(proc_root)
+        if not pids:
+            break
+        for pid in pids:
+            with contextlib.suppress(OSError):
+                os.kill(pid, sig)
+                killed.append(pid)
+        for _attempt in range(25):
+            if not _dropbear_leftover_listeners(proc_root):
+                break
+            time.sleep(0.2)
+    return killed
+
+
 def _dropbear_restart_and_verify(expected):
     _dropbear_run(["systemctl", "daemon-reload"], timeout=60)
+    # Stop first, then clear any leftover sysv listener still
+    # holding 109/143, or the unit can never bind them.
+    subprocess.run(["systemctl", "stop", "dropbear"],
+                   capture_output=True, text=True, timeout=60)
+    _dropbear_kill_leftover_listeners()
+    subprocess.run(["systemctl", "reset-failed", "dropbear"],
+                   capture_output=True, text=True, timeout=60)
     _dropbear_run(["systemctl", "restart", "dropbear"], timeout=120)
     banner = ""
     for _attempt in range(20):
@@ -949,6 +1042,13 @@ def dropbear_apply(restart=True):
     fallback_from in the state, and the menu shows the actual
     version running. The install never breaks on Dropbear."""
     choice = dropbear_choice()
+    # A fallback result is not an explicit choice (an explicit
+    # switch clears fallback_from): retry the default on every
+    # install, or one missing build dep permanently demotes the
+    # box to Latest even after the dep is fixed.
+    if (_dropbear_fallback_from() == DROPBEAR_DEFAULT_CHOICE
+            and choice != DROPBEAR_DEFAULT_CHOICE):
+        choice = DROPBEAR_DEFAULT_CHOICE
     chain = _dropbear_fallback_chain(choice)
     last_error = None
     for attempt in chain:

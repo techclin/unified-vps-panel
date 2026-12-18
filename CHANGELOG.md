@@ -6,6 +6,17 @@ with a web panel. Newest first.
 Every change in VPS-AUTOSCRIPT is included here. For the full list,
 see the [main changelog](https://github.com/techclin/vps-autoscript/blob/main/CHANGELOG.md).
 
+## 1.0.8
+
+*2026-12-18*
+
+- **Updating from old versions fixed.** The Dropbear service handover
+  no longer gets blocked by a leftover old Dropbear process, so
+  updates complete and the version marker moves.
+- **Dropbear build dependencies checked properly** (including zlib),
+  and after a fallback the default 2019.78 is retried on the next
+  install instead of being permanently demoted.
+
 ## 1.0.7
 
 *2026-12-18*
