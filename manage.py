@@ -549,12 +549,122 @@ def _dropbear_run(cmd, timeout=900):
     return result
 
 
+ARCHIVE_SOURCES_NAME = "vps-autoscript-archive.list"
+_ARCHIVED_DEBIAN = {"10": ("buster", "buster/updates"),
+                    "11": ("bullseye", "bullseye-security")}
+
+
+def _ensure_archived_debian_sources(
+        os_release_path="/etc/os-release",
+        sources_list="/etc/apt/sources.list",
+        sources_dir="/etc/apt/sources.list.d"):
+    """Debian 10/11 only: make the archive suites actually usable.
+
+    A provider mirror is the trap (Linode ships mirrors.linode.com
+    bullseye + bullseye-updates with the security suite commented
+    out): rewriting *.debian.org hosts never touches it, the security
+    suite is missing entirely, and libc6-dev then lags the installed
+    libc6 (2.31-13+deb11u11 vs u14), so build-essential is
+    uninstallable and the Dropbear 2019.78 default build falls back
+    to the distro version. Add any archive suite still missing --
+    main, updates and security -- in our own sources file, whatever
+    mirror the provider shipped. Said out loud, any previous file
+    backed up, provider sources kept. Returns True when our file
+    was created or changed (apt lists then need a refresh)."""
+    values = {}
+    for line in (_dropbear_read(os_release_path) or "").splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            values[key.strip()] = value.strip().strip('"')
+    if values.get("ID") != "debian":
+        return False
+    archived = _ARCHIVED_DEBIAN.get(values.get("VERSION_ID", ""))
+    if not archived:
+        return False
+    codename, security_suite = archived
+    wanted = [
+        (codename,
+         "deb [check-valid-until=no] http://archive.debian.org/debian "
+         f"{codename} main contrib non-free"),
+        (codename + "-updates",
+         "deb [check-valid-until=no] http://archive.debian.org/debian "
+         f"{codename}-updates main contrib non-free"),
+        (security_suite,
+         "deb [check-valid-until=no] "
+         "http://archive.debian.org/debian-security "
+         f"{security_suite} main contrib non-free"),
+    ]
+    archive_list = os.path.join(sources_dir, ARCHIVE_SOURCES_NAME)
+    existing = [sources_list]
+    try:
+        existing += [os.path.join(sources_dir, name)
+                     for name in sorted(os.listdir(sources_dir))
+                     if name.endswith((".list", ".sources"))]
+    except OSError:
+        pass
+    present = set()
+    for path in existing:
+        if os.path.abspath(path) == os.path.abspath(archive_list):
+            continue
+        # Whole-file check: deb822 (.sources) puts URIs and Suites on
+        # separate lines. Commented lines never count -- a commented
+        # security suite is exactly the Linode trap.
+        text = "\n".join(
+            line for line in (_dropbear_read(path) or "").splitlines()
+            if not line.strip().startswith("#"))
+        if "archive.debian.org" not in text:
+            continue
+        words = set(text.replace(":", " ").split())
+        present.update(suite for suite, _line in wanted
+                       if suite in words)
+    missing = [line for suite, line in wanted if suite not in present]
+    if not missing:
+        return False
+    # Header wording matches install.sh byte for byte, so a file
+    # the installer wrote is a no-op here, not a rewrite.
+    content = ("# Added by vps-autoscript: Debian "
+               f"{values.get('VERSION_ID')} is archived, and the\n"
+               "# provider sources were missing archive.debian.org "
+               "suites (without the\n"
+               "# security suite, libc6-dev lags the installed libc6 "
+               "and build tools\n"
+               "# cannot install). Provider sources are kept; delete "
+               "this file to undo.\n"
+               + "\n".join(missing) + "\n")
+    if _dropbear_read(archive_list) == content:
+        return False
+    try:
+        os.makedirs(sources_dir, exist_ok=True)
+        if os.path.isfile(archive_list):
+            backup = archive_list + ".vps-autoscript.bak"
+            if not os.path.exists(backup):
+                shutil.copyfile(archive_list, backup)
+        atomic_write(archive_list, content, 0o644)
+    except OSError as exc:
+        die(f"could not write {archive_list}: {exc}")
+    print(f"Debian {values.get('VERSION_ID')} is archived: added "
+          f"missing archive.debian.org suites in {archive_list} "
+          "(provider mirror kept; any previous file kept as "
+          f"{archive_list}.vps-autoscript.bak)", flush=True)
+    return True
+
+
 def _dropbear_ensure_build_deps():
     if shutil.which("cc") and shutil.which("make"):
         return
     print(_db_t("Installing build tools (build-essential, zlib and "
                 "libtomcrypt/libtommath headers)"), flush=True)
     env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+    if _ensure_archived_debian_sources():
+        # New archive suites: refresh the lists before installing,
+        # or apt still resolves against the provider mirror alone.
+        refreshed = subprocess.run(
+            ["apt-get", "update"], capture_output=True, text=True,
+            timeout=900, env=env)
+        if refreshed.returncode != 0:
+            die("apt-get update failed after adding the "
+                "archive.debian.org suites: "
+                + (refreshed.stderr or refreshed.stdout or "")[-500:])
     packages = ["build-essential", "zlib1g-dev", "libtomcrypt-dev",
                 "libtommath-dev", "bzip2"]
     result = subprocess.run(
@@ -846,9 +956,12 @@ def dropbear_apply(restart=True):
             running = dropbear_switch(attempt, restart=restart)
         except ManageError as exc:
             last_error = exc
+            # The exception detail is the diagnosis (apt's libc6-dev
+            # lag, a download hash, a banner that never came): log
+            # it, never swallow it behind "could not be set up".
             print(_warn(_db_t(
                 "Dropbear {p0} could not be set up; trying the "
-                "next version", p0=attempt)), flush=True)
+                "next version", p0=attempt) + f": {exc}"), flush=True)
             continue
         if attempt != choice:
             print(_warn(_db_t(

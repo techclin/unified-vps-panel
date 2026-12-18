@@ -28,11 +28,11 @@ class HysteriaPin(unittest.TestCase):
     def test_version_and_changelog(self):
         self.assertEqual(
             re.findall(r'(?m)^SCRIPT_VERSION="([^"]+)"$', INSTALL),
-            ["1.0.5"])
+            ["1.0.6"])
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertRegex(changelog, r"(?m)^## v?1\.0\.5$")
         self.assertIn("2026-12-17", changelog)
-        self.assertIn("Hysteria2 v2.14.1", changelog)
+        self.assertIn("Hysteria2 updated to v2.14.1", changelog)
 
 
 if __name__ == "__main__":

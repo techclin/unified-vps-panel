@@ -63,7 +63,7 @@ REPO_RAW="${VPS_AUTOSCRIPT_RAW:-https://raw.githubusercontent.com/techclin/unifi
 # manage.py reads these two lines back out of a downloaded installer
 # before offering it, so keep them exactly this shape, once each.
 SCRIPT_EDITION="unified-vps-panel"
-SCRIPT_VERSION="1.0.5"
+SCRIPT_VERSION="1.0.6"
 # Display names only, mirrored from manage.py because this header runs
 # before any component is fetched. SCRIPT_EDITION and every state,
 # service, file, unit and environment name are unchanged.
@@ -73,7 +73,7 @@ DISPLAY_NAME="UNIFIED VPS"
 # commit whenever manage.py, ssh_ws_proxy.py, ssh_payload_proxy.py,
 # telegram_bot.py, udp53_mux.py, web_panel.py, socks5_proxy.py or
 # openvpn_dns.py changes.
-MANAGE_SHA256="052c4d439f718ef017c0778f92d726f7ac2ee93ea260dd310d59c730a5240f7e"
+MANAGE_SHA256="253b370a3b33715bed5bcac15d4dd43b53585bc1c71941113696178091c2495b"
 WS_SHA256="6cc655106eb292e8b0da00cbe2f38b770f16bd80c10bc675a6562db5a3d0714a"
 TELEGRAM_SHA256="1316e96e9083a0b9d62a91b4e2babc8c945b421f570faf776d4b6d27d16e5bc3"
 UDP53_SHA256="978c4dcd8d35fd330e22f2773d924d8dc250123b014fd6ba1c56492ac32547b7"
@@ -307,12 +307,21 @@ log "Domain: $DOMAIN"
 # below is written; see the Match note there.
 export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=l
-# Debian 10 and 11 are archived: their suites left deb.debian.org
-# (11's security pool 404s there now), so a stock image's sources
-# cannot install current packages. Point Debian hosts at
-# archive.debian.org, once, with the original kept beside each file
-# -- said out loud, never a silent rewrite. Newer releases still
-# live on the normal mirrors and are not touched.
+# Debian 10 and 11 are archived: their suites left deb.debian.org,
+# so a stock image's sources cannot install current packages. Point
+# Debian hosts at archive.debian.org, once, with the original kept
+# beside each file -- said out loud, never a silent rewrite. That
+# alone is not enough: a provider mirror is the trap (Linode ships
+# mirrors.linode.com bullseye + bullseye-updates with the security
+# suite commented out), rewriting *.debian.org hosts never touches
+# it, and libc6-dev then lags the installed libc6
+# (2.31-13+deb11u11 vs u14), so build-essential is uninstallable and
+# the Dropbear 2019.78 default build falls back to the distro
+# version. So also add any archive suite still missing -- main,
+# updates and security -- in our own sources file, whatever mirror
+# the provider shipped; provider sources are kept and any previous
+# file of ours is backed up. Newer releases still live on the
+# normal mirrors and are not touched.
 if [[ "$OS_ID:$OS_VERSION" == "debian:10" || "$OS_ID:$OS_VERSION" == "debian:11" ]]; then
     for src in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
         [[ -f "$src" ]] || continue
@@ -322,6 +331,62 @@ if [[ "$OS_ID:$OS_VERSION" == "debian:10" || "$OS_ID:$OS_VERSION" == "debian:11"
             warn "$PRETTY_NAME is archived: $src now points at archive.debian.org (original kept as $src.vps-autoscript.bak)"
         fi
     done
+    case "$OS_VERSION" in
+        10) ARCHIVE_CODENAME="buster"
+            ARCHIVE_SECURITY_SUITE="buster/updates" ;;
+        11) ARCHIVE_CODENAME="bullseye"
+            ARCHIVE_SECURITY_SUITE="bullseye-security" ;;
+    esac
+    ARCHIVE_LIST="/etc/apt/sources.list.d/vps-autoscript-archive.list"
+    ARCHIVE_SUITES=("$ARCHIVE_CODENAME" "$ARCHIVE_CODENAME-updates"
+                    "$ARCHIVE_SECURITY_SUITE")
+    ARCHIVE_LINES=(
+        "deb [check-valid-until=no] http://archive.debian.org/debian $ARCHIVE_CODENAME main contrib non-free"
+        "deb [check-valid-until=no] http://archive.debian.org/debian $ARCHIVE_CODENAME-updates main contrib non-free"
+        "deb [check-valid-until=no] http://archive.debian.org/debian-security $ARCHIVE_SECURITY_SUITE main contrib non-free"
+    )
+    ARCHIVE_MISSING=()
+    for i in 0 1 2; do
+        suite="${ARCHIVE_SUITES[$i]}"
+        found=0
+        for src in /etc/apt/sources.list \
+                /etc/apt/sources.list.d/*.list \
+                /etc/apt/sources.list.d/*.sources; do
+            [[ -f "$src" && "$src" != "$ARCHIVE_LIST" ]] || continue
+            # Whole-file check (deb822 puts URIs and Suites on
+            # separate lines); commented lines never count -- a
+            # commented security suite is exactly the Linode trap.
+            if awk -v suite="$suite" '
+                    !/^[[:space:]]*#/ {
+                        if ($0 ~ /archive\.debian\.org/) host = 1
+                        for (j = 1; j <= NF; j++) {
+                            word = $j; sub(/:$/, "", word)
+                            if (word == suite) found = 1
+                        }
+                    }
+                    END { exit !(host && found) }' "$src"; then
+                found=1
+                break
+            fi
+        done
+        [[ $found -eq 1 ]] || ARCHIVE_MISSING+=("${ARCHIVE_LINES[$i]}")
+    done
+    if [[ ${#ARCHIVE_MISSING[@]} -gt 0 ]]; then
+        ARCHIVE_CONTENT="# Added by vps-autoscript: Debian $OS_VERSION is archived, and the
+# provider sources were missing archive.debian.org suites (without the
+# security suite, libc6-dev lags the installed libc6 and build tools
+# cannot install). Provider sources are kept; delete this file to undo.
+$(printf '%s\n' "${ARCHIVE_MISSING[@]}")"
+        if [[ ! -f "$ARCHIVE_LIST" ]] \
+                || [[ "$(cat "$ARCHIVE_LIST")" != "$ARCHIVE_CONTENT" ]]; then
+            if [[ -f "$ARCHIVE_LIST" \
+                    && ! -e "$ARCHIVE_LIST.vps-autoscript.bak" ]]; then
+                cp "$ARCHIVE_LIST" "$ARCHIVE_LIST.vps-autoscript.bak"
+            fi
+            printf '%s\n' "$ARCHIVE_CONTENT" > "$ARCHIVE_LIST"
+            warn "$PRETTY_NAME is archived: added missing archive.debian.org suites in $ARCHIVE_LIST (provider mirror kept; any previous file kept as $ARCHIVE_LIST.vps-autoscript.bak)"
+        fi
+    fi
 fi
 step "Installing distro packages"
 apt-get -o DPkg::Lock::Timeout=600 update -y

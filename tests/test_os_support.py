@@ -66,6 +66,40 @@ class InstallerMatrix(unittest.TestCase):
         self.assertIn("archive.debian.org", INSTALL)
         self.assertIn(".vps-autoscript.bak", INSTALL)
 
+    def test_archived_debian_missing_suites_added(self):
+        # Full-matrix Debian 11 bug: Linode's provider mirror
+        # (mirrors.linode.com bullseye + bullseye-updates, security
+        # commented out) is untouched by the *.debian.org rewrite,
+        # so libc6-dev lagged the installed libc6 and the Dropbear
+        # 2019.78 default build fell back to the distro version.
+        # The installer must add every missing archive suite --
+        # main, updates and security -- in its own sources file.
+        self.assertIn("vps-autoscript-archive.list", INSTALL)
+        self.assertIn('ARCHIVE_CODENAME="buster"', INSTALL)
+        self.assertIn('ARCHIVE_SECURITY_SUITE="buster/updates"',
+                      INSTALL)
+        self.assertIn('ARCHIVE_CODENAME="bullseye"', INSTALL)
+        self.assertIn('ARCHIVE_SECURITY_SUITE="bullseye-security"',
+                      INSTALL)
+        self.assertIn(
+            "deb [check-valid-until=no] "
+            "http://archive.debian.org/debian $ARCHIVE_CODENAME "
+            "main contrib non-free", INSTALL)
+        self.assertIn(
+            "http://archive.debian.org/debian "
+            "$ARCHIVE_CODENAME-updates main contrib non-free",
+            INSTALL)
+        self.assertIn(
+            "http://archive.debian.org/debian-security "
+            "$ARCHIVE_SECURITY_SUITE main contrib non-free", INSTALL)
+        # manage.py carries the same fix for menu-initiated builds
+        # on installs that predate it.
+        source = (ROOT / "manage.py").read_text(encoding="utf-8")
+        self.assertIn("_ensure_archived_debian_sources", source)
+        self.assertIn('"11": ("bullseye", "bullseye-security")',
+                      source)
+        self.assertIn('"10": ("buster", "buster/updates")', source)
+
     def test_package_selection(self):
         self.assertIn('DNS_PKG="bind9-dnsutils"', INSTALL)
         self.assertIn('== "debian:10" ]] && DNS_PKG="dnsutils"', INSTALL)

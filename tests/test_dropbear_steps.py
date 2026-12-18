@@ -173,6 +173,95 @@ class Releases(DropbearBase):
                 manage.dropbear_apply()
         self.assertEqual(calls, ["2022.83", "2024.85", "latest"])
 
+    def test_apply_logs_the_failure_detail(self):
+        # The Debian 11 fallback was undiagnosable from the install
+        # log because dropbear_apply swallowed the exception text.
+        def fake_switch(choice, restart=True):
+            if choice == "2019.78":
+                raise manage.ManageError(
+                    "could not install the build tools Dropbear "
+                    "needs: libc6-dev Depends libc6 "
+                    "(= 2.31-13+deb11u11) but 2.31-13+deb11u14 "
+                    "is to be installed")
+            return choice
+        out = io.StringIO()
+        with mock.patch.object(manage, "dropbear_switch",
+                               side_effect=fake_switch), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(manage.dropbear_apply(), "2020.81")
+        self.assertIn("could not be set up", out.getvalue())
+        self.assertIn("libc6-dev Depends libc6", out.getvalue())
+
+    def test_archived_debian_sources_added_for_provider_mirror(self):
+        # Linode Debian 11 shape: provider mirror main+updates,
+        # security commented out. All three archive suites are
+        # missing and must be added; a rerun changes nothing.
+        root = pathlib.Path(tempfile.mkdtemp(prefix="apt-case-"))
+        os_release = root / "os-release"
+        os_release.write_text('ID=debian\nVERSION_ID="11"\n')
+        sources_list = root / "sources.list"
+        sources_list.write_text(
+            "deb http://mirrors.linode.com/debian bullseye main\n"
+            "#deb [check-valid-until=no] "
+            "http://mirrors.linode.com/debian-security "
+            "bullseye-security main\n"
+            "deb http://mirrors.linode.com/debian "
+            "bullseye-updates main\n")
+        sources_dir = root / "sources.list.d"
+        sources_dir.mkdir()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            changed = manage._ensure_archived_debian_sources(
+                str(os_release), str(sources_list), str(sources_dir))
+        self.assertTrue(changed)
+        self.assertIn("archive.debian.org", out.getvalue())
+        archive_list = sources_dir / "vps-autoscript-archive.list"
+        text = archive_list.read_text()
+        self.assertIn("archive.debian.org/debian bullseye main",
+                      text)
+        self.assertIn("archive.debian.org/debian bullseye-updates",
+                      text)
+        self.assertIn(
+            "archive.debian.org/debian-security bullseye-security",
+            text)
+        self.assertIn("[check-valid-until=no]", text)
+        # Provider sources untouched, rerun is a no-op.
+        self.assertIn("mirrors.linode.com",
+                      sources_list.read_text())
+        self.assertFalse(manage._ensure_archived_debian_sources(
+            str(os_release), str(sources_list), str(sources_dir)))
+        self.assertEqual(archive_list.read_text(), text)
+
+    def test_archived_debian_sources_only_missing_and_backup(self):
+        root = pathlib.Path(tempfile.mkdtemp(prefix="apt-case-"))
+        os_release = root / "os-release"
+        os_release.write_text('ID=debian\nVERSION_ID="10"\n')
+        sources_list = root / "sources.list"
+        sources_list.write_text(
+            "deb http://archive.debian.org/debian buster main\n"
+            "deb http://archive.debian.org/debian buster-updates "
+            "main\n")
+        sources_dir = root / "sources.list.d"
+        sources_dir.mkdir()
+        archive_list = sources_dir / "vps-autoscript-archive.list"
+        archive_list.write_text("# operator file\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(manage._ensure_archived_debian_sources(
+                str(os_release), str(sources_list), str(sources_dir)))
+        text = archive_list.read_text()
+        self.assertIn("debian-security buster/updates", text)
+        self.assertNotIn("debian buster main", text)
+        backup = pathlib.Path(str(archive_list)
+                              + ".vps-autoscript.bak")
+        self.assertEqual(backup.read_text(), "# operator file\n")
+        # Newer Debian and Ubuntu are never touched.
+        os_release.write_text('ID=debian\nVERSION_ID="12"\n')
+        self.assertFalse(manage._ensure_archived_debian_sources(
+            str(os_release), str(sources_list), str(sources_dir)))
+        os_release.write_text('ID=ubuntu\nVERSION_ID="20.04"\n')
+        self.assertFalse(manage._ensure_archived_debian_sources(
+            str(os_release), str(sources_list), str(sources_dir)))
+
     def test_switch_latest_removes_dropins(self):
         for key in ("DROPBEAR_DROPIN", "DROPBEAR_LEGACY_DROPIN"):
             pathlib.Path(self.paths[key]).write_text("x")
