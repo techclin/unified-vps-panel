@@ -39,6 +39,15 @@ No script password, no licence check, all the code is in this repo.
 
 Same server, same accounts, whichever you open: web, `menu`, or Telegram.
 
+## Screenshots
+
+Web panel login and dashboard, terminal menu, and Telegram panel
+(domain and IP blurred):
+
+| Web login | Web dashboard | Terminal menu | Telegram panel |
+|---|---|---|---|
+| ![Web panel login](docs/images/web-login.svg) | ![Web panel dashboard](docs/images/web-dashboard.svg) | ![Terminal menu](docs/images/terminal-menu.svg) | ![Telegram panel](docs/images/telegram-panel.svg) |
+
 ## Install
 
 You need a fresh VPS with **Ubuntu 20.04, 22.04, 24.04 or 26.04, or Debian 10, 11, 12 or 13 (x86_64)**, root
