@@ -3840,20 +3840,33 @@ def xray_ip_violation_ips(events, limit):
 
 
 _DROPBEAR_LOG_CACHE = {}
+_DROPBEAR_PID_CACHE = {}
 
 
-def _dropbear_session_users(log_path=None):
-    """{pid: username} from Dropbear auth log lines.
+def _parse_dropbear_users(text, users=None):
+    """Fold Dropbear auth/exit lines into {pid: username}.
 
-    Dropbear forwarding children stay root, so process ownership cannot
-    identify the account. Its log can: a successful auth line names the
-    user for that child pid, and an exit line clears it. Only a bounded
-    tail is read, falling back to the journal when there is no auth log.
+    Two shapes: syslog (``dropbear[123]: Password auth succeeded...``)
+    and the journal when Dropbear runs with -E, as every systemd unit
+    here does (``[123] Dec 18 ... Password auth succeeded...``).
     """
-    log_path = AUTH_LOG if log_path is None else log_path
-    # watch-sessions calls this every second; re-reading and re-regexing
-    # up to 2 MB each tick is a CPU burst on a 1-vCPU box during a
-    # speedtest. Unchanged log, unchanged answer.
+    users = {} if users is None else users
+    for line in (text or "").splitlines():
+        m = re.search(
+            r"(?:dropbear\[(\d+)\]|^\[(\d+)\]).*"
+            r"auth succeeded for '([^']+)'", line)
+        if m:
+            users[int(m.group(1) or m.group(2))] = m.group(3)
+            continue
+        m = re.search(r"(?:dropbear\[(\d+)\]|^\[(\d+)\]).*\bExit\b",
+                      line)
+        if m:
+            users.pop(int(m.group(1) or m.group(2)), None)
+    return users
+
+
+def _dropbear_auth_log_users(log_path):
+    """{pid: username} from a bounded auth-log tail, stat-cached."""
     try:
         st = os.stat(log_path)
         key = (log_path, st.st_ino, st.st_size, st.st_mtime_ns)
@@ -3861,33 +3874,80 @@ def _dropbear_session_users(log_path=None):
         key = None
     if key is not None and _DROPBEAR_LOG_CACHE.get("key") == key:
         return dict(_DROPBEAR_LOG_CACHE["users"])
-    text = ""
     try:
         with open(log_path, "rb") as fh:
             fh.seek(0, os.SEEK_END)
             fh.seek(max(0, fh.tell() - 2000000))
             text = fh.read().decode("utf-8", "replace")
     except OSError:
-        if not TEST_MODE:
-            try:
-                text = subprocess.run(
-                    ["journalctl", "-u", "dropbear", "-n", "5000",
-                     "--no-pager"],
-                    capture_output=True, text=True, timeout=5).stdout
-            except (OSError, subprocess.SubprocessError):
-                text = ""
-    users = {}
-    for line in text.splitlines():
-        m = re.search(r"dropbear\[(\d+)\]:.*auth succeeded for '([^']+)'", line)
-        if m:
-            users[int(m.group(1))] = m.group(2)
-            continue
-        m = re.search(r"dropbear\[(\d+)\]: Exit", line)
-        if m:
-            users.pop(int(m.group(1)), None)
+        return {}
+    users = _parse_dropbear_users(text)
     if key is not None:
         _DROPBEAR_LOG_CACHE.clear()
         _DROPBEAR_LOG_CACHE.update(key=key, users=dict(users))
+    return users
+
+
+def _dropbear_session_users(log_path=None, live=None):
+    """{pid: username} for Dropbear session children.
+
+    Dropbear forwarding children stay root, so process ownership cannot
+    identify the account. Its log can: a successful auth line names the
+    user for that child pid, and an exit line clears it. The systemd
+    units run Dropbear with -E, so those lines land in the journal,
+    not auth.log (which only has them where rsyslog forwards the
+    journal, and may stop at any time). Ask the journal about the
+    exact live child pids first -- fast, and no tail window can miss a
+    long-lived session -- then fall back to the auth log for anything
+    the journal does not know. ``live`` maps pid -> process start
+    ticks; identified pids are cached against that pair so the
+    1-second watcher does not re-query the journal every tick, and a
+    reused pid can never inherit the previous owner's name.
+    """
+    explicit = log_path is not None
+    log_path = AUTH_LOG if log_path is None else log_path
+    live = dict(live or {})
+    users = {}
+    unknown = {}
+    for pid, start in live.items():
+        cached = _DROPBEAR_PID_CACHE.get((pid, start))
+        if cached:
+            users[pid] = cached
+        else:
+            unknown[pid] = start
+    # Prune identifications for processes that are gone.
+    for key in list(_DROPBEAR_PID_CACHE):
+        if live.get(key[0]) != key[1]:
+            del _DROPBEAR_PID_CACHE[key]
+    if unknown and not TEST_MODE and not explicit:
+        try:
+            text = subprocess.run(
+                ["journalctl", "--no-pager", "-o", "cat"]
+                + [f"_PID={pid}" for pid in sorted(unknown)],
+                capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            text = ""
+        found = _parse_dropbear_users(text)
+        for pid in list(unknown):
+            if pid in found:
+                users[pid] = found[pid]
+                _DROPBEAR_PID_CACHE[(pid, unknown.pop(pid))] = found[pid]
+    if unknown or not live:
+        from_log = _dropbear_auth_log_users(log_path)
+        for pid, name in from_log.items():
+            if not live or pid in unknown:
+                users.setdefault(pid, name)
+        if not live and not TEST_MODE and not explicit:
+            # No live set to ask about: recent journal lines too, so a
+            # bare call still sees -E Dropbear sessions.
+            try:
+                text = subprocess.run(
+                    ["journalctl", "-u", "dropbear", "-n", "5000",
+                     "--no-pager", "-o", "cat"],
+                    capture_output=True, text=True, timeout=5).stdout
+            except (OSError, subprocess.SubprocessError):
+                text = ""
+            _parse_dropbear_users(text, users)
     return users
 
 
@@ -3900,11 +3960,11 @@ def ssh_sessions(proc_root="/proc"):
     once auth completes, so it is never a session; 12 chars, so the
     kernel's 15-char comm limit does not truncate it). Dropbear
     forwarding children stay root, so they are
-    matched to accounts through Dropbear's auth log instead; the listener
+    matched to accounts through Dropbear's journal/auth log; the listener
     never authenticates, so it is never counted.
     """
     sessions = {}
-    dropbear_users = None
+    pending_dropbear = []
     try:
         pids = [p for p in os.listdir(proc_root) if p.isdigit()]
     except OSError:
@@ -3925,7 +3985,9 @@ def ssh_sessions(proc_root="/proc"):
                 # Field 22 is the start time; comm in field 2 may contain
                 # spaces, so count from the closing parenthesis.
                 stat = fh.read()
-                start = int(stat[stat.rindex(")") + 2:].split()[19])
+                fields = stat[stat.rindex(")") + 2:].split()
+                start = int(fields[19])
+                ppid = int(fields[1])
         except (OSError, ValueError, IndexError):
             continue
         if uid is not None and uid >= 1000:
@@ -3933,15 +3995,24 @@ def ssh_sessions(proc_root="/proc"):
                 name = pwd.getpwuid(uid).pw_name
             except KeyError:
                 continue
-        elif comm == "dropbear":
-            if dropbear_users is None:
-                dropbear_users = _dropbear_session_users()
-            name = dropbear_users.get(int(pid))
-            if not name:
-                continue
+        elif comm == "dropbear" and ppid != 1:
+            # ppid 1 is the listener: it never authenticates, and
+            # asking the journal about it every watcher tick is waste.
+            pending_dropbear.append((int(pid), start))
+            continue
         else:
             continue  # root monitors and system users are never sessions
         sessions.setdefault(name, []).append((int(pid), start, comm))
+    if pending_dropbear:
+        # The listener never authenticates, so it never resolves to a
+        # user and is never counted; authenticated children do.
+        dropbear_users = _dropbear_session_users(
+            live=dict(pending_dropbear))
+        for pid, start in pending_dropbear:
+            name = dropbear_users.get(pid)
+            if name:
+                sessions.setdefault(name, []).append(
+                    (pid, start, "dropbear"))
     return sessions
 
 

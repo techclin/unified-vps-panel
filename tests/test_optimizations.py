@@ -410,11 +410,11 @@ class InstallerLines(unittest.TestCase):
     def test_version_and_manifest(self):
         self.assertEqual(
             re.findall(r'(?m)^SCRIPT_VERSION="([^"]+)"$', INSTALL),
-            ["1.0.6"])
+            ["1.0.7"])
         manifest = json.loads((ROOT / "versions.json").read_text())
         self.assertIn([v["version"] for v in manifest["versions"]],
-                      (["1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4", "1.0.5"],
-                       ["1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4", "1.0.5", "1.0.6"]))  # before/after manifest
+                      (["1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4", "1.0.5", "1.0.6"],
+                       ["1.0.0", "1.0.1", "1.0.2", "1.0.3", "1.0.4", "1.0.5", "1.0.6", "1.0.7"]))  # before/after manifest
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertRegex(changelog, r"(?m)^## v?1\.0\.2$")
 
@@ -527,6 +527,57 @@ class DnsttOnOpenSsh(unittest.TestCase):
         counters = manage.parse_ssh_socket_counters(
             text, {"tunneluser": [(11, 5011, "sshd-session")]})
         self.assertEqual(list(counters.values()), [("tunneluser", 1500)])
+
+    def test_dropbear_journal_sessions_are_identified(self):
+        # Regression (2026-12-18): the systemd units run Dropbear with
+        # -E, so auth lines land in the journal as "[pid] ...", never
+        # in auth.log. Online/quota/kick read only auth.log, so a live
+        # Dropbear user was invisible everywhere.
+        journal = (
+            "[12345] Dec 18 13:58:08 Child connection from "
+            "127.0.0.1:42454\n"
+            "[12345] Dec 18 13:58:08 Password auth succeeded for "
+            "'alice' from 127.0.0.1:42454\n"
+            "[12346] Dec 18 14:18:34 Password auth succeeded for "
+            "'dns' from 127.0.0.1:49658\n"
+            "[12344] Dec 18 13:58:06 Exit (alice): Exited normally\n")
+        self.assertEqual(manage._parse_dropbear_users(journal),
+                         {12345: "alice", 12346: "dns"})
+        syslog = ("Dec 17 10:41:45 localhost dropbear[184093]: "
+                  "Password auth succeeded for 'alice' from "
+                  "127.0.0.1:37382\n"
+                  "Dec 17 10:42:00 localhost dropbear[184093]: "
+                  "Exit (alice): Exited normally\n")
+        self.assertEqual(manage._parse_dropbear_users(syslog), {})
+        # Live lookup asks the journal about the exact child pids and
+        # caches against (pid, start ticks).
+        manage._DROPBEAR_PID_CACHE.clear()
+        calls = []
+
+        def fake_run(argv, **_kw):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, stdout=journal)
+
+        with mock.patch.object(manage, "TEST_MODE", False), \
+                mock.patch.object(manage.subprocess, "run", fake_run):
+            users = manage._dropbear_session_users(
+                live={12345: 111, 12347: 222})
+            self.assertEqual(users, {12345: "alice"})
+            self.assertIn("_PID=12345", calls[0])
+            # Second tick: cached, no new journal query for alice; the
+            # listener (12347) stays unidentified, never counted.
+            calls.clear()
+            users = manage._dropbear_session_users(
+                live={12345: 111, 12347: 222})
+            self.assertEqual(users, {12345: "alice"})
+            self.assertTrue(all("_PID=12345" not in argv
+                                for argv in calls))
+            # A reused pid with new start ticks is not alice.
+            users = manage._dropbear_session_users(live={12345: 999})
+            self.assertEqual(users, {12345: "alice"})  # journal re-asked
+            self.assertTrue(any("_PID=12345" in argv
+                                for argv in calls))
+        manage._DROPBEAR_PID_CACHE.clear()
 
     def _mux(self):
         mux_mod = load("udp53_under_test", "udp53_mux.py")

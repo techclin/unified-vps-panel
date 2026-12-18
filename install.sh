@@ -63,7 +63,7 @@ REPO_RAW="${VPS_AUTOSCRIPT_RAW:-https://raw.githubusercontent.com/techclin/unifi
 # manage.py reads these two lines back out of a downloaded installer
 # before offering it, so keep them exactly this shape, once each.
 SCRIPT_EDITION="unified-vps-panel"
-SCRIPT_VERSION="1.0.6"
+SCRIPT_VERSION="1.0.7"
 # Display names only, mirrored from manage.py because this header runs
 # before any component is fetched. SCRIPT_EDITION and every state,
 # service, file, unit and environment name are unchanged.
@@ -73,7 +73,7 @@ DISPLAY_NAME="UNIFIED VPS"
 # commit whenever manage.py, ssh_ws_proxy.py, ssh_payload_proxy.py,
 # telegram_bot.py, udp53_mux.py, web_panel.py, socks5_proxy.py or
 # openvpn_dns.py changes.
-MANAGE_SHA256="253b370a3b33715bed5bcac15d4dd43b53585bc1c71941113696178091c2495b"
+MANAGE_SHA256="e6943ea736eba9b4b24b2c8bf150445b3fc1623c83a2eb42dcb284406df56a16"
 WS_SHA256="6cc655106eb292e8b0da00cbe2f38b770f16bd80c10bc675a6562db5a3d0714a"
 TELEGRAM_SHA256="1316e96e9083a0b9d62a91b4e2babc8c945b421f570faf776d4b6d27d16e5bc3"
 UDP53_SHA256="978c4dcd8d35fd330e22f2773d924d8dc250123b014fd6ba1c56492ac32547b7"

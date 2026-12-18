@@ -6,6 +6,15 @@ with a web panel. Newest first.
 Every change in VPS-AUTOSCRIPT is included here. For the full list,
 see the [main changelog](https://github.com/techclin/vps-autoscript/blob/main/CHANGELOG.md).
 
+## 1.0.7
+
+*2026-12-18*
+
+- **Dropbear SSH sessions now show in Online.** Before, only OpenSSH
+  sessions were listed.
+- **SSH quota, session/IP limits and autokill now count Dropbear
+  users correctly.** Xray and Hysteria were not affected.
+
 ## 1.0.6
 
 *2026-12-18*
