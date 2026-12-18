@@ -74,10 +74,14 @@ strong, and delete or replace the seeded `admin` Xray accounts.
 
 ## Contact and support
 
-Questions, test reports and help: [Telegram group](https://t.me/+KfbiD7eYYME5Y2Y0)
+- **Questions, test reports and help:** [Telegram group](https://t.me/+KfbiD7eYYME5Y2Y0)
 
-Free forever. If it saved you money, a tip helps keep it maintained:
-**Binance ID** `383887370` · **Plasma** `@clin`. A star ⭐ helps too.
+- **Free forever.** If it saved you money, a tip helps keep it maintained:
+
+  - **Binance ID:** `383887370`
+  - **Plasma:** `@clin`
+
+- A star ⭐ helps too.
 
 ## Licence
 
