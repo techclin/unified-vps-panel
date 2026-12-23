@@ -2301,6 +2301,17 @@ def protocol_page(session, state, proto, query=""):
                             "ovpn-udp", url + "client-udp.ovpn")
                  + copy_block("OpenVPN TCP profile", url + "client-tcp.ovpn",
                               "ovpn-tcp", url + "client-tcp.ovpn")
+                 + copy_block("OpenVPN 443 profile", url + "client-443.ovpn",
+                              "ovpn-443", url + "client-443.ovpn")
+                 + copy_block("OpenVPN 443 payload (TLS ON, SNI "
+                              + state["domain"] + " or your bug host)",
+                              manage.openvpn_payload(state["domain"], 443),
+                              "ovpn-443-payload")
+                 + copy_block("OpenVPN 80 profile", url + "client-80.ovpn",
+                              "ovpn-80", url + "client-80.ovpn")
+                 + copy_block("OpenVPN 80 payload (TLS OFF / plain)",
+                              manage.openvpn_payload(state["domain"], 80),
+                              "ovpn-80-payload")
                  if url else '<p class="muted">No download token yet.</p>')
         extra = f"""<div class="card section"><div class="cardhead"><div>
 <h2>Client files</h2><div class="muted">Shared profiles; each customer
@@ -2367,18 +2378,33 @@ def _detail_pairs_and_links(state, proto, acct, once_password):
                   ("OpenVPN", "TCP + UDP 1194 · WS /ovpn-ws · any-payload 443/80"),
                   ("UDP gateway", "127.0.0.1:7100 / 7200 / 7300 (in tunnel)"),
                   ("SOCKS5", "1080 (same username/password)")]
+        links = [("SSH-WS 443 payload (TLS ON, SNI " + domain
+                  + " or your bug host)",
+                  manage.ssh_ws_payload(domain), None),
+                 ("SSH-WS 80 payload (TLS OFF / plain)",
+                  manage.ssh_ws_payload(domain), None),
+                 ("SSH any-payload (443 TLS / 80 plain)",
+                  manage.ssh_any_payload(domain), None)]
         url = manage.download_url(state)
         if url:
-            links = [("OpenVPN client files", url, url),
+            links += [("OpenVPN client files", url, url),
                      ("OpenVPN UDP profile", url + "client-udp.ovpn",
                       url + "client-udp.ovpn"),
                      ("OpenVPN TCP profile", url + "client-tcp.ovpn",
-                      url + "client-tcp.ovpn")]
-        notes += [f"Example payload: GET / HTTP/1.1[crlf]Host: {domain}"
-                  "[crlf]Upgrade: websocket[crlf][crlf]",
+                      url + "client-tcp.ovpn"),
+                     ("OpenVPN 443 profile", url + "client-443.ovpn",
+                      url + "client-443.ovpn"),
+                     ("OpenVPN 443 payload (TLS ON, SNI " + domain
+                      + " or your bug host)",
+                      manage.openvpn_payload(domain, 443), None),
+                     ("OpenVPN 80 profile", url + "client-80.ovpn",
+                      url + "client-80.ovpn"),
+                     ("OpenVPN 80 payload (TLS OFF / plain)",
+                      manage.openvpn_payload(domain, 80), None)]
+        notes += [
                   "Reserved first paths: /vmess /vless /trojan /ss /ssh-ws /ovpn-ws. On 80/443, a first line exactly PRI * HTTP/2.0 goes to gRPC, not SSH.",
                   "Quota counts SSH traffic only; OpenVPN/SOCKS5 excluded.",
-                  'While on OpenVPN, some apps block the server domain/IP. Use the tunnel gateway: TCP profile 10.8.0.1 · UDP profile 10.9.0.1.', 'Panel while on OpenVPN: https://10.8.0.1:2083 (TCP) · https://10.9.0.1:2083 (UDP). Certificate warning is expected (cert is for the domain): Advanced → Proceed.', 'SSH while on OpenVPN: gateway above, ports 22 / 109 / 143.']
+                  ]
     elif proto == "hysteria":
         pairs += [("Password", acct["secret"]),
                   ("Auth (apps)", f"{acct['name']}:{acct['secret']}"),

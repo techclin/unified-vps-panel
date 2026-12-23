@@ -6,6 +6,23 @@ with a web panel. Newest first.
 Every change in VPS-AUTOSCRIPT is included here. For the full list,
 see the [main changelog](https://github.com/techclin/vps-autoscript/blob/main/CHANGELOG.md).
 
+## 1.0.9
+
+*2026-12-23*
+
+- **Renewing an expired or quota-used-up account works again.**
+  Renewing now resets usage and re-enables the account, so the same
+  username and password log in again. No need to delete and recreate.
+- **Xray pinned to v26.12.22** (hash-verified download), so a future
+  Xray release cannot break fresh installs or updates overnight.
+- **OpenVPN profiles for port 443 and 80** are now downloadable, with
+  the payload to paste in your injector app shown on the account card.
+- **SSH WebSocket payloads shown** on the SSH account card, for
+  port 443 and 80.
+- Removed the confusing tunnel-gateway explanation from account cards.
+- Unsupported systems (for example 32-bit) are now refused before
+  anything is changed.
+
 ## 1.0.8
 
 *2026-12-18*

@@ -166,19 +166,18 @@ class FetchComponent(unittest.TestCase):
         self.assert_unchanged_and_clean()
 
 
-class XrayInstallerDownload(unittest.TestCase):
-    def test_checked_before_it_runs_and_temp_always_removed(self):
-        start = INSTALL.index('XRAY_INSTALLER="$(mktemp)"')
-        block = INSTALL[start:INSTALL.index("/usr/local/bin/xray ]]", start)]
-        # Downloaded to a temp file, non-empty and valid bash before the
-        # one line that runs it; no invented pin on upstream's main.
+class XrayPinnedDownload(unittest.TestCase):
+    def test_zip_hash_checked_before_unpack_and_temp_removed(self):
+        # Pinned Xray zip to a temp dir, hash-verified before unzip;
+        # the upstream installer script no longer runs at all.
+        self.assertNotIn("XRAY_INSTALLER", INSTALL)
+        start = INSTALL.index('XRAY_TMP="$(mktemp -d)"')
+        block = INSTALL[start:start + 4000]
         self.assertLess(block.index("curl -fsSL"),
-                        block.index('bash -n "$XRAY_INSTALLER"'))
-        self.assertLess(block.index('bash -n "$XRAY_INSTALLER"'),
-                        block.index('bash "$XRAY_INSTALLER" install'))
-        self.assertIn('! -s "$XRAY_INSTALLER"', block)
-        # Download failure, empty, bad bash, installer failure, success.
-        self.assertEqual(block.count('rm -f "$XRAY_INSTALLER"'), 5)
+                        block.index('"$XRAY_ZIP_SHA256"'))
+        self.assertLess(block.index('"$XRAY_ZIP_SHA256"'),
+                        block.index("unzip -q -o"))
+        self.assertIn('rm -rf "$XRAY_TMP"', block)
 
 
 if __name__ == "__main__":
