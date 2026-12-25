@@ -131,7 +131,7 @@ PROTOCOLS = {
     "shadowsocks": ("Shadowsocks", "shadowsocks", "WS · 8388", "●"),
     "hysteria": ("Hysteria2", "hysteria", "UDP 53/443 · hopping", "»"),
     "dnstt": ("DNSTT", "ssh", "DNS tunnel · UDP 53", "≋"),
-    "openvpn": ("OpenVPN", "ssh", "TCP/UDP 1194 · udpgw", "⬡"),
+    "openvpn": ("OpenVPN", "ssh", "TCP/UDP 1194 · 443/80 · udpgw", "⬡"),
 }
 PASSWORD_PROTOS = ("ssh", "dnstt", "openvpn", "hysteria", "trojan",
                    "shadowsocks")
@@ -2314,8 +2314,7 @@ def protocol_page(session, state, proto, query=""):
                               "ovpn-80-payload")
                  if url else '<p class="muted">No download token yet.</p>')
         extra = f"""<div class="card section"><div class="cardhead"><div>
-<h2>Client files</h2><div class="muted">Shared profiles; each customer
-signs in with their own SSH username and password.</div></div>
+<h2>Client files</h2></div>
 <form method="post" action="/protocols/openvpn/files">{csrf_field(session)}
 <button class="btn">Repair files</button></form></div>{links}</div>"""
     rows = []
@@ -2375,36 +2374,19 @@ def _detail_pairs_and_links(state, proto, acct, once_password):
                   ("WS path", "/ssh-ws (real WebSocket framing)"),
                   ("Any payload", "YES — any method/path/Host; 101 or no-response, both work"),
                   ("Host / SNI", f"{domain} (or any value, payload mode)"),
-                  ("OpenVPN", "TCP + UDP 1194 · WS /ovpn-ws · any-payload 443/80"),
-                  ("UDP gateway", "127.0.0.1:7100 / 7200 / 7300 (in tunnel)"),
-                  ("SOCKS5", "1080 (same username/password)")]
-        links = [("SSH-WS 443 payload (TLS ON, SNI " + domain
+                  ("OpenVPN", "TCP + UDP 1194 · 443 TLS · 80 plain · WS /ovpn-ws"),
+                  ("SOCKS5", "1080 TCP+UDP (same username/password)"),
+                  ("SOCKS4", "1081 (userid: username:password)"),
+                  ("HTTP proxy", "3128 (same username/password, APN/browser)"),
+                  ("UDP gateway", "127.0.0.1:7100 / 7200 / 7300 (in tunnel)")]
+        links = ([("SSH-WS 443 payload (TLS ON, SNI " + domain
                   + " or your bug host)",
                   manage.ssh_ws_payload(domain), None),
                  ("SSH-WS 80 payload (TLS OFF / plain)",
                   manage.ssh_ws_payload(domain), None),
                  ("SSH any-payload (443 TLS / 80 plain)",
                   manage.ssh_any_payload(domain), None)]
-        url = manage.download_url(state)
-        if url:
-            links += [("OpenVPN client files", url, url),
-                     ("OpenVPN UDP profile", url + "client-udp.ovpn",
-                      url + "client-udp.ovpn"),
-                     ("OpenVPN TCP profile", url + "client-tcp.ovpn",
-                      url + "client-tcp.ovpn"),
-                     ("OpenVPN 443 profile", url + "client-443.ovpn",
-                      url + "client-443.ovpn"),
-                     ("OpenVPN 443 payload (TLS ON, SNI " + domain
-                      + " or your bug host)",
-                      manage.openvpn_payload(domain, 443), None),
-                     ("OpenVPN 80 profile", url + "client-80.ovpn",
-                      url + "client-80.ovpn"),
-                     ("OpenVPN 80 payload (TLS OFF / plain)",
-                      manage.openvpn_payload(domain, 80), None)]
-        notes += [
-                  "Reserved first paths: /vmess /vless /trojan /ss /ssh-ws /ovpn-ws. On 80/443, a first line exactly PRI * HTTP/2.0 goes to gRPC, not SSH.",
-                  "Quota counts SSH traffic only; OpenVPN/SOCKS5 excluded.",
-                  ]
+                 if proto == "ssh" else [])
     elif proto == "hysteria":
         pairs += [("Password", acct["secret"]),
                   ("Auth (apps)", f"{acct['name']}:{acct['secret']}"),
@@ -2435,7 +2417,8 @@ def _detail_pairs_and_links(state, proto, acct, once_password):
                    + (" + gRPC" if spec["grpc_service"] else "")),
                   ("WS path", spec["path"])]
         if spec["grpc_service"]:
-            pairs.append(("gRPC", f"443 TLS / 80 / 2053 TLS · service {spec['grpc_service']}"))
+            pairs.append(("gRPC", "443 TLS · 80 · 2053 TLS"))
+        pairs.append(("↳ service", spec["grpc_service"]))
         pairs += [("TLS ports", "443 / 8443 / 2096 / 2087"),
                   ("Plain ports", "80 / 8080 / 8880"),
                   ("Host / SNI", domain)]
@@ -2474,6 +2457,21 @@ def account_page(session, state, proto, acct):
 </div>"""
     copy_html = "".join(copy_block(text, value, f"link-{i}", href)
                         for i, (text, value, href) in enumerate(links) if value)
+    if proto == "ssh" and copy_html:
+        copy_section = ('<div class="card section"><details>'
+                        '<summary style="cursor:pointer;font-weight:600">'
+                        '🧩 Payloads</summary>' + copy_html
+                        + '</details></div>')
+    elif copy_html:
+        copy_section = ('<div class="card section">'
+                        '<h2>Copy links &amp; files</h2>' + copy_html
+                        + '</div>')
+    else:
+        copy_section = ''
+    ovpn_section = ('<div class="card section">'
+                    '<a class="btn" href="/protocols/openvpn">'
+                    '🛡 OpenVPN files</a></div>'
+                    if proto in ("ssh", "openvpn") else '')
     base = account_url(proto, name)
     if acct.get("disabled"):
         lock_actions = f"""
@@ -2496,7 +2494,7 @@ def account_page(session, state, proto, acct):
  <h2>{e(name)}</h2></div>{status_pill(acct)}</div>
  {quota_html(acct)}<div style="margin-top:14px">{kv_rows(pairs)}</div>
  {''.join(f'<p class="muted">{e(n)}</p>' for n in notes)}</div>
- {f'<div class="card section"><h2>Copy links &amp; files</h2>{copy_html}</div>' if copy_html else ''}
+ {copy_section}{ovpn_section}
 </div>
 <div class="grid">
  <div class="card"><h2>Usage &amp; sessions</h2>
@@ -2554,7 +2552,11 @@ def account_login_page(session, state, proto, acct):
                     + (f" ({e(routes)})" if routes else "") + "</p>")
     for c in info["openvpn"]:
         rows.append(f"<p><strong>OpenVPN {e(str(c.get('proto','')).upper())}"
-                    f"</strong> — <code>{e(c.get('real',''))}</code></p>")
+                    f"</strong> — <code>{e(c.get('real',''))}</code> "
+                    f"({e(manage.format_bytes(int(c.get('bytes_received') or 0) + int(c.get('bytes_sent') or 0)))})</p>")
+    for row in info.get("socks", []):
+        rows.append(f"<p><strong>{e(row.get('route','socks5').upper())}</strong> — <code>{e(row['ip'])}</code> "
+                    f"({e(manage.socks_row_label(row))})</p>")
     if info["devices"] is not None:
         rows.append(f"<p><strong>{info['devices']} device(s)</strong></p>")
     if not info["online"] and info["online"] is not None:
